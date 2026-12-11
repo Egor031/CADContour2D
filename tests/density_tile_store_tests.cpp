@@ -775,6 +775,48 @@ TEST(DensityTileStore, IndexBudgetAtSealAndReadbackBoundaries)
     EXPECT_TRUE(artifacts(directory).isEmpty());
 }
 
+TEST(DensityTileStore, IndexBudgetIncludesSortingScratch)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("index-sort.density"));
+    auto created = TileWriter::create(path, {257, 1}, budgets);
+    auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+    ASSERT_NE(writer, nullptr);
+    const std::vector<std::uint64_t> edgeCounts{1};
+    auto fullCounts = tileValues({256, 1});
+    fullCounts.front() = 2;
+    ASSERT_FALSE((*writer)->append({1, 0}, edgeCounts));
+    ASSERT_FALSE((*writer)->append({0, 0}, fullCounts));
+    auto published = (*writer)->finish();
+    ASSERT_TRUE(std::holds_alternative<cadcontour::cache::PublishedFile>(published));
+
+    constexpr std::uint64_t entryStorageBytes = 40;
+    constexpr auto sortPeak = 3 * entryStorageBytes;
+    EXPECT_EQ((*writer)->readbackMetrics().peakIndexBytes, 2 * (entryStorageBytes + indexEntryBytes));
+
+    auto limits = budgets;
+    limits.indexBytes = sortPeak - 1;
+    auto rejected = TileReader::open(path, limits);
+    const auto *error = std::get_if<Error>(&rejected);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->code, ErrorCode::BudgetExceeded);
+    EXPECT_EQ(error->phase, Phase::Index);
+
+    limits.indexBytes = sortPeak;
+    auto opened = TileReader::open(path, limits);
+    auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
+    ASSERT_NE(reader, nullptr);
+    EXPECT_EQ((*reader)->metrics().peakIndexBytes, sortPeak);
+    EXPECT_EQ((*reader)->metrics().indexCalls, 2u);
+    EXPECT_EQ((*reader)->metrics().payloadCalls, 0u);
+    ASSERT_EQ((*reader)->storedTileCount(), 2u);
+    expectStoredKey(**reader, 0, {0, 0});
+    expectStoredKey(**reader, 1, {1, 0});
+    expectTile(**reader, {0, 0}, {256, 1}, fullCounts);
+    expectTile(**reader, {1, 0}, {1, 1}, edgeCounts);
+}
+
 TEST(DensityTileStore, CancellationDuringAppendAbandonsPriorStagingAndNeverPublishes)
 {
     QTemporaryDir directory;

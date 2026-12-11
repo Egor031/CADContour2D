@@ -50,7 +50,7 @@ constexpr std::uint64_t compressedBound(std::uint64_t rawBytes) noexcept
 std::uint32_t crc32(cache::Bytes bytes, std::uint32_t initial = 0) noexcept;
 HeaderBytes encodeHeader(const Header &header) noexcept;
 void encodeEntry(std::span<std::byte, entryBytes> bytes, const Entry &entry) noexcept;
-bool keyLess(TileKey a, TileKey b) noexcept;
+bool keyLess(const TileKey &a, const TileKey &b) noexcept;
 
 Error fromIo(const cache::Error &error, Phase phase, std::optional<TileKey> key = {});
 Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, TileBudgets budgets,

@@ -225,7 +225,7 @@ ctest --preset windows-debug -L production --output-on-failure
 при работе с PDB.
 
 В 06.2 проверены headless target `density_tile_store_tests` и адресный CTest
-для `DensityTileStore` (**18/18**) в `windows-debug` и `windows-release` с
+для `DensityTileStore` (**19/19**) в `windows-debug` и `windows-release` с
 `CADCONTOUR2D_BUILD_TOOLS=OFF` и ранее установленными зависимостями vcpkg.
 Фильтр CTest для обеих конфигураций — `-L production -R DensityTileStore[.]`.
 Отдельный Release target `density_tile_benchmark` запускает synthetic

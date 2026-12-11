@@ -69,6 +69,37 @@ Status decodeEntry(cache::Bytes bytes, const Header &header, std::uint64_t offse
     return {};
 }
 
+void siftDown(Entry *entries, std::size_t root, std::size_t size, const Entry &saved) noexcept
+{
+    // Move the larger child into the hole until the saved entry belongs there.
+    while (root < size / 2) {
+        auto child = 2 * root + 1;
+        if (child + 1 < size && keyLess(entries[child].key, entries[child + 1].key))
+            ++child;
+        if (!keyLess(saved.key, entries[child].key))
+            break;
+        entries[root] = entries[child];
+        root = child;
+    }
+    entries[root] = saved;
+}
+
+void sortEntries(Entry *entries, std::size_t size) noexcept
+{
+    // Build a max heap, then move each maximum to the end of the remaining range.
+    Entry scratch;
+    for (auto parent = size / 2; parent > 0; --parent) {
+        const auto root = parent - 1;
+        scratch = entries[root];
+        siftDown(entries, root, size, scratch);
+    }
+    for (auto remaining = size - 1; remaining > 0; --remaining) {
+        scratch = entries[remaining];
+        entries[remaining] = entries[0];
+        siftDown(entries, 0, remaining, scratch);
+    }
+}
+
 } // namespace
 
 std::optional<TileDimensions> shape(TileDimensions dimensions, TileKey key) noexcept
@@ -114,7 +145,7 @@ void encodeEntry(std::span<std::byte, entryBytes> bytes, const Entry &entry) noe
     putU32(bytes, 28, entry.countBytes);
 }
 
-bool keyLess(TileKey a, TileKey b) noexcept
+bool keyLess(const TileKey &a, const TileKey &b) noexcept
 {
     return a.y < b.y || (a.y == b.y && a.x < b.x);
 }
@@ -159,15 +190,20 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
 
     std::uint32_t indexCrc = 0;
     std::uint64_t payloadOffset = headerBytes;
+    std::uint64_t sortPeakBytes = 0;
     Envelope envelope{header, {}, 0};
     if (header.count != 0) {
         const auto storedBytes = cache::checked::multiply(header.count, sizeof(Entry));
+        const std::uint64_t sortScratchBytes = header.count > 1 ? sizeof(Entry) : 0;
+        // The read buffer is released before sortEntries uses its scratch entry.
+        const auto minimumScratchBytes = std::max<std::uint64_t>(entryBytes, sortScratchBytes);
         if (!storedBytes || !cache::checked::memorySize(*storedBytes)
             || *storedBytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())
-            || *storedBytes > budgets.indexBytes || budgets.indexBytes - *storedBytes < entryBytes)
+            || *storedBytes > budgets.indexBytes || budgets.indexBytes - *storedBytes < minimumScratchBytes)
             return Error{ErrorCode::BudgetExceeded, Phase::Index,
-                         QStringLiteral("Index entries and read buffer exceed the index budget"), {}, header.indexOffset};
+                         QStringLiteral("Index entries and scratch exceed the index budget"), {}, header.indexOffset};
 
+        sortPeakBytes = *storedBytes + sortScratchBytes;
         const auto available = budgets.indexBytes - *storedBytes;
         const auto serializedSize = fileSize - header.indexOffset;
         const auto blockSize = static_cast<std::size_t>(std::min({maxIndexBlockBytes, serializedSize, available})
@@ -218,7 +254,8 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
     if (envelope.size > 1) {
         auto *const first = envelope.entries.get();
         auto *const end = first + envelope.size;
-        std::sort(first, end, [](const Entry &a, const Entry &b) { return keyLess(a.key, b.key); });
+        metrics.peakIndexBytes = std::max(metrics.peakIndexBytes, sortPeakBytes);
+        sortEntries(first, envelope.size);
         const auto *duplicate = std::adjacent_find(first, end, [](const Entry &a, const Entry &b) {
             return a.key.x == b.key.x && a.key.y == b.key.y;
         });
