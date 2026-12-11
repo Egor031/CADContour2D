@@ -163,10 +163,9 @@ struct TileWriter::Impl {
             if (stopped(cancel))
                 return cancelled(Phase::Index);
             const auto count = std::min(entriesPerBlock, size - begin);
-            for (std::size_t i = 0; i < count; ++i) {
-                const auto bytes = detail::encodeEntry(entries[begin + i]);
-                std::copy(bytes.begin(), bytes.end(), block.data() + i * entryBytes);
-            }
+            for (std::size_t i = 0; i < count; ++i)
+                detail::encodeEntry(std::span{block}.subspan(i * entryBytes).first<entryBytes>(),
+                                    entries[begin + i]);
             const cache::Bytes bytes{block.data(), count * entryBytes};
             header.indexCrc = detail::crc32(bytes, header.indexCrc);
             if (auto result = file->write(bytes); !result)

@@ -724,6 +724,57 @@ TEST(DensityTileStore, IndexGrowthBudgetIncludesBothOldAndNewStorage)
     EXPECT_TRUE(artifacts(directory).isEmpty());
 }
 
+TEST(DensityTileStore, IndexBudgetAtSealAndReadbackBoundaries)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("index-seal.density"));
+    const std::vector<std::uint64_t> counts{42};
+    constexpr std::uint64_t entryStorageBytes = 40;
+    constexpr auto sealBytes = entryStorageBytes + 4096;
+    constexpr auto readbackBytes = entryStorageBytes + indexEntryBytes;
+    auto limits = budgets;
+
+    for (const auto indexBudget : {sealBytes - 1, sealBytes}) {
+        SCOPED_TRACE(indexBudget);
+        limits.indexBytes = indexBudget;
+        auto created = TileWriter::create(path, {1, 1}, limits);
+        auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+        ASSERT_NE(writer, nullptr);
+        ASSERT_FALSE((*writer)->append({0, 0}, counts));
+        EXPECT_EQ((*writer)->metrics().peakIndexBytes, entryStorageBytes);
+
+        auto published = (*writer)->finish();
+        if (indexBudget < sealBytes) {
+            const auto *error = std::get_if<Error>(&published);
+            ASSERT_NE(error, nullptr);
+            EXPECT_EQ(error->code, ErrorCode::BudgetExceeded);
+            EXPECT_EQ(error->phase, Phase::Index);
+            EXPECT_EQ((*writer)->metrics().indexCalls, 0u);
+            EXPECT_EQ((*writer)->metrics().peakIndexBytes, entryStorageBytes);
+            EXPECT_FALSE(QFile::exists(path));
+            EXPECT_TRUE(artifacts(directory).isEmpty());
+            expectError((*writer)->finish(), ErrorCode::InvalidInput);
+            continue;
+        }
+
+        ASSERT_TRUE(std::holds_alternative<cadcontour::cache::PublishedFile>(published));
+        EXPECT_EQ((*writer)->metrics().peakIndexBytes, sealBytes);
+        EXPECT_EQ((*writer)->readbackMetrics().peakIndexBytes, readbackBytes);
+        EXPECT_EQ(artifacts(directory), QStringList{QStringLiteral("index-seal.density")});
+
+        limits.indexBytes = readbackBytes - 1;
+        expectError(TileReader::open(path, limits), ErrorCode::BudgetExceeded);
+        limits.indexBytes = readbackBytes;
+        auto opened = TileReader::open(path, limits);
+        auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
+        ASSERT_NE(reader, nullptr);
+        EXPECT_EQ((*reader)->metrics().peakIndexBytes, readbackBytes);
+        expectTile(**reader, {0, 0}, {1, 1}, counts);
+    }
+    EXPECT_TRUE(artifacts(directory).isEmpty());
+}
+
 TEST(DensityTileStore, CancellationDuringAppendAbandonsPriorStagingAndNeverPublishes)
 {
     QTemporaryDir directory;

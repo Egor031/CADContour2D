@@ -4,6 +4,7 @@
 #include "cache/cache_file.h"
 
 #include <array>
+#include <span>
 
 namespace cadcontour::density::detail {
 
@@ -17,7 +18,6 @@ inline constexpr std::uint32_t version = 1;
 inline constexpr std::uint32_t completed = 1;
 
 using HeaderBytes = std::array<std::byte, headerBytes>;
-using IndexBytes = std::array<std::byte, entryBytes>;
 
 struct Header {
     TileDimensions dimensions;
@@ -49,7 +49,7 @@ constexpr std::uint64_t compressedBound(std::uint64_t rawBytes) noexcept
 }
 std::uint32_t crc32(cache::Bytes bytes, std::uint32_t initial = 0) noexcept;
 HeaderBytes encodeHeader(const Header &header) noexcept;
-IndexBytes encodeEntry(const Entry &entry) noexcept;
+void encodeEntry(std::span<std::byte, entryBytes> bytes, const Entry &entry) noexcept;
 bool keyLess(TileKey a, TileKey b) noexcept;
 
 Error fromIo(const cache::Error &error, Phase phase, std::optional<TileKey> key = {});

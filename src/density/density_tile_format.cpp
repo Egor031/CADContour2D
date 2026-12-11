@@ -48,11 +48,15 @@ Result<Header> decodeHeader(const HeaderBytes &bytes, std::uint64_t fileSize)
     return header;
 }
 
-Result<Entry> decodeEntry(cache::Bytes bytes, const Header &header, std::uint64_t offset,
-                          std::uint64_t indexOffset)
+Status decodeEntry(cache::Bytes bytes, const Header &header, std::uint64_t offset,
+                   std::uint64_t indexOffset, Entry &entry)
 {
-    const Entry entry{{*getU64(bytes, 0), *getU64(bytes, 8)}, offset, *getU64(bytes, 16),
-                      *getU32(bytes, 24), *getU32(bytes, 28)};
+    entry.key.x = *getU64(bytes, 0);
+    entry.key.y = *getU64(bytes, 8);
+    entry.offset = offset;
+    entry.length = *getU64(bytes, 16);
+    entry.rawCrc = *getU32(bytes, 24);
+    entry.countBytes = *getU32(bytes, 28);
     const auto tile = shape(header.dimensions, entry.key);
     if (!tile || (entry.countBytes != 4 && entry.countBytes != 8))
         return Error{ErrorCode::Corrupt, Phase::Index, QStringLiteral("Invalid tile key or count encoding"),
@@ -62,7 +66,7 @@ Result<Entry> decodeEntry(cache::Bytes bytes, const Header &header, std::uint64_
         || !cache::checked::range(offset, entry.length, header.indexOffset))
         return Error{ErrorCode::Corrupt, Phase::Index, QStringLiteral("Invalid tile payload length"),
                      entry.key, indexOffset};
-    return entry;
+    return {};
 }
 
 } // namespace
@@ -101,15 +105,13 @@ HeaderBytes encodeHeader(const Header &header) noexcept
     return bytes;
 }
 
-IndexBytes encodeEntry(const Entry &entry) noexcept
+void encodeEntry(std::span<std::byte, entryBytes> bytes, const Entry &entry) noexcept
 {
-    IndexBytes bytes{};
     putU64(bytes, 0, entry.key.x);
     putU64(bytes, 8, entry.key.y);
     putU64(bytes, 16, entry.length);
     putU32(bytes, 24, entry.rawCrc);
     putU32(bytes, 28, entry.countBytes);
-    return bytes;
 }
 
 bool keyLess(TileKey a, TileKey b) noexcept
@@ -193,12 +195,12 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
                 metrics.indexBytes += size;
                 indexCrc = crc32(block, indexCrc);
                 for (std::size_t i = 0; i < size; i += entryBytes) {
-                    const auto decodedEntry = decodeEntry(block.subspan(i, entryBytes), header,
-                                                          payloadOffset, indexOffset + i);
-                    if (const auto *error = std::get_if<Error>(&decodedEntry)) return *error;
-                    const auto entry = std::get<Entry>(decodedEntry);
-                    envelope.entries[position++] = entry;
+                    auto &entry = envelope.entries[position];
+                    if (auto error = decodeEntry(block.subspan(i, entryBytes), header, payloadOffset,
+                                                 indexOffset + i, entry))
+                        return *error;
                     payloadOffset += entry.length;
+                    ++position;
                 }
                 indexOffset += size;
             }
