@@ -517,16 +517,22 @@ raster cell ↔ view
 
 Model coordinates — миллиметры, binary64; `cell` — положительный конечный физический
 размер, неизменный у построенной версии. Origin и mapping принадлежат версии.
-Экспериментальная база: min bounding-box origin, логическая Y вверх, полуоткрытые
-внутренние интервалы, точный максимум в последней ячейке. Она не зависит от QML,
-экранных строк или PNG-export. Универсальный epsilon для назначения cell запрещён.
 
-Проверяются overflow, representability dimensions и промежуточных операций,
-строгое возрастание границ и их коллапс при binary64 rounding. Boundary/nextafter
-проверки эксперимента не являются доказательством для произвольных очень больших
-осей: полный обход boundaries имеет O(width+height) time. Окончательная production
-формула, inverse cell bounds и bounded validation/refusal — условия 06.1 по
-[algorithms.md, §6](algorithms.md#6-построение-density-map).
+`RasterGrid` (06.1) в headless `cadcontour_core` создаётся из двух `ModelPoint`
+с минимумом и максимумом данных, `cell` и параметров проверки. Он хранит неизменяемые
+границы данных, `cell` и размеры осей, использует минимум как origin и выдаёт индекс
+ячейки из двух `uint64_t`. X направлена вправо, Y вверх. Запрос по индексу возвращает
+номинальные физические границы ячейки без обрезки по максимуму исходных данных.
+Назначение точки использует полуоткрытые интервалы и включает точный максимум
+в последнюю ячейку. Расчёт выполняется в model coordinates независимо от QML,
+экранных строк и PNG-export. `ModelViewTransform` отвечает за model ↔ view.
+
+Параметры создания задают общий бюджет сравнений границ и необязательную проверку
+отмены. Структурированная диагностика различает недопустимый ввод или индекс,
+непредставимость, превышение бюджета и отмену. При ошибке создания grid недоступен.
+Численные правила и проверка представимости определены в
+[algorithms.md, §6](algorithms.md#6-построение-density-map). Хранилище D подключается
+на этапе 06.2, построение из Point Cache и выбор бюджета приложения — на этапе 06.3.
 
 ---
 
@@ -1953,7 +1959,7 @@ Point Cache Format и Spatial Index для v1 определены в §§12–1
 Compression не требуется для v1; возможное дальнейшее развитие формата не
 блокирует следующие этапы.
 
-- **Density production details:** D + C1 выбраны (§15); production raster formula/representability и bounded axis validation — 06.1; D byte layout/integrity/versioning — 06.2; resource policy и end-to-end — 06.3/06.8. Размеры tile 256 и group 512 — инженерные кандидаты.
+- **Density production details:** D + C1 выбраны (§15), raster mapping и проверка представимости реализованы в 06.1 (§11). D byte layout/integrity/versioning — 06.2, ресурсная политика и сквозные проверки — 06.3/06.8. Размеры tile 256 и group 512 — инженерные кандидаты.
 - **Density versions/persistence:** representation identity/provenance, связей datasets и versioned layout — 06.4–06.5 (§28.4). Новая версия при каждом Build и рабочий выбор одним действием уже определены (§15); automatic Precise restoration не утверждено (§6.2).
 - **Analytical/display mapping:** threshold/intensity/morphology/detection — задачи 07–10; bounded display LOD/cache — 06.6 (§33); PNG bit depth — только необязательный экспорт. Численные условия — [algorithms.md, §6](algorithms.md#6-построение-density-map).
 - **Project Persistence:** UTF-8 JSON manifest v1 и metadata foundation реализованы в 05.1 (§28); Save/Save As и atomic publication — в 05.2 (§28.1), Open/partial availability — в 05.3 (§28.2), C++ Autosave/Recovery — в 05.4 (§31.1). GUI workflow — 05.5.

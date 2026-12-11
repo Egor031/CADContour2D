@@ -83,6 +83,13 @@ target_link_libraries(project_tests PRIVATE cadcontour_application GTest::gtest_
 target_compile_options(project_tests PRIVATE /W4 /permissive- /fp:precise)
 gtest_discover_tests(project_tests DISCOVERY_MODE PRE_TEST PROPERTIES LABELS production)
 
+add_executable(raster_grid_tests raster_grid_tests.cpp)
+set_target_properties(raster_grid_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(raster_grid_tests PRIVATE cadcontour_core GTest::gtest_main)
+target_compile_options(raster_grid_tests PRIVATE /W4 /permissive- /fp:precise)
+gtest_discover_tests(raster_grid_tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS production TIMEOUT 30)
+
 add_executable(operation_tests operation_test_main.cpp operation_tests.cpp)
 set_target_properties(operation_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(operation_tests PRIVATE cadcontour_application GTest::gtest)

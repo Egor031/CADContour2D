@@ -217,6 +217,13 @@ cmake --build --preset windows-debug --target CADContour2D import_application_te
 ctest --preset windows-debug -L production --output-on-failure
 ```
 
+Для 06.1 `cmake --build --preset windows-debug --target raster_grid_tests --parallel 4`
+и такая же сборка с `windows-release` прошли с `CADCONTOUR2D_BUILD_TOOLS=OFF`
+и ранее установленными зависимостями vcpkg. CTest с фильтром `^RasterGrid[.]`
+выполнил **19/19 production tests** в каждой конфигурации. В локальной Debug-сборке
+использовалась отладочная информация в объектных файлах из-за ошибки MSVC C1902
+при работе с PDB.
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -510,18 +517,25 @@ scanAll с bounded events и обработкой только occupied groups. 
 независимого 06.0D — **INCONCLUSIVE**, выявлен P1; последующее закрытие P1 учитывается
 отдельно. Отчёты/evidence сохраняют исходные рекомендации и ограничения.
 
-**Задача 06: NOT IMPLEMENTED / IN PROGRESS** только в смысле выполненных исследований.
-Production Density Map, Canvas и ROI не реализованы; **06.1–06.8 не начаты**.
+**Задача 06 — IN PROGRESS.** 06.1 реализует численную основу Raster Foundation.
+Построение и хранение Density Map, Canvas и ROI запланированы на 06.2–06.8.
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
 Tile 256×256 и group 512×512 — инженерные кандидаты; экспериментальный D layout
 и occupied guard 1M не являются production format/лимитами. Полный Point Cache →
 C1 → D, CPU сжатия, physical cold-HDD I/O и representative real scans ещё не проверены;
-их оценка входит в 06.3/06.8. Boundary/nextafter evidence не заменяет production
-mapping/representability и bounded axis validation 06.1.
+их оценка входит в 06.3/06.8.
 
-Ниже — исторические итоги экспериментов и принятых задач, а не новые проверки Close.
+**06.1 — Raster Foundation готов к ревью.** Headless `RasterGrid` задаёт единое преобразование
+между `ModelPoint` и индексом ячейки, номинальные физические границы ячейки и размеры
+осей. Двоичный поиск использует границы, округлённые через `fma`. Проверка
+представимости применяет достаточный критерий для оценки монотонности без обхода
+оси и общий бюджет точных сравнений с поддержкой отмены для остальных входов.
+[Контракт](docs/algorithms.md#rasterization-в-061),
+[границы этапа](docs/implementation-plan.md#061-raster-foundation-и-численные-контракты).
+
+Ниже — исторические итоги экспериментов и принятых задач.
 
 **06.0D/P1 — масштабирование C1: P1 CLOSED WITH LIMITATIONS** (2026-10-27).
 Экспериментальный C1 обходит только occupied groups; logical и occupied guards
@@ -559,7 +573,6 @@ process memory/logical I/O и JSON/CSV. Debug/Release experimental builds и **2
 в каждой конфигурации — PASS; отдельный Release smoke — **230 rows ok**.
 [Baseline, методика, команды, результаты и ограничения](docs/reports/task-06/density-harness.md).
 Исторический статус 06.0A сохранён; результаты 06.0B приведены выше.
-Задача 06 целиком остаётся будущей работой.
 
 **Задачи 01–04 и этапы 05.1–05.4: ACCEPTED. Synthetic Point Cloud Generator сохраняет ранее проверенную готовность.**
 

@@ -18,6 +18,7 @@ add_library(cadcontour_core STATIC
     src/core/project_state.h src/core/project_state.cpp
     src/core/imported_dataset.h src/core/cache_id.h src/core/project_id.h
     src/core/command_result.h src/core/coordinates.h src/core/coordinates.cpp
+    src/core/raster_grid.h src/core/raster_grid.cpp
 )
 set_target_properties(cadcontour_core PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_include_directories(cadcontour_core PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
