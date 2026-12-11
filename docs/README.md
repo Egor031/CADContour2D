@@ -33,6 +33,7 @@ Canvas/display LOD. Production Density Map/Canvas/ROI не реализован�
 
 ## Инструменты разработки
 
+- [Последовательная разработка с Codex](automated-development.md) — очередь этапов, передача между ролями и проверка фонового запуска.
 - [Synthetic Point Cloud Generator: спецификация](tools/synthetic-cloud-generator.md) — Geometry JSON + Scan Scenario JSON → XYZ/ASC + manifest.
 - [README генератора](../tools/synthetic_cloud_generator/README.md) — реализация, проверенные команды и воспроизводимость.
 - [Import acceptance tool](../tools/import_acceptance/README.md) — opt-in проверки импорта, ресурсов и независимого oracle для 04.4B.

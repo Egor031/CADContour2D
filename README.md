@@ -164,6 +164,7 @@ QML — presentation layer. Project/domain state, geometry, I/O, обработ�
 | [ui-design.md](docs/ui-design.md) | Подробная целевая UX/UI-спецификация и открытые UX-вопросы; готовность функций определяется планом |
 | [point-cache-format.md](docs/point-cache-format.md) | Binary layout v1, sort, Writer/Reader, spatial queries и validation задачи 03 (5/5) |
 | [implementation-plan.md](docs/implementation-plan.md) | План реализации, границы задач и актуальные статусы |
+| [automated-development.md](docs/automated-development.md) | Последовательная разработка с Codex и стартовый промпт |
 | [synthetic-cloud-generator.md](docs/tools/synthetic-cloud-generator.md) | Каноническая спецификация вспомогательного генератора: Geometry JSON + Scan Scenario JSON → XYZ/ASC + manifest; DXF/NX не являются его входом |
 
 ## Build / Run / Tests

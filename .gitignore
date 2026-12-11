@@ -1,6 +1,7 @@
 /build/
 /build-*/
 /out/
+/.development-queue/
 /vcpkg_installed/
 /CMakeUserPresets.json
 /.vs/
