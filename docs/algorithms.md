@@ -316,9 +316,8 @@ production-реализация и не подтверждение Rough detecti
 **D — immutable count-tile dataset, zlib.** Тайлы независимо сжимаются и читаются
 выборочно. Полностью нулевые тайлы могут отсутствовать: отсутствие записи в проверенном
 индексе завершённого dataset означает ноль; повреждение индекса/payload означает
-ошибку. Нужны bounded buffers, проверяемый индекс, integrity validation и безопасная
-публикация завершённого файла. Экспериментальный byte layout не утверждается как
-окончательный persistent format: production validation и versioning относятся к 06.2.
+ошибку. Headless reader/writer в 06.2 используют bounded buffers, валидацию
+индекса и безопасную публикацию завершённого файла по [формату D v1](density-count-format.md).
 
 **C1 — один `CacheReader::scanAll()` с ограниченной временной группировкой событий.**
 Точки распределяются по raster groups, затем обрабатываются только фактически
@@ -409,10 +408,11 @@ B(k) = fma(double(k), cell, lo), 1 <= k <= 2^53
   `P1 CLOSED WITH LIMITATIONS`; occupied-only C1 устраняет обход пустых групп.
   Проверены synthetic profiles до 4096 занятых spool groups и 42M measurements
   на регулярной узкой полосе. Исторический вердикт 06.0D сохраняется отдельно.
+- [06.2: Release-замеры D v1](reports/task-06/density-storage-benchmark.md).
 
-Полный pipeline Point Cache → C1 → D, CPU cost сжатия, physical cold-HDD/network I/O
-и representative real scans ещё не проверены. Их оценка — реализация и приёмка 06.3/06.8,
-без повторения всего исследования 06.0 и без произвольных нормативов CPU/time/map size.
+Полный pipeline Point Cache → C1 → D, physical cold-HDD/network I/O и representative
+real scans подлежат проверке в 06.3/06.8. Параметры бюджета приложения определяются
+в 06.3.
 
 ---
 
@@ -1712,7 +1712,7 @@ I/O volume, если существенно
 
 Это краткий указатель основных локальных Open decision, а не исчерпывающий список всех деталей реализации.
 
-- [Production raster mapping и производное intensity/mask (§6)](#6-построение-density-map).
+- [Производное intensity/mask и параметры бюджета приложения (§6)](#6-построение-density-map).
 - [Raster foreground classification и filtering (§8)](#8-получение-рабочей-raster-mask).
 - [Rough contour simplification (§9)](#9-поиск-rough-outer-contour).
 - [Hole circularity и rough circle estimate (§11)](#11-поиск-rough-holes).

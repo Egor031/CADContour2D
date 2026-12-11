@@ -1,0 +1,121 @@
+#pragma once
+
+#include "cache/cache_file.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <span>
+#include <variant>
+#include <vector>
+
+namespace cadcontour::density {
+
+struct TileKey {
+    std::uint64_t x;
+    std::uint64_t y;
+    bool operator==(const TileKey &) const = default;
+};
+
+struct TileDimensions {
+    std::uint64_t width;
+    std::uint64_t height;
+    bool operator==(const TileDimensions &) const = default;
+};
+
+inline constexpr std::uint64_t tileSide = 256;
+
+struct TileCounts {
+    TileDimensions shape;
+    std::vector<std::uint64_t> counts;
+};
+
+// Caller-chosen limits for one storage operation. Zero is a literal limit.
+struct TileBudgets {
+    std::uint64_t indexBytes = 0;
+    std::uint64_t codecBytes = 0;
+    std::uint64_t fileBytes = 0;
+};
+
+// Successful logical transfers. Peaks cover the buffers owned by this operation.
+struct IoMetrics {
+    std::uint64_t envelopeBytes = 0;
+    std::uint64_t indexBytes = 0;
+    std::uint64_t payloadBytes = 0;
+    std::uint64_t envelopeCalls = 0;
+    std::uint64_t indexCalls = 0;
+    std::uint64_t payloadCalls = 0;
+    std::uint64_t peakIndexBytes = 0;
+    std::uint64_t peakCodecBytes = 0;
+};
+
+enum class ErrorCode {
+    InvalidInput, InvalidKey, UnsupportedVersion, Incomplete, Corrupt, Io,
+    BudgetExceeded, Cancelled, ResourceExhausted
+};
+enum class Phase { Create, Append, Header, Index, Payload, Publish };
+
+struct Error {
+    ErrorCode code;
+    Phase phase;
+    QString detail;
+    std::optional<TileKey> key = std::nullopt;
+    std::optional<std::uint64_t> offset = std::nullopt;
+};
+
+template<typename T>
+using Result = std::variant<T, Error>;
+using Status = std::optional<Error>;
+// Checkpoints call this synchronously. The callback must not throw or reenter the store.
+using Cancel = std::function<bool()>;
+
+class TileWriterTestAccess;
+
+// Calls on a store instance require external serialization.
+class TileWriter {
+public:
+    // Pass the dimensions of the validated RasterGrid.
+    static Result<std::unique_ptr<TileWriter>> create(
+        const QString &path, TileDimensions dimensions, TileBudgets budgets);
+    ~TileWriter();
+
+    // Input is consumed synchronously in row-major order. Local Y grows upwards.
+    // Any failure is terminal and abandons the staging file.
+    Status append(TileKey key, std::span<const std::uint64_t> counts, const Cancel &cancel = {});
+    Result<cache::PublishedFile> finish(const Cancel &cancel = {});
+
+    const IoMetrics &metrics() const noexcept;
+    const IoMetrics &readbackMetrics() const noexcept;
+
+private:
+    friend class TileWriterTestAccess;
+    cache::StagedFile *stagedFile() noexcept;
+    struct Impl;
+    explicit TileWriter(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+// Calls on a store instance require external serialization.
+class TileReader {
+public:
+    // Open validates the complete header and index. Read each stored key for full validation.
+    static Result<std::unique_ptr<TileReader>> open(
+        const QString &path, TileBudgets budgets, const Cancel &cancel = {});
+    ~TileReader();
+
+    TileDimensions dimensions() const noexcept;
+    const IoMetrics &metrics() const noexcept;
+    std::size_t storedTileCount() const noexcept;
+    // Keys are ordered by (Y, X). An ordinal outside the stored index has no key.
+    std::optional<TileKey> storedKey(std::size_t ordinal) const noexcept;
+    Result<TileCounts> read(TileKey key, const Cancel &cancel = {});
+
+private:
+    struct Impl;
+    explicit TileReader(std::unique_ptr<Impl> impl) noexcept;
+    std::unique_ptr<Impl> impl_;
+};
+
+} // namespace cadcontour::density

@@ -374,7 +374,7 @@ metadata/state потребуется расширить версиониров�
 ### 06. Density Map, Engineering Canvas и ROI
 
 **Общий статус — IN PROGRESS.** Исследование 06.0 завершено с ограничениями.
-В 06.1 реализовано численное ядро Raster Foundation.
+В 06.1 реализовано численное ядро Raster Foundation, в 06.2 — хранилище counts D.
 Пользователь согласовал **D + C1** как архитектурную основу дальнейшей разработки.
 Это закрывает исследование 06.0, сохраняя раздельно исторический вердикт независимого
 06.0D `INCONCLUSIVE` и последующее `P1 CLOSED WITH LIMITATIONS`.
@@ -386,8 +386,8 @@ metadata/state потребуется расширить версиониров�
 | 06.0C | Сравнение C1/C2 | Завершён; исходная рекомендация пересмотрена |
 | 06.0D | Независимое ревью | `INCONCLUSIVE`, выявлен P1 |
 | 06.0D/P1 | Исправление sparse scaling C1 | `P1 CLOSED WITH LIMITATIONS` |
-| 06.1 | Raster Foundation и численные контракты | Реализован, готов к ревью |
-| 06.2 | Каноническое тайловое хранилище D | Не начат |
+| 06.1 | Raster Foundation и численные контракты | Ревью пройдено |
+| 06.2 | Каноническое тайловое хранилище D | Реализован, готов к ревью |
 | 06.3 | Построение через C1 и безопасная публикация | Не начат |
 | 06.4 | Версии и Project State | Не начат |
 | 06.5 | Save/Open/Recovery | Не начат |
@@ -432,14 +432,18 @@ LOD и необязательный PNG-export разделены по
 
 #### 06.2. Каноническое тайловое хранилище D
 
-- **Цель/результат:** production immutable writer/reader точных uint32/uint64 counts,
-  independent zlib tiles, selective access и проверяемый индекс.
+- **Результат:** headless `cadcontour_density` предоставляет writer и reader
+  immutable [D v1](density-count-format.md), тайлы 256×256, точные uint32/uint64,
+  selective read и checked sparse index. Writer принимает физический групповой
+  порядок C1 и публикует завершённый файл под cleanup guard.
 - **Зависимости:** 06.1.
-- **Завершение:** утверждены versioned layout и integrity checks после production
-  validation; exact round-trip, partial/zero tiles, >uint32 counts, corrupt/truncated
-  index/payload и overflow проверены. Omitted entry означает ноль только при валидном
-  индексе; buffers ограничены, partial файл не читается как завершённый. Без full-raster
-  RAM allocation; experimental byte layout не копируется как готовая спецификация.
+- **Проверки:** адресный MSVC x64 Debug/Release CTest использует независимый
+  fixture/decoder, partial/zero tiles, unsigned extrema, corrupt/truncated
+  index/payload, budgets, cancellation и сбои на границах публикации.
+  [Release sparse и entropy](reports/task-06/density-storage-benchmark.md).
+- **Переход в 06.3:** подключить один `scanAll()`, C1 accumulation, политику
+  ресурсов, сверку числа измерений и application gate. Версии и сохранение
+  проекта относятся к 06.4–06.5.
 
 #### 06.3. Построение через C1 и безопасная публикация
 

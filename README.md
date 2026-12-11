@@ -183,7 +183,7 @@ QML — presentation layer. Project/domain state, geometry, I/O, обработ�
 
 `vcpkg.json` использует manifest mode и фиксированный `builtin-baseline` из установленного vcpkg registry snapshot. Это закрепляет версии port recipes без отдельных произвольных overrides. `vcpkg-configuration.json` автоматически подключает локальный overlay для `fmt 12.2.0#1`: минимальный patch устраняет MSVC C4702 без изменения версии, ABI и warning flags. [Происхождение port, инвалидация cache и проверка на другом компьютере](vcpkg/README.md). Presets подключают toolchain через `VCPKG_ROOT`, используют triplet `x64-windows` и размещают установленные пакеты внутри соответствующего build directory.
 
-Проверены OpenCV 4.12.0#7, Eigen 5.0.1, GoogleTest 1.17.0#3 и spdlog 1.17.0#1. У OpenCV отключены default features, включая ненужные сейчас GUI/video integrations. OpenCV/Eigen пока проверяются отдельным headless dependency smoke; production application использует Qt и spdlog для ограниченного rotating operation log. Новые сторонние зависимости не добавлены.
+Проверены OpenCV 4.12.0#7, Eigen 5.0.1, GoogleTest 1.17.0#3, spdlog 1.17.0#1 и zlib 1.3.2. У OpenCV отключены default features, включая ненужные сейчас GUI/video integrations. OpenCV/Eigen пока проверяются отдельным headless dependency smoke; production application использует Qt и spdlog для ограниченного rotating operation log. Хранилище counts D использует прямую зависимость zlib.
 
 ### Configure / Build / Tests
 
@@ -223,6 +223,13 @@ ctest --preset windows-debug -L production --output-on-failure
 выполнил **19/19 production tests** в каждой конфигурации. В локальной Debug-сборке
 использовалась отладочная информация в объектных файлах из-за ошибки MSVC C1902
 при работе с PDB.
+
+В 06.2 проверены headless target `density_tile_store_tests` и адресный CTest
+для `DensityTileStore` (**17/17**) в `windows-debug` и `windows-release` с
+`CADCONTOUR2D_BUILD_TOOLS=OFF` и ранее установленными зависимостями vcpkg.
+Фильтр CTest для обеих конфигураций — `-L production -R DensityTileStore[.]`.
+Отдельный Release target `density_tile_benchmark` запускает synthetic
+измерения sparse и entropy. [Команды, методика и результаты](docs/reports/task-06/density-storage-benchmark.md).
 
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
@@ -517,23 +524,28 @@ scanAll с bounded events и обработкой только occupied groups. 
 независимого 06.0D — **INCONCLUSIVE**, выявлен P1; последующее закрытие P1 учитывается
 отдельно. Отчёты/evidence сохраняют исходные рекомендации и ограничения.
 
-**Задача 06 — IN PROGRESS.** 06.1 реализует численную основу Raster Foundation.
-Построение и хранение Density Map, Canvas и ROI запланированы на 06.2–06.8.
+**Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1) и headless
+хранилище counts D (06.2). Построение из Point Cache, версии, Canvas и ROI
+запланированы на 06.3–06.8.
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
-Tile 256×256 и group 512×512 — инженерные кандидаты; экспериментальный D layout
-и occupied guard 1M не являются production format/лимитами. Полный Point Cache →
-C1 → D, CPU сжатия, physical cold-HDD I/O и representative real scans ещё не проверены;
-их оценка входит в 06.3/06.8.
+Сторона тайла 256 зафиксирована в D v1. Group 512×512 остаётся инженерным
+кандидатом для C1. Проверка полного Point Cache → C1 → D, physical cold-HDD I/O
+и representative real scans входит в 06.3/06.8.
 
-**06.1 — Raster Foundation готов к ревью.** Headless `RasterGrid` задаёт единое преобразование
+**06.1 — Raster Foundation прошёл ревью.** Headless `RasterGrid` задаёт единое преобразование
 между `ModelPoint` и индексом ячейки, номинальные физические границы ячейки и размеры
 осей. Двоичный поиск использует границы, округлённые через `fma`. Проверка
 представимости применяет достаточный критерий для оценки монотонности без обхода
 оси и общий бюджет точных сравнений с поддержкой отмены для остальных входов.
 [Контракт](docs/algorithms.md#rasterization-в-061),
 [границы этапа](docs/implementation-plan.md#061-raster-foundation-и-численные-контракты).
+
+**06.2 — хранилище D готово к ревью.** Writer сохраняет разреженные тайлы
+с точными uint32/uint64 counts и публикует завершённый файл под cleanup guard.
+Reader проверяет заголовок и индекс при открытии и декодирует только
+запрошенные payload. [Формат D v1](docs/density-count-format.md).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

@@ -90,6 +90,18 @@ target_compile_options(raster_grid_tests PRIVATE /W4 /permissive- /fp:precise)
 gtest_discover_tests(raster_grid_tests DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS production TIMEOUT 30)
 
+add_executable(density_tile_store_tests density_tile_store_tests.cpp)
+set_target_properties(density_tile_store_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(density_tile_store_tests PRIVATE cadcontour_density GTest::gtest_main ZLIB::ZLIB)
+target_compile_options(density_tile_store_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
+gtest_discover_tests(density_tile_store_tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS production TIMEOUT 30)
+
+add_executable(density_tile_benchmark EXCLUDE_FROM_ALL density_tile_benchmark.cpp)
+set_target_properties(density_tile_benchmark PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(density_tile_benchmark PRIVATE cadcontour_density)
+target_compile_options(density_tile_benchmark PRIVATE /W4 /permissive- /fp:precise /utf-8)
+
 add_executable(operation_tests operation_test_main.cpp operation_tests.cpp)
 set_target_properties(operation_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(operation_tests PRIVATE cadcontour_application GTest::gtest)

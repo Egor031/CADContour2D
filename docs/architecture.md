@@ -734,7 +734,8 @@ source-order pages и тем же BBox index, в том числе на HDD, п�
 ## 15. Density Map
 
 Выбранное пользователем архитектурное направление задачи 06 — **D + C1**.
-06.0 завершена с ограничениями; production Density Map ещё не реализована.
+06.0 завершена с ограничениями. Реализованы RasterGrid и хранилище counts D.
+Подключение Build к Point Cache и состоянию проекта начинается в 06.3.
 Исторические отчёты не меняются; основания и пределы —
 [algorithms.md, §6](algorithms.md#6-построение-density-map), этапы —
 [implementation-plan.md, задача 06](implementation-plan.md#06-density-map-engineering-canvas-и-roi).
@@ -765,10 +766,11 @@ dataset означает ноль; повреждённые данные — str
 LOD не меняют аналитические входы. Threshold, intensity mapping, morphology
 и detection выбираются в последующих алгоритмических задачах.
 
-Byte layout эксперимента D не утверждён как production format: необходимы validation
-и собственное versioning в 06.2. Storage tile 256×256 — первоначальный инженерный
-кандидат, а не неизменяемый оптимальный размер. TIFF/BigTIFF — исследованная
-альтернатива, без обязательного второго production backend.
+Headless `cadcontour_density` реализует [формат D v1](density-count-format.md).
+Проверка заголовка и полного индекса отделена от проверки отдельных payload.
+Writer запечатывает staging до публикации и передаёт готовый файл под cleanup guard.
+Сторона 256 фиксирована в профиле v1 как начальный инженерный выбор. TIFF/BigTIFF
+остаётся исследованной альтернативой.
 
 ### 15.2. Построение C1 и ресурсы
 
@@ -787,10 +789,10 @@ scratch и completed dataset и не меняет ProjectState постепен�
 refusal не публикуют частичную карту и очищают собственные временные ресурсы.
 Готовый файл и metadata принимаются атомарно через application gate (§§24–26).
 
-Полный Point Cache → C1 → D ещё не проверен. Compression CPU cost, time/memory/I/O,
-physical cold-HDD/network profile и representative real scans подлежат оценке
-в 06.3/06.8, без повторения всего 06.0. Benchmarks не являются нормативами времени
-или доказательством Rough detection.
+Проверки 06.2 охватывают стоимость сжатия и выборочного чтения внутри хранилища.
+Оценка полного Point Cache → C1 → D, physical cold-HDD/network profile и проверка
+на representative real scans входят в 06.3/06.8.
+[Release-замеры хранилища](reports/task-06/density-storage-benchmark.md).
 
 ### 15.3. Версии и рабочий выбор
 
@@ -1510,6 +1512,10 @@ Filesystem validation не является handle lease и не устраня�
 Point Cache
 Density count dataset (production extension 06.2)
 ```
+
+Первые production writer/reader формата [D v1](density-count-format.md)
+реализованы в 06.2. Формат файла counts отделён от metadata Density-версии в
+расширении persistence (§28.4).
 
 Версия позволяет отличать:
 
