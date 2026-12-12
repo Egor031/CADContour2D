@@ -7,6 +7,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QTemporaryDir>
+#include <QTemporaryFile>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -337,6 +338,42 @@ TEST_F(DensityBuild, ExactCellsAcrossPagesChunksAndTileAndGroupBoundaries)
     expectClean(digest, true);
 }
 
+TEST_F(DensityBuild, CapturesInputsBeforeCallingBack)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    for (auto mutationPhase : {BuildPhase::Prepare, BuildPhase::Handoff}) {
+        SCOPED_TRACE(static_cast<int>(mutationPhase));
+        auto input = request(saved.value());
+        bool mutated = false;
+        const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+            if (progress.phase != mutationPhase || mutated) return;
+            mutated = true;
+            input.cachePath.clear();
+            input.expected = {};
+            input.cell = 0;
+            input.scratchDirectory.clear();
+            input.outputPath.clear();
+            input.limits = {};
+        }, {}});
+        EXPECT_TRUE(mutated);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        EXPECT_EQ(product->cacheId, saved.value().metadata().id);
+        EXPECT_EQ(product->pointCount, corners.size());
+        EXPECT_EQ(product->grid.cell(), 1);
+        EXPECT_EQ(product->file.path(), output());
+        expectScan(product->metrics, saved.value());
+        Oracle oracle({513, 515});
+        for (const auto point : corners)
+            oracle.count(linearIndex(point.x, 0, 513), linearIndex(point.y, 0, 515));
+        oracle.verify(output());
+        expectClean(digest, true);
+    }
+    expectClean(digest);
+}
+
 TEST_F(DensityBuild, DegenerateAxisAndGuardOwnership)
 {
     const std::array<Measurement, 4> points{{{-2, 0}, {-2, 255.5}, {-2, 256}, {-2, 258.25}}};
@@ -424,6 +461,41 @@ TEST_F(DensityBuild, DistinguishesEmptyMissingAndInvalidInput)
     auto missing = input;
     missing.cachePath = directory_.filePath(QStringLiteral("absent.cache"));
     expectError(buildDensityMap(missing), BuildErrorCode::MissingCache);
+    expectClean(digest);
+}
+
+TEST_F(DensityBuild, RejectsInvalidOutputNamesBeforeScan)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+
+    for (const auto &name : {QStringLiteral("new?.dct"), QStringLiteral("file:dct"),
+                             QStringLiteral("Nul.dct"), QStringLiteral("COM\u00b9.dct"),
+                             QStringLiteral("alias.dct "), QStringLiteral("alias.dct."),
+                             QStringLiteral("new\0.dct"), QString(256, u'x')}) {
+        SCOPED_TRACE(name.toStdString());
+        input.outputPath = directory_.filePath(name);
+        bool advanced = false;
+        const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+            advanced |= progress.phase != BuildPhase::Prepare;
+        }, {}});
+        expectError(result, BuildErrorCode::InvalidInput);
+        if (const auto *error = std::get_if<BuildError>(&result))
+            EXPECT_EQ(error->phase, BuildPhase::Prepare);
+        EXPECT_FALSE(advanced);
+    }
+    expectClean(digest);
+
+    input.outputPath = directory_.filePath(QStringLiteral(".map \u00e9 \U0001F5FA.dct"));
+    {
+        const auto result = buildDensityMap(input);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        EXPECT_EQ(product->file.path(), input.outputPath);
+        EXPECT_TRUE(QFileInfo::exists(input.outputPath));
+    }
     expectClean(digest);
 }
 
@@ -559,6 +631,63 @@ TEST_F(DensityBuild, EnforcesJointDiskPeakIncludingFutureOutputIndexOnSameVolume
         constrained.limits.*limit = total - 1;
         const auto result = buildDensityMap(constrained);
         expectError(result, BuildErrorCode::BudgetExceeded, resource);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Replay);
+        expectClean(digest);
+    }
+}
+
+TEST_F(DensityBuild, BuildsViaUncAndChargesMixedAliasesToTheSameVolume)
+{
+    const auto localRoot = QFileInfo(directory_.path()).canonicalFilePath();
+    if (localRoot.size() < 3 || localRoot.at(1) != u':' || localRoot.at(2) != u'/')
+        GTEST_SKIP() << "The test directory has no local drive path";
+    const QDir remote(QStringLiteral("//localhost/%1$%2").arg(localRoot.at(0)).arg(localRoot.mid(2)));
+    const QDir remoteScratch(remote.filePath(QStringLiteral("scratch")));
+    const auto remoteOutput = remote.filePath(QStringLiteral("counts.d"));
+    {
+        QTemporaryFile probe(remote.filePath(QStringLiteral("probe-XXXXXX")));
+        if (!probe.open() || !QFileInfo::exists(remoteScratch.filePath(QStringLiteral("neighbor.tmp"))))
+            GTEST_SKIP() << "The current token cannot use the loopback drive share";
+    }
+
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto local = request(saved.value());
+    auto unc = local;
+    unc.scratchDirectory = remoteScratch.path();
+    unc.outputPath = remoteOutput;
+    std::uint64_t total = 0;
+    {
+        const auto result = buildDensityMap(unc);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        expectScan(product->metrics, saved.value());
+        Oracle oracle({513, 515});
+        for (const auto &point : corners)
+            oracle.count(linearIndex(point.x, 0, 513), linearIndex(point.y, 0, 515));
+        oracle.verify(remoteOutput);
+        const auto size = QFileInfo(output()).size();
+        ASSERT_GT(size, 80);
+        total = product->metrics.peakScratchBytes + static_cast<std::uint64_t>(size);
+        expectClean(digest, true);
+    }
+    expectClean(digest);
+
+    for (bool useUncForScratch : {false, true}) {
+        SCOPED_TRACE(useUncForScratch);
+        auto mixed = local;
+        if (useUncForScratch)
+            mixed.scratchDirectory = unc.scratchDirectory;
+        else
+            mixed.outputPath = unc.outputPath;
+        mixed.limits.scratchVolumeBytes = mixed.limits.outputVolumeBytes = total;
+        expectRetry(mixed, digest);
+        mixed.limits.outputVolumeBytes = total - 1;
+        const auto result = buildDensityMap(mixed);
+        expectError(result, BuildErrorCode::BudgetExceeded, BuildResource::OutputVolume);
         const auto *error = std::get_if<BuildError>(&result);
         ASSERT_NE(error, nullptr);
         EXPECT_EQ(error->phase, BuildPhase::Replay);
@@ -754,6 +883,51 @@ TEST_F(DensityBuild, CancelsAtEveryPhaseIncludingAfterRenameAndCanRetry)
         EXPECT_TRUE(cancel);
         EXPECT_EQ(renamed, phase == BuildPhase::Handoff);
         expectClean(digest);
+    }
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, CancelsAfterRenameWithoutRemovingReplacement)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    const auto moved = output() + QStringLiteral(".moved");
+    const QByteArray replacement("another file at the previous output path");
+    for (const bool keepReader : {false, true}) {
+        SCOPED_TRACE(keepReader);
+        QFile reader(moved);
+        bool cancel = false;
+        const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+            if (progress.phase != BuildPhase::Handoff || cancel) return;
+            ASSERT_TRUE(QFile::rename(output(), moved));
+            ASSERT_TRUE(writeFile(output(), replacement));
+            if (keepReader)
+                ASSERT_TRUE(reader.open(QIODevice::ReadOnly));
+            cancel = true;
+        }, [&] { return cancel; }});
+        ASSERT_TRUE(cancel);
+        expectError(result, BuildErrorCode::Cancelled);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Handoff);
+        EXPECT_EQ(readFile(output()), replacement);
+        EXPECT_EQ(QFileInfo::exists(moved), keepReader);
+        if (keepReader) {
+            ASSERT_TRUE(error->cleanup);
+            EXPECT_EQ(error->cleanup->path, moved);
+            EXPECT_EQ(error->cleanup->error.code, cache::ErrorCode::CleanupFailed);
+            EXPECT_EQ(error->cleanup->error.operation, cache::Operation::Remove);
+            EXPECT_NE(error->cleanup->error.deviceCode, 0);
+            reader.close();
+            ASSERT_TRUE(QFile::remove(moved));
+        } else {
+            EXPECT_FALSE(error->cleanup);
+        }
+        EXPECT_FALSE(error->secondaryCleanup);
+        expectClean(digest, true);
+        ASSERT_TRUE(QFile::remove(output()));
     }
     expectRetry(input, digest);
 }

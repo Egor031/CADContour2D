@@ -30,6 +30,7 @@ add_library(cadcontour_cache STATIC
     src/cache/binary_codec.h src/cache/binary_codec.cpp
     src/cache/point_cache_format.h src/cache/point_cache_format.cpp
     src/cache/cache_file.h src/cache/cache_file.cpp
+    src/cache/windows_file_name.h
     src/cache/point_stream_sort.h src/cache/point_stream_sort.cpp
     src/cache/cache_writer.h src/cache/cache_writer.cpp
     src/cache/cache_reader.h src/cache/cache_reader.cpp

@@ -450,7 +450,8 @@ TEST_F(ImportApplication, GuardDestructionRunsOnWorkerForAcceptDiscardAndExecuti
             auto *guard = cache::CacheFileTestAccess::guard(outcome.imported->data.cache);
             const auto worker = QThread::currentThread();
             EXPECT_EQ(guard->thread(), worker);
-            EXPECT_TRUE(guard->autoRemove());
+            EXPECT_FALSE(guard->isOpen());
+            EXPECT_FALSE(guard->autoRemove());
             path = outcome.imported->data.cache.path();
             QObject::connect(guard, &QObject::destroyed, [&, worker] {
                 EXPECT_EQ(QThread::currentThread(), worker);

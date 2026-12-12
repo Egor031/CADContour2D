@@ -1,11 +1,14 @@
 #include "density_build_test_access.h"
 
+#include "cache/windows_file_name.h"
 #include "density_tile_format.h"
 
 #include <QDir>
 #include <QFileInfo>
-#include <QStorageInfo>
 #include <QTemporaryFile>
+
+#define NOMINMAX
+#include <Windows.h>
 
 #include <algorithm>
 #include <bit>
@@ -15,6 +18,7 @@
 #include <limits>
 #include <map>
 #include <memory_resource>
+#include <string>
 #include <utility>
 
 namespace cadcontour::density {
@@ -73,10 +77,34 @@ bool missing(const QString &path)
         || error == std::errc::no_such_file_or_directory;
 }
 
-bool sameVolume(const QStorageInfo &a, const QStorageInfo &b)
+std::wstring nativeDirectoryPath(const QString &path)
 {
-    return a.rootPath().compare(b.rootPath(), Qt::CaseInsensitive) == 0
-        || (!a.device().isEmpty() && a.device() == b.device() && a.subvolume() == b.subvolume());
+    const auto native = QDir::toNativeSeparators(path).toStdWString();
+    if (native.starts_with(LR"(\\?\)") || native.starts_with(LR"(\\.\)")) return native;
+    if (native.starts_with(LR"(\\)")) return LR"(\\?\UNC\)" + native.substr(2);
+    return LR"(\\?\)" + native;
+}
+
+std::optional<std::uint64_t> availableBytes(std::wstring directory)
+{
+    // GetDiskFreeSpaceExW requires a trailing separator for UNC paths.
+    if (!directory.ends_with(L'\\')) directory.push_back(L'\\');
+    ULARGE_INTEGER available{};
+    if (!GetDiskFreeSpaceExW(directory.c_str(), &available, nullptr, nullptr)) return std::nullopt;
+    return available.QuadPart;
+}
+
+std::optional<std::uint64_t> volumeSerial(const std::wstring &directory)
+{
+    const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
+                                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) return std::nullopt;
+    FILE_ID_INFO info{};
+    const auto identified = GetFileInformationByHandleEx(handle, FileIdInfo, &info, sizeof(info));
+    CloseHandle(handle);
+    if (!identified || !info.VolumeSerialNumber) return std::nullopt;
+    return info.VolumeSerialNumber;
 }
 
 QString existingDirectory(const QString &path)
@@ -155,7 +183,7 @@ private:
     void constrainOutput(std::uint64_t bytes, BuildResource resource);
     void checkVolumes(std::uint64_t scratch, std::uint64_t output) const;
 
-    const BuildRequest &request_;
+    const BuildRequest request_;
     const BuildLimits &limits_ = request_.limits;
     const BuildCallbacks &callbacks_;
     const ScratchIoHook *scratchHook_;
@@ -319,6 +347,12 @@ void Builder::prepare()
     const auto fixed = pathBytes ? checked::add(65536, *pathBytes) : std::nullopt;
     if (!fixed) address();
     reserve(*fixed);
+    if (request_.outputPath.contains(u'\0'))
+        throw error(BuildErrorCode::InvalidInput, QStringLiteral("Density output path contains a null character"));
+    const QFileInfo destination(request_.outputPath);
+    if (const auto detail = cache::file::windowsFileNameError(destination.fileName()); !detail.isEmpty())
+        throw error(BuildErrorCode::InvalidInput, QStringLiteral("Invalid density output filename: ") + detail);
+
     admitFiles(0, 1, false);
     if (!limits_.readerBytes)
         budget(BuildResource::ReaderMemory, QStringLiteral("No cache reader memory budget"));
@@ -367,19 +401,29 @@ void Builder::prepare()
     grid_ = std::get<RasterGrid>(raster);
 
     scratchDirectory_ = existingDirectory(request_.scratchDirectory);
-    outputDirectory_ = existingDirectory(QFileInfo(request_.outputPath).absolutePath());
-    if (scratchDirectory_.isEmpty() || outputDirectory_.isEmpty() || QFileInfo::exists(request_.outputPath))
+    outputDirectory_ = existingDirectory(destination.absolutePath());
+    if (scratchDirectory_.isEmpty() || outputDirectory_.isEmpty() || destination.exists())
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Density build needs existing directories and a new output file"));
-    QStorageInfo scratchVolume(scratchDirectory_);
-    QStorageInfo outputVolume(outputDirectory_);
-    if (!scratchVolume.isReady() || scratchVolume.bytesAvailable() < 0
-        || !outputVolume.isReady() || outputVolume.bytesAvailable() < 0)
+    const auto scratchPath = nativeDirectoryPath(scratchDirectory_);
+    const auto outputPath = nativeDirectoryPath(outputDirectory_);
+    const auto scratchAvailable = availableBytes(scratchPath);
+    const auto outputAvailable = availableBytes(outputPath);
+    if (!scratchAvailable || !outputAvailable)
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Cannot determine density build volume availability"));
-    sharedVolume_ = sameVolume(scratchVolume, outputVolume);
-    availableScratch_ = static_cast<std::uint64_t>(scratchVolume.bytesAvailable());
+    sharedVolume_ = true;
+    if (scratchPath != outputPath) {
+        // The metadata probes run one at a time alongside the open cache.
+        admitFiles(0, 2, false);
+        const auto scratchSerial = volumeSerial(scratchPath);
+        const auto outputSerial = volumeSerial(outputPath);
+        admitFiles(0, 2, true);
+        // Providers can omit volume identity. In that case use the joint budget.
+        sharedVolume_ = !scratchSerial || !outputSerial || *scratchSerial == *outputSerial;
+    }
+    availableScratch_ = *scratchAvailable;
     if (limits_.outputBytes < detail::headerBytes)
         budget(BuildResource::OutputBytes, QStringLiteral("Density output budget cannot hold its envelope"));
-    if (static_cast<std::uint64_t>(outputVolume.bytesAvailable()) < detail::headerBytes)
+    if (*outputAvailable < detail::headerBytes)
         budget(BuildResource::FreeSpace, QStringLiteral("Insufficient reported free space for density output"));
     const auto raw = checked::multiply(reader_->metadata().pointCount, sizeof(std::uint32_t));
     if (!raw || !checked::fileOffset(*raw)) address();
@@ -617,15 +661,14 @@ void Builder::replay()
     reserve(groupBytes + tileBytes);
     reserve(limits_.writerIndexBytes);
     reserve(limits_.writerCodecBytes);
-    QStorageInfo outputVolume(outputDirectory_);
-    const auto available = outputVolume.bytesAvailable();
-    if (!outputVolume.isReady() || available < 0)
+    const auto available = availableBytes(nativeDirectoryPath(outputDirectory_));
+    if (!available)
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Cannot determine density output volume availability"));
     outputLimit_ = limits_.outputBytes;
     if (sharedVolume_)
         constrainOutput(limits_.scratchVolumeBytes - scratchEnd_, BuildResource::ScratchVolume);
     constrainOutput(limits_.outputVolumeBytes - (sharedVolume_ ? scratchEnd_ : 0), BuildResource::OutputVolume);
-    constrainOutput(static_cast<std::uint64_t>(available), BuildResource::FreeSpace);
+    constrainOutput(*available, BuildResource::FreeSpace);
     if (outputLimit_ < detail::headerBytes)
         budget(outputConstraint_, QStringLiteral("Remaining density output space cannot hold its envelope"));
     outputLimit_ = std::min(outputLimit_, static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()));
@@ -701,6 +744,13 @@ BuildResult Builder::run()
         scan();
         replay();
         phase(BuildPhase::Finalize, 1);
+        // The publication guard briefly overlaps with the staging handle.
+        // Replay has consumed scratch, so free its handle before sealing D.
+        if (auto failure = discardScratch()) {
+            auto result = error(BuildErrorCode::Cleanup, failure->error.detail);
+            result.cleanup = std::move(failure);
+            throw result;
+        }
         auto finished = writer_->finish(callbacks_.isCancelled);
         if (auto *failure = std::get_if<Error>(&finished)) tileFailure(*failure);
         published_.emplace(std::move(std::get<cache::PublishedFile>(finished)));
@@ -708,11 +758,6 @@ BuildResult Builder::run()
         metrics_.readback = writer_->readbackMetrics();
         writer_.reset();
         checkpoint();
-        if (auto failure = discardScratch()) {
-            auto result = error(BuildErrorCode::Cleanup, failure->error.detail);
-            result.cleanup = std::move(failure);
-            throw result;
-        }
         phase(BuildPhase::Handoff, 1);
         progress(1, 1);
         metrics_.phaseNs[static_cast<std::size_t>(phase_)] = elapsed(started_);

@@ -3,7 +3,12 @@
 #include <QDir>
 #include <QFileInfo>
 
+#define NOMINMAX
+#include <Windows.h>
+#include <io.h>
+
 #include <new>
+#include <string>
 
 namespace cadcontour::cache {
 namespace {
@@ -51,6 +56,38 @@ std::optional<FileCleanupError> discardTemporary(std::unique_ptr<QTemporaryFile>
     auto error = makeError(ErrorCode::CleanupFailed, Phase::Cleanup, Operation::Remove,
                            file->errorString(), {}, static_cast<int>(file->error()));
     return FileCleanupError{path, std::move(error)};
+}
+
+constexpr DWORD shareFile = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+DWORD removePublishedFile(HANDLE handle) noexcept
+{
+    const auto removal = ReOpenFile(handle, DELETE, shareFile, 0);
+    if (removal == INVALID_HANDLE_VALUE)
+        return GetLastError();
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    const auto error = SetFileInformationByHandle(removal, FileDispositionInfo, &disposition, sizeof(disposition))
+        ? ERROR_SUCCESS : GetLastError();
+    CloseHandle(removal);
+    return error;
+}
+
+QString currentFilePath(HANDLE handle)
+{
+    constexpr DWORD flags = FILE_NAME_OPENED | VOLUME_NAME_DOS;
+    const auto capacity = GetFinalPathNameByHandleW(handle, nullptr, 0, flags);
+    if (!capacity)
+        return {};
+    std::wstring name(capacity, L'\0');
+    const auto length = GetFinalPathNameByHandleW(handle, name.data(), capacity, flags);
+    if (!length || length >= capacity)
+        return {};
+    auto path = QDir::fromNativeSeparators(QString::fromWCharArray(name.data(), length));
+    if (path.startsWith(u"//?/UNC/", Qt::CaseInsensitive))
+        return QStringLiteral("//") + path.sliced(8);
+    if (path.startsWith(u"//?/"))
+        path.remove(0, 4);
+    return path;
 }
 } // namespace
 
@@ -110,22 +147,51 @@ Status flush(QFileDevice &device)
 }
 } // namespace file
 
-PublishedFile::PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path) noexcept
-    : file_(std::move(file)), path_(std::move(path)) {}
-QString PublishedFile::path() const noexcept { return file_ ? path_ : QString{}; }
+void PublishedFile::CloseNativeHandle::operator()(void *handle) const noexcept { CloseHandle(handle); }
+
+PublishedFile::PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path, NativeHandle handle) noexcept
+    : file_(std::move(file)), path_(std::move(path)), handle_(std::move(handle)) {}
+
+PublishedFile::~PublishedFile()
+{
+    if (handle_)
+        removePublishedFile(handle_.get());
+}
+
+PublishedFile &PublishedFile::operator=(PublishedFile &&other) noexcept
+{
+    if (this != &other) {
+        PublishedFile old(std::move(*this));
+        file_ = std::move(other.file_);
+        path_ = std::move(other.path_);
+        handle_ = std::move(other.handle_);
+    }
+    return *this;
+}
+
+QString PublishedFile::path() const noexcept { return handle_ ? path_ : QString{}; }
 QString PublishedFile::releaseToOwner() noexcept
 {
-    const auto name = path(); // prepare the returned path while cleanup still owns the file
-    if (file_) {
-        file_->setAutoRemove(false);
-        file_.reset();
-    }
+    const auto name = path();
+    handle_.reset();
+    file_.reset();
     return name;
 }
 
 std::optional<FileCleanupError> PublishedFile::discard()
 {
-    return discardTemporary(std::move(file_));
+    if (!handle_)
+        return {};
+    auto handle = std::move(handle_);
+    file_.reset();
+    const auto failure = removePublishedFile(handle.get());
+    if (!failure)
+        return {};
+    const auto currentPath = currentFilePath(handle.get());
+    return FileCleanupError{currentPath.isEmpty() ? path_ : currentPath,
+        makeError(ErrorCode::CleanupFailed, Phase::Cleanup, Operation::Remove,
+                  QStringLiteral("Cannot remove the published file by handle (Windows error %1)").arg(failure),
+                  {}, static_cast<int>(failure))};
 }
 
 StagedFile::StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath)
@@ -219,13 +285,27 @@ Result<PublishedFile> StagedFile::publish(std::uint64_t expected, ContextValidat
                               QStringLiteral("Unexpected file size")));
     if (auto s = file::seek(*file_, 0); !s) return fail(s.error());
     if (auto s = validator(*file_, expected, context); !s) return fail(s.error());
-    // Keep autoRemove enabled across rename and the noexcept transfer to guard.
+    // Retain the staged object across rename, with sharing compatible with Qt readers.
+    // DELETE access is acquired only during discard.
+    const auto descriptor = file_->handle();
+    const auto nativeHandle = descriptor >= 0
+        ? reinterpret_cast<HANDLE>(_get_osfhandle(descriptor)) : INVALID_HANDLE_VALUE;
+    const auto identity = nativeHandle != INVALID_HANDLE_VALUE
+        ? ReOpenFile(nativeHandle, FILE_READ_ATTRIBUTES, shareFile, 0) : INVALID_HANDLE_VALUE;
+    if (identity == INVALID_HANDLE_VALUE) {
+        const auto failure = nativeHandle != INVALID_HANDLE_VALUE ? GetLastError() : ERROR_INVALID_HANDLE;
+        return fail(makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
+                              QStringLiteral("Cannot retain the file for publication (Windows error %1)").arg(failure),
+                              {}, static_cast<int>(failure)));
+    }
+    PublishedFile::NativeHandle guard(identity);
     if (!file_->rename(finalPath_)) {
         auto e = ioError(*file_, ErrorCode::PublishFailed, Operation::Publish);
         e.phase = Phase::Publication;
         return fail(std::move(e));
     }
-    return PublishedFile{std::move(file_), finalPath_};
+    file_->setAutoRemove(false);
+    return PublishedFile{std::move(file_), finalPath_, std::move(guard)};
 }
 
 } // namespace cadcontour::cache

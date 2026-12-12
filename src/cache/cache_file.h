@@ -31,21 +31,27 @@ struct FileCleanupError {
 class PublishedFile {
 public:
     PublishedFile(PublishedFile &&) noexcept = default;
-    PublishedFile &operator=(PublishedFile &&) noexcept = default;
+    PublishedFile &operator=(PublishedFile &&other) noexcept;
+    ~PublishedFile();
     PublishedFile(const PublishedFile &) = delete;
     PublishedFile &operator=(const PublishedFile &) = delete;
     QString path() const noexcept;
     // Caller becomes responsible for the persistent file. No deletion on destruction.
     QString releaseToOwner() noexcept;
-    // Close and remove the owned file. On failure report the remaining path and
-    // relinquish ownership so destruction does not hide a second attempt.
+    // Remove the owned file by its native handle, even if it has been renamed.
+    // Report failure and relinquish ownership so destruction does not retry.
     std::optional<FileCleanupError> discard();
 private:
     friend class StagedFile;
     friend class CacheFileTestAccess;
-    PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path) noexcept;
+    struct CloseNativeHandle {
+        void operator()(void *handle) const noexcept;
+    };
+    using NativeHandle = std::unique_ptr<void, CloseNativeHandle>;
+    PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path, NativeHandle handle) noexcept;
     std::unique_ptr<QTemporaryFile> file_;
     QString path_;
+    NativeHandle handle_;
 };
 
 class StagedFile {

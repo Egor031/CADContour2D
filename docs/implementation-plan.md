@@ -457,7 +457,7 @@ LOD и необязательный PNG-export разделены по
   не публикуют partial и очищают scratch. Проверены applicability и сохранность
   прежних данных; никаких неподтверждённых CPU/time/max map size нормативов.
 
-**06.3.1. Построение точных counts из Point Cache через C1 — реализовано, готово к ревью.**
+**06.3.1. Построение точных counts из Point Cache через C1 — готово к повторному ревью.**
 Синхронный headless-вызов [`density::buildDensityMap`](../src/density/density_build.h)
 принимает пути, `CacheMetadata`, `cell`, явные лимиты и callbacks. Он возвращает
 `PublishedFile`, `CacheId`, точное число измерений, `RasterGrid` и метрики.

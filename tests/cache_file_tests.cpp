@@ -300,6 +300,40 @@ TEST(CachePublication, ExistingTargetIsNeverReplacedOrRemoved)
     EXPECT_FALSE(QFile::exists(temporary)); EXPECT_EQ(readFile(path), QByteArray("foreign"));
 }
 
+TEST(CachePublication, MoveAssignmentAndDestructionDiscardOnlyTheirPublishedFiles)
+{
+    QTemporaryDir dir; ASSERT_TRUE(dir.isValid());
+    const auto first = dir.filePath(QStringLiteral("first.bin"));
+    const auto second = dir.filePath(QStringLiteral("second.bin"));
+    const auto movedFirst = first + QStringLiteral(".moved");
+    const auto movedSecond = second + QStringLiteral(".moved");
+    {
+        auto firstStage = StagedFile::create(first); ASSERT_TRUE(firstStage);
+        auto secondStage = StagedFile::create(second); ASSERT_TRUE(secondStage);
+        ASSERT_TRUE(firstStage.value()->write(payload));
+        ASSERT_TRUE(secondStage.value()->write(payload));
+        auto firstFile = firstStage.value()->publish(payload.size(), validateSmallFile); ASSERT_TRUE(firstFile);
+        auto secondFile = secondStage.value()->publish(payload.size(), validateSmallFile); ASSERT_TRUE(secondFile);
+        const auto replace = [](const QString &published, const QString &moved) {
+            ASSERT_TRUE(QFile::rename(published, moved));
+            QFile replacement(published);
+            ASSERT_TRUE(replacement.open(QIODevice::WriteOnly | QIODevice::NewOnly));
+            ASSERT_EQ(replacement.write("foreign"), 7);
+        };
+        ASSERT_NO_FATAL_FAILURE(replace(first, movedFirst));
+        ASSERT_NO_FATAL_FAILURE(replace(second, movedSecond));
+        firstFile.value() = std::move(secondFile.value());
+        EXPECT_EQ(firstFile.value().path(), second);
+        EXPECT_TRUE(secondFile.value().path().isEmpty());
+        EXPECT_FALSE(QFile::exists(movedFirst));
+        EXPECT_TRUE(QFile::exists(movedSecond));
+        EXPECT_EQ(readFile(first), QByteArray("foreign"));
+    }
+    EXPECT_FALSE(QFile::exists(movedSecond));
+    EXPECT_EQ(readFile(first), QByteArray("foreign"));
+    EXPECT_EQ(readFile(second), QByteArray("foreign"));
+}
+
 TEST(CachePublication, RenameFailureDoesNotRemoveForeignDirectory)
 {
     QTemporaryDir dir; ASSERT_TRUE(dir.isValid());

@@ -1,5 +1,7 @@
 #include "project_storage.h"
 
+#include "cache/windows_file_name.h"
+
 #include <QDir>
 #include <QFileInfo>
 
@@ -17,17 +19,6 @@ QString cacheUuid(const cache::CacheId &id)
     return QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), 16))
         .toString(QUuid::WithoutBraces);
 }
-bool reserved(const QString &component)
-{
-    const auto stem = component.section(u'.', 0, 0).trimmed().toUpper();
-    if (stem == u"CON" || stem == u"PRN" || stem == u"AUX" || stem == u"NUL"
-        || stem == u"CONIN$" || stem == u"CONOUT$") return true;
-    if (stem.size() == 4 && (stem.startsWith(u"COM") || stem.startsWith(u"LPT"))) {
-        const auto c = stem[3];
-        return (c >= u'1' && c <= u'9') || c == QChar(0x00b9) || c == QChar(0x00b2) || c == QChar(0x00b3);
-    }
-    return false;
-}
 } // namespace
 
 QString pointCacheRelativePath(QUuid storageId, const cache::CacheId &cacheId)
@@ -42,19 +33,8 @@ Status validateDatasetPath(const QString &path)
         return invalid(QStringLiteral("Expected a portable relative path using forward slashes"));
     const auto components = path.split(u'/');
     for (const auto &part : components) {
-        if (part.isEmpty() || part == u"." || part == u".." || part.endsWith(u'.')
-            || part.endsWith(u' ') || reserved(part) || part.size() > 255)
-            return invalid(QStringLiteral("Empty, ambiguous or reserved path component"));
-        for (qsizetype i = 0; i < part.size(); ++i) {
-            const auto c = part[i];
-            if (c.unicode() < 32 || c == u'<' || c == u'>' || c == u'"'
-                || c == u'|' || c == u'?' || c == u'*')
-                return invalid(QStringLiteral("Invalid Windows filename character"));
-            if (c.isHighSurrogate()) {
-                if (++i >= part.size() || !part[i].isLowSurrogate())
-                    return invalid(QStringLiteral("Invalid Unicode path"));
-            } else if (c.isLowSurrogate()) return invalid(QStringLiteral("Invalid Unicode path"));
-        }
+        auto detail = cache::file::windowsFileNameError(part);
+        if (!detail.isEmpty()) return invalid(std::move(detail));
     }
     return std::monostate{};
 }

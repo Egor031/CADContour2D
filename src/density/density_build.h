@@ -99,6 +99,7 @@ struct BuildProduct {
 using BuildResult = std::variant<BuildProduct, BuildError>;
 
 // Synchronous worker entry point. Keep the immutable cache alive throughout.
+// The request, including its limits, is captured before the first callback.
 // Callbacks run synchronously, must not throw, and must not reenter this build.
 // The output guard owns the new file until the owner calls releaseToOwner().
 BuildResult buildDensityMap(const BuildRequest &request, const BuildCallbacks &callbacks = {});
