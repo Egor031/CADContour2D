@@ -259,11 +259,15 @@ OperationWork densityBuildWork(std::shared_ptr<const DatasetLocation> location,
                     // The resolver is a path observation. Verify the actual reader
                     // object before reading its header, while the lease denies writes/deletes.
                     auto repeated = persistence::resolveDatasetPath(leased.root, leased.relative);
-                    if (!repeated)
-                        return rejectSource(pathFailure(repeated.error()), cache::ErrorCode::OpenFailed);
+                    if (!repeated) {
+                        auto failure = pathFailure(repeated.error());
+                        failure.densityError->detail = QStringLiteral("Cannot resolve Point Cache at %1: %2")
+                            .arg(leased.path, failure.densityError->detail);
+                        return rejectSource(std::move(failure), cache::ErrorCode::OpenFailed);
+                    }
                     if (!repeated.value().exists)
                         return rejectSource(prepareFailure(BuildErrorCode::MissingCache,
-                            QStringLiteral("Point Cache is missing")), cache::ErrorCode::OpenFailed);
+                            QStringLiteral("Point Cache is missing at %1").arg(leased.path)), cache::ErrorCode::OpenFailed);
                     std::uint32_t systemCode = 0;
                     const auto actual = persistence::observeDatasetFileIdentity(opened, &systemCode);
                     if (!actual)

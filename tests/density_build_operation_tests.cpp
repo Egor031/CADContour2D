@@ -16,12 +16,16 @@
 
 #include <array>
 #include <cstdint>
+#include <exception>
 #include <memory>
 #include <numeric>
 #include <optional>
 #include <span>
+#include <string>
 #include <utility>
 #include <vector>
+
+extern "C" decltype(&GetFileAttributesW) __imp_GetFileAttributesW;
 
 namespace {
 
@@ -358,6 +362,172 @@ TEST_F(DensityBuildOperation, AbsentLeafAndDifferentCacheAreDistinctAndPreserveP
     ASSERT_TRUE(QFile::rename(original, cachePath()));
     expectFixtureCounts(retained);
     expectPreserved({attemptName(retained)});
+}
+
+class RepeatedResolverFault {
+public:
+    enum class Mode { ReparsePoint, AccessDenied, MissingLeaf };
+
+    RepeatedResolverFault(OperationRunner &runner, const QString &path, Mode mode)
+        : runner_(runner), path_(QDir::toNativeSeparators(path).toStdWString()), mode_(mode),
+          original_(__imp_GetFileAttributesW)
+    {
+        OperationRunnerTestAccess::afterProgress(runner_, [this](const OperationProgress &progress) {
+            if (progress.phase == OperationPhase::DensityScan) sawScan = true;
+            if (progress.phase != OperationPhase::Preparing || ++prepareReports != 2) return;
+            // This report precedes opening CacheReader, so only the read lease can deny writes.
+            const auto handle = CreateFileW(path_.c_str(), GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (handle == INVALID_HANDLE_VALUE) leaseHeld = GetLastError() == ERROR_SHARING_VIOLATION;
+            else CloseHandle(handle);
+        });
+        active_ = this;
+        replace(getAttributes);
+    }
+
+    ~RepeatedResolverFault()
+    {
+        if (runner_.busy()) runner_.drain();
+        replace(original_);
+        active_ = nullptr;
+    }
+
+    unsigned observations = 0;
+    unsigned prepareReports = 0;
+    bool leaseHeld = false;
+    bool sawScan = false;
+
+private:
+    static void replace(decltype(&GetFileAttributesW) function) noexcept
+    {
+        // The import belongs to this test executable. The worker is joined before restoration.
+        auto &slot = __imp_GetFileAttributesW;
+        DWORD protection = 0, ignored = 0;
+        if (!VirtualProtect(&slot, sizeof(slot), PAGE_READWRITE, &protection)) std::terminate();
+        slot = function;
+        if (!VirtualProtect(&slot, sizeof(slot), protection, &ignored)) std::terminate();
+    }
+
+    static DWORD WINAPI getAttributes(LPCWSTR path)
+    {
+        auto &self = *active_;
+        if (_wcsicmp(path, self.path_.c_str()) != 0 || ++self.observations != 2)
+            return self.original_(path);
+        if (self.mode_ == Mode::ReparsePoint) return FILE_ATTRIBUTE_REPARSE_POINT;
+        SetLastError(self.mode_ == Mode::AccessDenied ? ERROR_ACCESS_DENIED : ERROR_FILE_NOT_FOUND);
+        return INVALID_FILE_ATTRIBUTES;
+    }
+
+    static inline RepeatedResolverFault *active_ = nullptr;
+    OperationRunner &runner_;
+    std::wstring path_;
+    Mode mode_;
+    decltype(&GetFileAttributesW) original_;
+};
+
+TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAndAllowRetry)
+{
+    const auto retained = acceptFixture(build());
+    ASSERT_FALSE(retained.isEmpty());
+    const auto retainedDigest = digest(retained);
+    ASSERT_EQ(retainedDigest.size(), 32);
+    const auto storageRoot = QFileInfo(project()).canonicalFilePath();
+    ASSERT_FALSE(storageRoot.isEmpty());
+    const auto sourcePath = QDir(storageRoot).filePath(relativePath());
+
+    using Mode = RepeatedResolverFault::Mode;
+    using PathError = persistence::ErrorCode;
+    struct Scenario {
+        Mode mode;
+        FailureCategory category;
+        BuildErrorCode buildCode;
+        std::optional<PathError> pathCode;
+        QString cause;
+    };
+    const Scenario scenarios[]{
+        {Mode::ReparsePoint, FailureCategory::InvalidInput, BuildErrorCode::CacheIo,
+            PathError::InvalidReference, QStringLiteral("reparse point")},
+        {Mode::AccessDenied, FailureCategory::ResourceUnavailable, BuildErrorCode::CacheIo,
+            PathError::FileIO, QStringLiteral("Win32 5")},
+        {Mode::MissingLeaf, FailureCategory::ResourceUnavailable, BuildErrorCode::MissingCache,
+            {}, QStringLiteral("missing")}
+    };
+    QStringList retainedAttempts{attemptName(retained)};
+    for (const auto &scenario : scenarios) {
+        SCOPED_TRACE(scenario.cause.toStdString());
+        const auto checkDetail = [&](const QString &detail) {
+            const auto normalized = QDir::fromNativeSeparators(detail);
+            EXPECT_TRUE(normalized.contains(storageRoot, Qt::CaseInsensitive)
+                && normalized.contains(relativePath(), Qt::CaseInsensitive)) << detail.toStdString();
+            EXPECT_TRUE(detail.contains(scenario.cause, Qt::CaseInsensitive)) << detail.toStdString();
+        };
+        const auto checkDiagnostics = [&](const OperationFailure &failure) {
+            EXPECT_EQ(failure.reason, FailureReason::DensityBuildFailed);
+            EXPECT_EQ(failure.category, scenario.category);
+            EXPECT_EQ(failure.phase, OperationPhase::Preparing);
+            EXPECT_FALSE(failure.densityDirectoryCleanupError);
+            EXPECT_FALSE(failure.densityCleanupError);
+            ASSERT_TRUE(failure.densityError);
+            const auto &buildError = *failure.densityError;
+            EXPECT_EQ(buildError.phase, BuildPhase::Prepare);
+            EXPECT_EQ(buildError.code, scenario.buildCode);
+            {
+                SCOPED_TRACE("Build detail");
+                checkDetail(buildError.detail);
+            }
+            ASSERT_TRUE(buildError.cacheError);
+            const auto &readerError = *buildError.cacheError;
+            EXPECT_EQ(readerError.code, cache::ErrorCode::OpenFailed);
+            EXPECT_EQ(readerError.phase, cache::Phase::CacheRead);
+            EXPECT_EQ(readerError.operation, cache::Operation::Open);
+            {
+                SCOPED_TRACE("Reader detail");
+                checkDetail(readerError.detail);
+            }
+            ASSERT_EQ(bool(failure.densityPathError), bool(scenario.pathCode));
+            if (scenario.pathCode) {
+                EXPECT_EQ(failure.densityPathError->code, *scenario.pathCode);
+                EXPECT_EQ(failure.densityPathError->field, QStringLiteral("path"));
+                EXPECT_TRUE(failure.densityPathError->detail.contains(scenario.cause, Qt::CaseInsensitive));
+            }
+        };
+
+        {
+            RepeatedResolverFault fault(runner_, sourcePath, scenario.mode);
+            ASSERT_TRUE(begin(build()));
+            ASSERT_TRUE(awaitReady());
+            {
+                SCOPED_TRACE("Ready");
+                const auto lease = runner_.leaseReady(id_);
+                ASSERT_TRUE(lease);
+                EXPECT_EQ(lease.outcome().status, WorkerStatus::Failed);
+                EXPECT_FALSE(lease.outcome().density);
+                EXPECT_FALSE(lease.outcome().product);
+                checkDiagnostics(lease.outcome().failure);
+                ASSERT_TRUE(runner_.decide(id_, PublicationDecision::Discard));
+            }
+            ASSERT_TRUE(finish());
+            ASSERT_TRUE(terminal_);
+            {
+                SCOPED_TRACE("released");
+                EXPECT_EQ(terminal_->status, WorkerStatus::Failed);
+                EXPECT_FALSE(terminal_->cleanupWarning);
+                checkDiagnostics(terminal_->failure);
+            }
+            EXPECT_EQ(fault.observations, 2u);
+            EXPECT_EQ(fault.prepareReports, 2u);
+            EXPECT_TRUE(fault.leaseHeld);
+            EXPECT_FALSE(fault.sawScan);
+        }
+        expectPreserved(retainedAttempts);
+        EXPECT_EQ(digest(retained), retainedDigest);
+        const auto retried = acceptFixture(build());
+        ASSERT_FALSE(retried.isEmpty());
+        expectFixtureCounts(retried);
+        retainedAttempts.append(attemptName(retried));
+        expectPreserved(retainedAttempts);
+    }
+    expectFixtureCounts(retained);
 }
 
 TEST_F(DensityBuildOperation, ObservedBindingRejectsByteIdenticalReplacement)
