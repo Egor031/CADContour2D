@@ -144,7 +144,14 @@ struct TileWriter::Impl {
             return fromIo(result.error(), Phase::Payload, key);
         writes.payloadBytes += length;
         ++writes.payloadCalls;
-        entries[size++] = {key, cursor, length, detail::crc32(rawSpan), countBytes};
+        // Fill the allocated slot directly to keep the append within the index budget.
+        auto &entry = entries[size];
+        entry.key = key;
+        entry.offset = cursor;
+        entry.length = length;
+        entry.rawCrc = detail::crc32(rawSpan);
+        entry.countBytes = countBytes;
+        ++size;
         cursor = *end;
         return {};
     }

@@ -692,6 +692,43 @@ TEST(DensityTileStore, BudgetsRefuseIndexCodecAndOutputIncludingFutureIndex)
     EXPECT_EQ((*reader)->metrics().payloadCalls, 0u);
 }
 
+TEST(DensityTileStore, FirstAppendFitsOneIndexEntry)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("first-index-entry.density"));
+    const std::array<std::uint64_t, 1> counts{17};
+    constexpr std::uint64_t entryStorageBytes = 40;
+    auto limits = budgets;
+
+    for (const auto indexBudget : {entryStorageBytes - 1, entryStorageBytes}) {
+        SCOPED_TRACE(indexBudget);
+        limits.indexBytes = indexBudget;
+        auto created = TileWriter::create(path, {1, 1}, limits);
+        auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+        ASSERT_NE(writer, nullptr);
+        const auto appended = (*writer)->append({0, 0}, counts);
+        if (indexBudget < entryStorageBytes) {
+            ASSERT_TRUE(appended);
+            EXPECT_EQ(appended->code, ErrorCode::BudgetExceeded);
+            EXPECT_EQ(appended->phase, Phase::Index);
+            EXPECT_EQ((*writer)->metrics().peakIndexBytes, 0u);
+            EXPECT_EQ((*writer)->metrics().payloadCalls, 0u);
+            expectError((*writer)->finish(), ErrorCode::InvalidInput);
+        } else {
+            ASSERT_FALSE(appended);
+            EXPECT_EQ((*writer)->metrics().peakIndexBytes, entryStorageBytes);
+            EXPECT_EQ((*writer)->metrics().payloadCalls, 1u);
+            const auto sealed = (*writer)->finish();
+            const auto *error = std::get_if<Error>(&sealed);
+            ASSERT_NE(error, nullptr);
+            EXPECT_EQ(error->code, ErrorCode::BudgetExceeded);
+            EXPECT_EQ(error->phase, Phase::Index);
+        }
+        EXPECT_TRUE(artifacts(directory).isEmpty());
+    }
+}
+
 TEST(DensityTileStore, IndexGrowthBudgetIncludesBothOldAndNewStorage)
 {
     QTemporaryDir directory;
