@@ -77,23 +77,6 @@ bool missing(const QString &path)
         || error == std::errc::no_such_file_or_directory;
 }
 
-std::wstring nativeDirectoryPath(const QString &path)
-{
-    const auto native = QDir::toNativeSeparators(path).toStdWString();
-    if (native.starts_with(LR"(\\?\)") || native.starts_with(LR"(\\.\)")) return native;
-    if (native.starts_with(LR"(\\)")) return LR"(\\?\UNC\)" + native.substr(2);
-    return LR"(\\?\)" + native;
-}
-
-std::optional<std::uint64_t> availableBytes(std::wstring directory)
-{
-    // GetDiskFreeSpaceExW requires a trailing separator for UNC paths.
-    if (!directory.ends_with(L'\\')) directory.push_back(L'\\');
-    ULARGE_INTEGER available{};
-    if (!GetDiskFreeSpaceExW(directory.c_str(), &available, nullptr, nullptr)) return std::nullopt;
-    return available.QuadPart;
-}
-
 std::optional<std::uint64_t> volumeSerial(const std::wstring &directory)
 {
     const auto handle = CreateFileW(directory.c_str(), FILE_READ_ATTRIBUTES,
@@ -161,6 +144,7 @@ private:
     [[noreturn]] void malformed(std::uint64_t offset) const;
     [[noreturn]] void cacheFailure(const cache::Error &cause, BuildErrorCode code) const;
     [[noreturn]] void tileFailure(const Error &cause) const;
+    std::uint64_t availableBytes(const QString &directory) const;
     void reserve(std::uint64_t bytes);
     void release(std::uint64_t bytes) { liveMemory_ -= bytes; }
     void admitFiles(std::uint32_t files, std::uint32_t handles, bool record);
@@ -183,7 +167,7 @@ private:
     void constrainOutput(std::uint64_t bytes, BuildResource resource);
     void checkVolumes(std::uint64_t scratch, std::uint64_t output) const;
 
-    const BuildRequest request_;
+    BuildRequest request_;
     const BuildLimits &limits_ = request_.limits;
     const BuildCallbacks &callbacks_;
     const ScratchIoHook *scratchHook_;
@@ -212,7 +196,7 @@ private:
 
 BuildError Builder::error(BuildErrorCode code, QString detail) const
 {
-    return {code, phase_, std::move(detail), {}, {}, {}, {}, {}, {}};
+    return {code, phase_, std::move(detail), {}, {}, {}, {}, {}, {}, {}};
 }
 
 void Builder::budget(BuildResource resource, QString detail) const
@@ -260,6 +244,19 @@ void Builder::tileFailure(const Error &cause) const
     result.resource = resource;
     result.tileError = cause;
     result.cleanup = cause.cleanup;
+    throw result;
+}
+
+std::uint64_t Builder::availableBytes(const QString &directory) const
+{
+    auto native = cache::file::nativeWindowsPath(directory);
+    // GetDiskFreeSpaceExW requires a trailing separator for UNC paths.
+    if (!native.ends_with(L'\\')) native.push_back(L'\\');
+    ULARGE_INTEGER available{};
+    if (GetDiskFreeSpaceExW(native.c_str(), &available, nullptr, nullptr)) return available.QuadPart;
+    const auto systemCode = GetLastError();
+    auto result = error(BuildErrorCode::VolumeIo, QStringLiteral("Cannot query density build free space"));
+    result.volumeError = BuildVolumeError{directory, systemCode};
     throw result;
 }
 
@@ -334,6 +331,12 @@ void Builder::constrainOutput(std::uint64_t bytes, BuildResource resource)
 
 void Builder::prepare()
 {
+    const auto outputName = QFileInfo(request_.outputPath).fileName();
+    const auto outputHasNull = request_.outputPath.contains(u'\0');
+    // Resolve the copied paths before either callback can change the working directory.
+    for (auto *path : {&request_.cachePath, &request_.scratchDirectory, &request_.outputPath}) {
+        if (!path->isEmpty()) *path = QFileInfo(*path).absoluteFilePath();
+    }
     checkpoint();
     progress(0, 0);
     if (request_.cachePath.isEmpty() || request_.scratchDirectory.isEmpty() || request_.outputPath.isEmpty()
@@ -347,10 +350,10 @@ void Builder::prepare()
     const auto fixed = pathBytes ? checked::add(65536, *pathBytes) : std::nullopt;
     if (!fixed) address();
     reserve(*fixed);
-    if (request_.outputPath.contains(u'\0'))
+    if (outputHasNull)
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Density output path contains a null character"));
     const QFileInfo destination(request_.outputPath);
-    if (const auto detail = cache::file::windowsFileNameError(destination.fileName()); !detail.isEmpty())
+    if (const auto detail = cache::file::windowsFileNameError(outputName); !detail.isEmpty())
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Invalid density output filename: ") + detail);
 
     admitFiles(0, 1, false);
@@ -404,12 +407,10 @@ void Builder::prepare()
     outputDirectory_ = existingDirectory(destination.absolutePath());
     if (scratchDirectory_.isEmpty() || outputDirectory_.isEmpty() || destination.exists())
         throw error(BuildErrorCode::InvalidInput, QStringLiteral("Density build needs existing directories and a new output file"));
-    const auto scratchPath = nativeDirectoryPath(scratchDirectory_);
-    const auto outputPath = nativeDirectoryPath(outputDirectory_);
-    const auto scratchAvailable = availableBytes(scratchPath);
-    const auto outputAvailable = availableBytes(outputPath);
-    if (!scratchAvailable || !outputAvailable)
-        throw error(BuildErrorCode::InvalidInput, QStringLiteral("Cannot determine density build volume availability"));
+    const auto scratchPath = cache::file::nativeWindowsPath(scratchDirectory_);
+    const auto outputPath = cache::file::nativeWindowsPath(outputDirectory_);
+    availableScratch_ = availableBytes(scratchDirectory_);
+    const auto outputAvailable = availableBytes(outputDirectory_);
     sharedVolume_ = true;
     if (scratchPath != outputPath) {
         // The metadata probes run one at a time alongside the open cache.
@@ -420,10 +421,9 @@ void Builder::prepare()
         // Providers can omit volume identity. In that case use the joint budget.
         sharedVolume_ = !scratchSerial || !outputSerial || *scratchSerial == *outputSerial;
     }
-    availableScratch_ = *scratchAvailable;
     if (limits_.outputBytes < detail::headerBytes)
         budget(BuildResource::OutputBytes, QStringLiteral("Density output budget cannot hold its envelope"));
-    if (*outputAvailable < detail::headerBytes)
+    if (outputAvailable < detail::headerBytes)
         budget(BuildResource::FreeSpace, QStringLiteral("Insufficient reported free space for density output"));
     const auto raw = checked::multiply(reader_->metadata().pointCount, sizeof(std::uint32_t));
     if (!raw || !checked::fileOffset(*raw)) address();
@@ -436,7 +436,8 @@ void Builder::prepare()
     if (!replayReserve) address();
     if (*replayReserve > limits_.memoryBytes - *fixed)
         budget(BuildResource::Memory, QStringLiteral("Density replay buffers and writer reserves exceed working memory budget"));
-    admitFiles(1, 2, false);
+    // Replay needs both the scratch file and a staging file for D.
+    admitFiles(2, 2, false);
     reserve(transferBytes + eventsBytes);
     groups_.emplace(&groupMemory_);
     const auto pattern = QDir(scratchDirectory_).filePath(QStringLiteral(".density-spool-XXXXXX"));
@@ -657,18 +658,15 @@ void Builder::replayGroup(const Key &key, const Group &group)
 void Builder::replay()
 {
     phase(BuildPhase::Replay, metrics_.occupiedGroups);
-    admitFiles(2, 2, false);
     reserve(groupBytes + tileBytes);
     reserve(limits_.writerIndexBytes);
     reserve(limits_.writerCodecBytes);
-    const auto available = availableBytes(nativeDirectoryPath(outputDirectory_));
-    if (!available)
-        throw error(BuildErrorCode::InvalidInput, QStringLiteral("Cannot determine density output volume availability"));
+    const auto available = availableBytes(outputDirectory_);
     outputLimit_ = limits_.outputBytes;
     if (sharedVolume_)
         constrainOutput(limits_.scratchVolumeBytes - scratchEnd_, BuildResource::ScratchVolume);
     constrainOutput(limits_.outputVolumeBytes - (sharedVolume_ ? scratchEnd_ : 0), BuildResource::OutputVolume);
-    constrainOutput(*available, BuildResource::FreeSpace);
+    constrainOutput(available, BuildResource::FreeSpace);
     if (outputLimit_ < detail::headerBytes)
         budget(outputConstraint_, QStringLiteral("Remaining density output space cannot hold its envelope"));
     outputLimit_ = std::min(outputLimit_, static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()));
@@ -757,9 +755,13 @@ BuildResult Builder::run()
         metrics_.writer = writer_->metrics();
         metrics_.readback = writer_->readbackMetrics();
         writer_.reset();
+        if (auto status = published_->protectContents(); !status)
+            tileFailure(detail::fromIo(status.error(), Phase::Publish));
         checkpoint();
         phase(BuildPhase::Handoff, 1);
         progress(1, 1);
+        if (auto status = published_->verifyAndProtectPath(); !status)
+            tileFailure(detail::fromIo(status.error(), Phase::Publish));
         metrics_.phaseNs[static_cast<std::size_t>(phase_)] = elapsed(started_);
         return BuildProduct{std::move(*published_), request_.expected.id, request_.expected.pointCount, *grid_, metrics_};
     } catch (BuildError &failure) {

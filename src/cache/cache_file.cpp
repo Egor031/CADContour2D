@@ -1,4 +1,5 @@
 #include "cache_file.h"
+#include "windows_file_name.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -7,6 +8,7 @@
 #include <Windows.h>
 #include <io.h>
 
+#include <cstring>
 #include <new>
 #include <string>
 
@@ -154,6 +156,7 @@ PublishedFile::PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path,
 
 PublishedFile::~PublishedFile()
 {
+    pathGuard_.reset();
     if (handle_)
         removePublishedFile(handle_.get());
 }
@@ -165,16 +168,63 @@ PublishedFile &PublishedFile::operator=(PublishedFile &&other) noexcept
         file_ = std::move(other.file_);
         path_ = std::move(other.path_);
         handle_ = std::move(other.handle_);
+        pathGuard_ = std::move(other.pathGuard_);
     }
     return *this;
 }
 
 QString PublishedFile::path() const noexcept { return handle_ ? path_ : QString{}; }
+Status PublishedFile::protectContents()
+{
+    if (!handle_ || !file_)
+        return stateError();
+    file_.reset();
+    const auto readGuard = ReOpenFile(handle_.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
+    if (readGuard == INVALID_HANDLE_VALUE) {
+        const auto failure = GetLastError();
+        return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
+                         QStringLiteral("Cannot protect published contents (Windows error %1): %2")
+                             .arg(failure).arg(path_));
+    }
+    handle_.reset(readGuard);
+    return success();
+}
+
+Status PublishedFile::verifyAndProtectPath()
+{
+    if (!handle_ || pathGuard_)
+        return stateError();
+    const auto nativePath = file::nativeWindowsPath(path_);
+    file_.reset();
+    const auto failure = [this](DWORD code) {
+        return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
+                         QStringLiteral("Cannot verify the published file (Windows error %1): %2")
+                             .arg(code).arg(path_));
+    };
+    const auto named = CreateFileW(nativePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+                                   OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (named == INVALID_HANDLE_VALUE)
+        return failure(GetLastError());
+    NativeHandle guard(named);
+    FILE_ID_INFO ownedInfo{}, namedInfo{};
+    if (!GetFileInformationByHandleEx(handle_.get(), FileIdInfo, &ownedInfo, sizeof(ownedInfo))
+        || !GetFileInformationByHandleEx(guard.get(), FileIdInfo, &namedInfo, sizeof(namedInfo)))
+        return failure(GetLastError());
+    if (ownedInfo.VolumeSerialNumber != namedInfo.VolumeSerialNumber
+        || std::memcmp(ownedInfo.FileId.Identifier, namedInfo.FileId.Identifier,
+                       sizeof(ownedInfo.FileId.Identifier)) != 0)
+        return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
+                         QStringLiteral("Published path refers to a different file: %1").arg(path_));
+    pathGuard_ = std::move(guard);
+    return success();
+}
+
 QString PublishedFile::releaseToOwner() noexcept
 {
     const auto name = path();
     handle_.reset();
     file_.reset();
+    pathGuard_.reset();
     return name;
 }
 
@@ -182,6 +232,7 @@ std::optional<FileCleanupError> PublishedFile::discard()
 {
     if (!handle_)
         return {};
+    pathGuard_.reset();
     auto handle = std::move(handle_);
     file_.reset();
     const auto failure = removePublishedFile(handle.get());

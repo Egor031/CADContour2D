@@ -69,11 +69,17 @@ struct BuildMetrics {
 
 enum class BuildErrorCode {
     InvalidInput, SnapshotMismatch, MissingCache, EmptyCache, Grid, Address,
-    BudgetExceeded, CacheIo, ScratchIo, TileIo, ResourceExhausted, Cancelled, Cleanup, Conservation
+    BudgetExceeded, CacheIo, ScratchIo, TileIo, ResourceExhausted, Cancelled, Cleanup, Conservation,
+    VolumeIo
 };
 enum class BuildResource {
     Memory, ReaderMemory, WriterIndex, WriterCodec, BoundaryComparisons,
     ScratchBytes, OutputBytes, ScratchVolume, OutputVolume, TemporaryFiles, OpenFiles, FreeSpace
+};
+
+struct BuildVolumeError {
+    QString directory;
+    std::uint32_t systemCode; // Win32 free space query failure
 };
 
 struct BuildError {
@@ -86,6 +92,7 @@ struct BuildError {
     std::optional<Error> tileError;
     std::optional<cache::FileCleanupError> cleanup;
     std::optional<cache::FileCleanupError> secondaryCleanup;
+    std::optional<BuildVolumeError> volumeError;
 };
 
 struct BuildProduct {
@@ -99,7 +106,8 @@ struct BuildProduct {
 using BuildResult = std::variant<BuildProduct, BuildError>;
 
 // Synchronous worker entry point. Keep the immutable cache alive throughout.
-// The request, including its limits, is captured before the first callback.
+// The request and its limits are captured and relative paths are resolved
+// against the working directory before the first callback.
 // Callbacks run synchronously, must not throw, and must not reenter this build.
 // The output guard owns the new file until the owner calls releaseToOwner().
 BuildResult buildDensityMap(const BuildRequest &request, const BuildCallbacks &callbacks = {});

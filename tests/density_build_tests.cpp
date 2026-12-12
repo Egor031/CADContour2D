@@ -6,9 +6,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
 #include <gtest/gtest.h>
+
+#define NOMINMAX
+#include <Windows.h>
 
 #include <algorithm>
 #include <array>
@@ -374,6 +378,58 @@ TEST_F(DensityBuild, CapturesInputsBeforeCallingBack)
     expectClean(digest);
 }
 
+TEST_F(DensityBuild, ResolvesRelativePathsBeforeEitherCallback)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    QTemporaryDir other;
+    ASSERT_TRUE(other.isValid());
+    ASSERT_TRUE(QDir(other.path()).mkdir(QStringLiteral("scratch")));
+
+    auto input = request(saved.value());
+    const QDir origin(directory_.path());
+    input.cachePath = origin.relativeFilePath(input.cachePath);
+    input.scratchDirectory = origin.relativeFilePath(input.scratchDirectory);
+    input.outputPath = origin.relativeFilePath(input.outputPath);
+    const auto previous = QDir::currentPath();
+    const auto restore = qScopeGuard([&] { EXPECT_TRUE(QDir::setCurrent(previous)); });
+
+    for (const bool changeOnCancellationCheck : {false, true}) {
+        SCOPED_TRACE(changeOnCancellationCheck);
+        ASSERT_TRUE(QDir::setCurrent(origin.path()));
+        bool moved = false;
+        const auto move = [&] {
+            if (!moved) moved = QDir::setCurrent(other.path());
+        };
+        bool wrote = false;
+        const auto result = buildDensityMapForTest(input, {
+            [&](const BuildProgress &progress) {
+                if (!changeOnCancellationCheck && progress.phase == BuildPhase::Prepare) move();
+            }, [&] {
+                if (changeOnCancellationCheck) move();
+                return false;
+            }
+        }, [&](cache::Operation operation, const QString &path) -> cache::Status {
+            if (operation == cache::Operation::Write) {
+                wrote = true;
+                EXPECT_EQ(QFileInfo(path).absolutePath(), scratch());
+            }
+            return cache::success();
+        });
+        EXPECT_TRUE(moved);
+        EXPECT_TRUE(wrote);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        EXPECT_EQ(product->file.path(), output());
+        EXPECT_EQ(product->metrics.storedCount, corners.size());
+        expectClean(digest, true);
+        EXPECT_EQ(artifacts(other.path()), QStringList{QStringLiteral("scratch")});
+        EXPECT_TRUE(artifacts(other.filePath(QStringLiteral("scratch"))).isEmpty());
+    }
+    expectClean(digest);
+}
+
 TEST_F(DensityBuild, DegenerateAxisAndGuardOwnership)
 {
     const std::array<Measurement, 4> points{{{-2, 0}, {-2, 255.5}, {-2, 256}, {-2, 258.25}}};
@@ -577,7 +633,30 @@ TEST_F(DensityBuild, ChecksMandatoryAndActualIoExpenses)
     }
     auto constrained = input;
     constrained.limits.maxTemporaryFiles = 1;
-    expectError(buildDensityMap(constrained), BuildErrorCode::BudgetExceeded, BuildResource::TemporaryFiles);
+    constrained.limits.chunkRecords = 1;
+    bool startedScan = false;
+    bool wrote = false;
+    const auto result = buildDensityMapForTest(constrained, {[&](const BuildProgress &progress) {
+        startedScan |= progress.phase == BuildPhase::Scan;
+    }, {}}, [&](cache::Operation operation, const QString &) -> cache::Status {
+        wrote |= operation == cache::Operation::Write;
+        return cache::success();
+    });
+    expectError(result, BuildErrorCode::BudgetExceeded, BuildResource::TemporaryFiles);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->phase, BuildPhase::Prepare);
+    EXPECT_FALSE(startedScan);
+    EXPECT_FALSE(wrote);
+    expectClean(digest);
+    constrained.limits.maxTemporaryFiles = 2;
+    {
+        const auto control = buildDensityMap(constrained);
+        const auto *product = expectProduct(control);
+        ASSERT_NE(product, nullptr);
+        EXPECT_EQ(product->metrics.storedCount, corners.size());
+        expectClean(digest, true);
+    }
     expectClean(digest);
     constrained = input;
     constrained.limits.maxOpenFiles = 1;
@@ -636,6 +715,54 @@ TEST_F(DensityBuild, EnforcesJointDiskPeakIncludingFutureOutputIndexOnSameVolume
         EXPECT_EQ(error->phase, BuildPhase::Replay);
         expectClean(digest);
     }
+}
+
+TEST_F(DensityBuild, ReportsNativeVolumeFailureWhenOutputDirectoryDisappearsAfterScan)
+{
+    const std::array<Measurement, 2> points{{{0, 0, 0}, {1, 0, 0}}};
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const QDir root(directory_.path());
+    const auto outputName = QStringLiteral("output");
+    ASSERT_TRUE(root.mkdir(outputName));
+    const QDir outputDirectory(root.filePath(outputName));
+    const auto canonicalDirectory = outputDirectory.canonicalPath();
+    ASSERT_FALSE(canonicalDirectory.isEmpty());
+    auto input = request(saved.value());
+    input.outputPath = outputDirectory.filePath(QStringLiteral("counts.d"));
+
+    std::uint64_t scanned = 0;
+    const auto result = buildDensityMap(input, {.progress = [&](const BuildProgress &progress) {
+        if (progress.phase == BuildPhase::Scan) scanned = progress.completed;
+        if (progress.phase == BuildPhase::Replay && progress.completed == 0)
+            EXPECT_TRUE(root.rmdir(outputName));
+    }});
+    EXPECT_EQ(scanned, points.size());
+    expectError(result, BuildErrorCode::VolumeIo);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->phase, BuildPhase::Replay);
+    ASSERT_TRUE(error->volumeError);
+    EXPECT_EQ(error->volumeError->directory, canonicalDirectory);
+    EXPECT_EQ(error->volumeError->systemCode, ERROR_PATH_NOT_FOUND);
+    EXPECT_FALSE(error->cleanup);
+    EXPECT_FALSE(error->secondaryCleanup);
+    expectClean(digest);
+
+    ASSERT_TRUE(root.mkdir(outputName));
+    {
+        const auto retried = buildDensityMap(input);
+        const auto *product = expectProduct(retried);
+        ASSERT_NE(product, nullptr);
+        EXPECT_EQ(product->pointCount, points.size());
+        Oracle oracle({1, 1});
+        for (const auto &point : points)
+            oracle.count(linearIndex(point.x, 0, 1), 0);
+        oracle.verify(input.outputPath);
+    }
+    ASSERT_TRUE(root.rmdir(outputName));
+    expectClean(digest);
 }
 
 TEST_F(DensityBuild, BuildsViaUncAndChargesMixedAliasesToTheSameVolume)
@@ -930,6 +1057,79 @@ TEST_F(DensityBuild, CancelsAfterRenameWithoutRemovingReplacement)
         ASSERT_TRUE(QFile::remove(output()));
     }
     expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, RejectsReplacementAtHandoffAndProtectsVerifiedOutputUntilTransfer)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    const auto moved = output() + QStringLiteral(".moved");
+    const auto replacement = output() + QStringLiteral(".replacement");
+    constexpr TileDimensions dimensions{513, 515};
+
+    auto created = TileWriter::create(replacement, dimensions, readBudgets);
+    auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+    ASSERT_NE(writer, nullptr);
+    std::vector<std::uint64_t> counts(oracleTileSide * oracleTileSide);
+    counts.front() = 99;
+    ASSERT_FALSE((*writer)->append({0, 0}, counts));
+    auto finished = (*writer)->finish();
+    auto *file = std::get_if<cache::PublishedFile>(&finished);
+    ASSERT_NE(file, nullptr);
+    ASSERT_EQ(file->releaseToOwner(), replacement);
+    const auto replacementDigest = fingerprint(replacement);
+
+    bool replaced = false;
+    const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+        if (progress.phase != BuildPhase::Handoff || progress.completed != 1) return;
+        QFile editor(output());
+        ASSERT_FALSE(editor.open(QIODevice::ReadWrite));
+        ASSERT_TRUE(QFile::rename(output(), moved));
+        ASSERT_TRUE(QFile::rename(replacement, output()));
+        replaced = true;
+    }, {}});
+    ASSERT_TRUE(replaced);
+    expectError(result, BuildErrorCode::TileIo);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->phase, BuildPhase::Handoff);
+    ASSERT_TRUE(error->tileError);
+    EXPECT_EQ(error->tileError->phase, Phase::Publish);
+    ASSERT_TRUE(error->tileError->io);
+    EXPECT_EQ(error->tileError->io->code, cache::ErrorCode::PublishFailed);
+    EXPECT_FALSE(error->cleanup);
+    EXPECT_FALSE(error->secondaryCleanup);
+    EXPECT_EQ(fingerprint(output()), replacementDigest);
+    EXPECT_FALSE(QFileInfo::exists(moved));
+    expectClean(digest, true);
+    ASSERT_TRUE(QFile::remove(output()));
+
+    auto retried = buildDensityMap(input);
+    auto *product = std::get_if<BuildProduct>(&retried);
+    ASSERT_NE(product, nullptr) << std::get<BuildError>(retried).detail.toStdString();
+    EXPECT_EQ(product->cacheId, input.expected.id);
+    EXPECT_EQ(product->pointCount, corners.size());
+    EXPECT_EQ(product->grid.width(), dimensions.width);
+    EXPECT_EQ(product->grid.height(), dimensions.height);
+    EXPECT_EQ(product->metrics.storedCount, corners.size());
+    EXPECT_FALSE(QFile::rename(output(), moved));
+    EXPECT_FALSE(QFileInfo::exists(moved));
+    QFile editor(output());
+    EXPECT_FALSE(editor.open(QIODevice::ReadWrite));
+    editor.close();
+    Oracle oracle(dimensions);
+    oracle.count(0, 0);
+    oracle.count(512, 0);
+    oracle.count(0, 514);
+    oracle.count(512, 514);
+    oracle.verify(product->file.path());
+    EXPECT_EQ(product->file.releaseToOwner(), output());
+    ASSERT_TRUE(QFile::rename(output(), moved));
+    oracle.verify(moved);
+    ASSERT_TRUE(QFile::remove(moved));
+    expectClean(digest);
 }
 
 TEST_F(DensityBuild, RenameCannotReplaceAnOutputCreatedWhileReplaying)

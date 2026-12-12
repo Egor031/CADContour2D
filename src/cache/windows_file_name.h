@@ -1,9 +1,21 @@
 #pragma once
 
+#include <QDir>
 #include <QString>
 #include <QStringView>
 
+#include <string>
+
 namespace cadcontour::cache::file {
+
+// Convert a normalized absolute path for Win32 file APIs, including long and UNC paths.
+inline std::wstring nativeWindowsPath(const QString &absolutePath)
+{
+    const auto native = QDir::toNativeSeparators(absolutePath).toStdWString();
+    if (native.starts_with(LR"(\\?\)") || native.starts_with(LR"(\\.\)")) return native;
+    if (native.starts_with(LR"(\\)")) return LR"(\\?\UNC\)" + native.substr(2);
+    return LR"(\\?\)" + native;
+}
 
 // For a single portable Windows file or directory name. Empty means valid.
 inline QString windowsFileNameError(QStringView name)

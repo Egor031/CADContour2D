@@ -36,6 +36,12 @@ public:
     PublishedFile(const PublishedFile &) = delete;
     PublishedFile &operator=(const PublishedFile &) = delete;
     QString path() const noexcept;
+    // Close the staging device and deny writes through a new handle to the same
+    // file. The file remains movable until its final path is verified.
+    Status protectContents();
+    // One successful call per owned file. Verify that the name still refers to this file
+    // and deny new write and delete access while allowing reads until transfer or cleanup.
+    Status verifyAndProtectPath();
     // Caller becomes responsible for the persistent file. No deletion on destruction.
     QString releaseToOwner() noexcept;
     // Remove the owned file by its native handle, even if it has been renamed.
@@ -52,6 +58,7 @@ private:
     std::unique_ptr<QTemporaryFile> file_;
     QString path_;
     NativeHandle handle_;
+    NativeHandle pathGuard_;
 };
 
 class StagedFile {

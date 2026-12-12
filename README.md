@@ -241,7 +241,7 @@ ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
 Команды также проверены с preset `windows-release`. Отдельный target
 `density_build_benchmark` воспроизводит три Release-профиля, включая две
 разреженные карты с одинаковой занятой работой.
-После исправлений R1–R4 в каждой конфигурации прошёл 321 целевой тест,
+После исправлений R1–R8 в каждой конфигурации прошли 324 целевых теста,
 включая UNC, Cache, persistence и импорт.
 [Команды, параметры и замеры](docs/reports/task-06/density-build-benchmark.md).
 
