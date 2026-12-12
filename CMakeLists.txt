@@ -47,7 +47,7 @@ add_library(cadcontour_density STATIC
     src/density/density_tile_writer.cpp src/density/density_tile_reader.cpp
 )
 set_target_properties(cadcontour_density PROPERTIES AUTOMOC OFF AUTOUIC OFF)
-target_link_libraries(cadcontour_density PUBLIC cadcontour_cache PRIVATE ZLIB::ZLIB)
+target_link_libraries(cadcontour_density PUBLIC cadcontour_cache PRIVATE ZLIB::ZLIB ntdll)
 target_compile_options(cadcontour_density PRIVATE /W4 /permissive- /fp:precise /utf-8)
 
 add_library(cadcontour_persistence STATIC

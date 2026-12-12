@@ -6,6 +6,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QScopeGuard>
+#include <QUuid>
 
 #define NOMINMAX
 #include <Windows.h>
@@ -74,15 +75,12 @@ Error publicationError(QString action, const QString &path, DWORD failure)
                      {}, static_cast<int>(failure));
 }
 
-Result<HANDLE> retainStagedFile(QTemporaryFile &device)
+Result<HANDLE> retainStagedFile(QFile &device)
 {
-    const auto descriptor = device.handle();
-    const auto nativeHandle = descriptor >= 0
-        ? reinterpret_cast<HANDLE>(_get_osfhandle(descriptor)) : INVALID_HANDLE_VALUE;
-    const auto identity = nativeHandle != INVALID_HANDLE_VALUE
-        ? ReOpenFile(nativeHandle, FILE_READ_ATTRIBUTES, shareFile, 0) : INVALID_HANDLE_VALUE;
+    const auto handle = file::nativeHandle(device);
+    const auto identity = handle ? ReOpenFile(handle, FILE_READ_ATTRIBUTES, shareFile, 0) : INVALID_HANDLE_VALUE;
     if (identity == INVALID_HANDLE_VALUE) {
-        const auto failure = nativeHandle != INVALID_HANDLE_VALUE ? GetLastError() : ERROR_INVALID_HANDLE;
+        const auto failure = handle ? GetLastError() : ERROR_INVALID_HANDLE;
         return publicationError(QStringLiteral("Cannot retain the file for publication"), device.fileName(), failure);
     }
     return identity;
@@ -142,14 +140,19 @@ Status renameProtectedFile(HANDLE handle, const QString &path)
     return success();
 }
 
+DWORD markForRemoval(HANDLE handle) noexcept
+{
+    FILE_DISPOSITION_INFO disposition{TRUE};
+    return SetFileInformationByHandle(handle, FileDispositionInfo, &disposition, sizeof(disposition))
+        ? ERROR_SUCCESS : GetLastError();
+}
+
 DWORD removePublishedFile(HANDLE handle) noexcept
 {
     const auto removal = ReOpenFile(handle, DELETE, shareFile, 0);
     if (removal == INVALID_HANDLE_VALUE)
         return GetLastError();
-    FILE_DISPOSITION_INFO disposition{TRUE};
-    const auto error = SetFileInformationByHandle(removal, FileDispositionInfo, &disposition, sizeof(disposition))
-        ? ERROR_SUCCESS : GetLastError();
+    const auto error = markForRemoval(removal);
     CloseHandle(removal);
     return error;
 }
@@ -174,6 +177,14 @@ QString currentFilePath(HANDLE handle)
 } // namespace
 
 namespace file {
+void *nativeHandle(const QFileDevice &device)
+{
+    const auto descriptor = device.handle();
+    if (descriptor < 0) return nullptr;
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(descriptor));
+    return handle != INVALID_HANDLE_VALUE ? handle : nullptr;
+}
+
 Status readExact(QIODevice &device, MutableBytes bytes)
 {
     if (auto s = checkTransfer(device, bytes.size(), false); !s) return s;
@@ -229,9 +240,73 @@ Status flush(QFileDevice &device)
 }
 } // namespace file
 
+Result<std::unique_ptr<OwnedTemporaryFile>> OwnedTemporaryFile::create(
+    const QString &directory, const QString &prefix, const QString &suffix)
+{
+    DWORD failure = ERROR_FILE_EXISTS;
+    for (unsigned attempt = 0; attempt < 16; ++attempt) {
+        const auto name = prefix + QUuid::createUuid().toString(QUuid::Id128) + suffix;
+        const auto path = QDir(directory).filePath(name);
+        auto file = std::unique_ptr<OwnedTemporaryFile>(new OwnedTemporaryFile(path));
+        const auto native = file::nativeWindowsPath(path);
+        const auto handle = CreateFileW(native.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE,
+                                       shareFile, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            failure = GetLastError();
+            if (failure == ERROR_FILE_EXISTS || failure == ERROR_ALREADY_EXISTS) continue;
+            break;
+        }
+        const auto descriptor = _open_osfhandle(reinterpret_cast<intptr_t>(handle), _O_RDWR | _O_BINARY);
+        if (descriptor == -1) {
+            const auto code = errno;
+            markForRemoval(handle);
+            CloseHandle(handle);
+            return makeError(ErrorCode::OpenFailed, Phase::FileIO, Operation::Open,
+                             QStringLiteral("Cannot create a descriptor for temporary file: %1").arg(path), {}, code);
+        }
+        file->descriptor_ = descriptor;
+        file->owned_ = true;
+        if (!file->open(descriptor, QIODevice::ReadWrite, QFileDevice::DontCloseHandle))
+            return ioError(*file, ErrorCode::OpenFailed, Operation::Open);
+        return file;
+    }
+    return makeError(ErrorCode::OpenFailed, Phase::FileIO, Operation::Open,
+                     QStringLiteral("Cannot create temporary file (Windows error %1): %2")
+                         .arg(failure).arg(directory), {}, static_cast<int>(failure));
+}
+
+OwnedTemporaryFile::~OwnedTemporaryFile()
+{
+    if (owned_) markForRemoval(reinterpret_cast<HANDLE>(_get_osfhandle(descriptor_)));
+    closeDescriptor();
+}
+
+void OwnedTemporaryFile::closeDescriptor()
+{
+    if (descriptor_ < 0) return;
+    close();
+    _close(descriptor_);
+    descriptor_ = -1;
+}
+
+std::optional<FileCleanupError> OwnedTemporaryFile::discard()
+{
+    if (!owned_) return {};
+    owned_ = false;
+    const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(descriptor_));
+    const auto failure = markForRemoval(handle);
+    const auto path = failure ? currentFilePath(handle) : QString{};
+    closeDescriptor();
+    if (!failure) return {};
+    return FileCleanupError{path.isEmpty() ? fileName() : path,
+        makeError(ErrorCode::CleanupFailed, Phase::Cleanup, Operation::Remove,
+                  QStringLiteral("Cannot remove the temporary file by handle (Windows error %1)").arg(failure),
+                  {}, static_cast<int>(failure))};
+}
+
 void PublishedFile::CloseNativeHandle::operator()(void *handle) const noexcept { CloseHandle(handle); }
 
-PublishedFile::PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path, NativeHandle handle) noexcept
+PublishedFile::PublishedFile(std::unique_ptr<QFile> file, QString path, NativeHandle handle) noexcept
     : file_(std::move(file)), path_(std::move(path)), handle_(std::move(handle)) {}
 
 PublishedFile::~PublishedFile()
@@ -321,20 +396,40 @@ std::optional<FileCleanupError> PublishedFile::discard()
                   {}, static_cast<int>(failure))};
 }
 
-StagedFile::StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath)
-    : file_(std::move(file)), finalPath_(std::move(finalPath)) {}
+StagedFile::StagedFile(QString finalPath, bool ownedByHandle)
+    : finalPath_(std::move(finalPath)), ownedByHandle_(ownedByHandle) {}
 
 Result<std::unique_ptr<StagedFile>> StagedFile::create(const QString &path)
 {
-    const QFileInfo destination(path);
-    if (path.isEmpty() || destination.fileName().isEmpty() || destination.fileName() == QStringLiteral(".")
-        || destination.fileName() == QStringLiteral("..") || !destination.dir().exists())
-        return makeError(ErrorCode::InvalidInput, Phase::FileIO, Operation::Open,
-                         QStringLiteral("Destination requires an existing directory and a file name"));
+    return create(path, false);
+}
+
+Result<std::unique_ptr<StagedFile>> StagedFile::createProtected(const QString &path)
+{
+    return create(path, true);
+}
+
+Result<std::unique_ptr<StagedFile>> StagedFile::create(const QString &path, bool ownedByHandle)
+{
     try {
-        auto file = std::make_unique<QTemporaryFile>(destination.absoluteDir().filePath(QStringLiteral(".pc2d-XXXXXX.tmp")));
-        auto stage = std::unique_ptr<StagedFile>(new StagedFile(std::move(file), destination.absoluteFilePath()));
-        if (!stage->file_->open()) return ioError(*stage->file_, ErrorCode::OpenFailed, Operation::Open);
+        const QFileInfo destination(path);
+        const auto name = destination.fileName();
+        if (path.isEmpty() || name.isEmpty() || name == QStringLiteral(".") || name == QStringLiteral("..")
+            || !destination.dir().exists())
+            return makeError(ErrorCode::InvalidInput, Phase::FileIO, Operation::Open,
+                             QStringLiteral("Destination requires an existing directory and a file name"));
+        auto stage = std::unique_ptr<StagedFile>(new StagedFile(destination.absoluteFilePath(), ownedByHandle));
+        if (ownedByHandle) {
+            auto opened = OwnedTemporaryFile::create(destination.absolutePath(), QStringLiteral(".pc2d-"),
+                                                     QStringLiteral(".tmp"));
+            if (!opened) return opened.error();
+            stage->file_ = std::move(opened.value());
+        } else {
+            auto file = std::make_unique<QTemporaryFile>(
+                destination.absoluteDir().filePath(QStringLiteral(".pc2d-XXXXXX.tmp")));
+            if (!file->open()) return ioError(*file, ErrorCode::OpenFailed, Operation::Open);
+            stage->file_ = std::move(file);
+        }
         return stage;
     } catch (const std::bad_alloc &) {
         return makeError(ErrorCode::ResourceExhausted, Phase::FileIO, Operation::Open,
@@ -342,12 +437,18 @@ Result<std::unique_ptr<StagedFile>> StagedFile::create(const QString &path)
     }
 }
 QString StagedFile::temporaryPath() const { return file_ ? file_->fileName() : QString{}; }
+void *StagedFile::nativeHandle() const { return file_ ? file::nativeHandle(*file_) : nullptr; }
 std::optional<FileCleanupError> StagedFile::discard()
 {
     terminal_ = true;
     if (retained_)
         return retained_->discard();
-    return discardTemporary(std::move(file_));
+    if (!file_) return {};
+    if (ownedByHandle_) {
+        auto file = std::move(file_);
+        return static_cast<OwnedTemporaryFile &>(*file).discard();
+    }
+    return discardTemporary(std::unique_ptr<QTemporaryFile>(static_cast<QTemporaryFile *>(file_.release())));
 }
 
 Status StagedFile::writableState() const
@@ -397,6 +498,7 @@ Result<PublishedFile> StagedFile::publish(std::uint64_t expected, Validator vali
 }
 Result<PublishedFile> StagedFile::publish(std::uint64_t expected, ContextValidator validator, void *context)
 {
+    if (ownedByHandle_) return publishProtected(expected, validator, context);
     if (auto s = beginPublication(expected, validator); !s) return s.error();
     if (auto s = validateStagedFile(*file_, expected, validator, context); !s)
         return failPublication(s.error());
@@ -405,12 +507,13 @@ Result<PublishedFile> StagedFile::publish(std::uint64_t expected, ContextValidat
     auto identity = retainStagedFile(*file_);
     if (!identity) return failPublication(identity.error());
     PublishedFile::NativeHandle guard(identity.value());
-    if (!file_->rename(finalPath_)) {
+    auto &file = static_cast<QTemporaryFile &>(*file_);
+    if (!file.rename(finalPath_)) {
         auto e = ioError(*file_, ErrorCode::PublishFailed, Operation::Publish);
         e.phase = Phase::Publication;
         return failPublication(std::move(e));
     }
-    file_->setAutoRemove(false);
+    file.setAutoRemove(false);
     return PublishedFile{std::move(file_), finalPath_, std::move(guard)};
 }
 
@@ -420,7 +523,10 @@ Result<PublishedFile> StagedFile::publishProtected(std::uint64_t expected, Conte
     const auto stagedPath = file_->fileName();
     auto identity = retainStagedFile(*file_);
     if (!identity) return failPublication(identity.error());
-    file_->setAutoRemove(false);
+    if (ownedByHandle_)
+        static_cast<OwnedTemporaryFile &>(*file_).release();
+    else
+        static_cast<QTemporaryFile &>(*file_).setAutoRemove(false);
     retained_.emplace(PublishedFile{std::move(file_), stagedPath, PublishedFile::NativeHandle(identity.value())});
 
     // Closing the writer and reopening by identity establishes the protection

@@ -91,6 +91,9 @@ public:
     // Pass the dimensions of the validated RasterGrid.
     static Result<std::unique_ptr<TileWriter>> create(
         const QString &path, TileDimensions dimensions, TileBudgets budgets);
+    // Consume an open, empty staging file after the caller has admitted its placement.
+    static Result<std::unique_ptr<TileWriter>> createFromStaging(
+        std::unique_ptr<cache::StagedFile> staged, TileDimensions dimensions, TileBudgets budgets);
     ~TileWriter();
 
     // Input is consumed synchronously in row-major order. Local Y grows upwards.

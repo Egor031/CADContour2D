@@ -36,6 +36,16 @@ Error terminal(Phase phase)
     return {ErrorCode::InvalidInput, phase, QStringLiteral("Density writer is no longer active")};
 }
 
+Status validateCreation(TileDimensions dimensions, TileBudgets budgets)
+{
+    if (dimensions.width == 0 || dimensions.height == 0)
+        return Error{ErrorCode::InvalidInput, Phase::Create, QStringLiteral("Density dimensions must be positive")};
+    if (budgets.fileBytes < headerBytes)
+        return Error{ErrorCode::BudgetExceeded, Phase::Create, QStringLiteral("Density header exceeds file budget"),
+                     {}, {}, TileBudgetResource::File};
+    return {};
+}
+
 } // namespace
 
 struct TileWriter::Impl {
@@ -261,19 +271,26 @@ TileWriter::~TileWriter() = default;
 Result<std::unique_ptr<TileWriter>> TileWriter::create(
     const QString &path, TileDimensions dimensions, TileBudgets budgets)
 {
-    if (dimensions.width == 0 || dimensions.height == 0)
-        return Error{ErrorCode::InvalidInput, Phase::Create, QStringLiteral("Density dimensions must be positive")};
-    if (budgets.fileBytes < headerBytes)
-        return Error{ErrorCode::BudgetExceeded, Phase::Create, QStringLiteral("Density header exceeds file budget"),
-                     {}, {}, TileBudgetResource::File};
+    if (auto failure = validateCreation(dimensions, budgets)) return std::move(*failure);
+    auto staged = cache::StagedFile::create(path);
+    if (!staged) return fromIo(staged.error(), Phase::Create);
+    return createFromStaging(std::move(staged.value()), dimensions, budgets);
+}
+
+Result<std::unique_ptr<TileWriter>> TileWriter::createFromStaging(
+    std::unique_ptr<cache::StagedFile> staged, TileDimensions dimensions, TileBudgets budgets)
+{
+    if (!staged)
+        return Error{ErrorCode::InvalidInput, Phase::Create, QStringLiteral("Density staging file is missing")};
+    if (auto failure = validateCreation(dimensions, budgets)) {
+        failure->cleanup = staged->discard();
+        return std::move(*failure);
+    }
     std::unique_ptr<TileWriter> writer;
     try {
         writer.reset(new TileWriter(std::make_unique<Impl>()));
         auto &impl = *writer->impl_;
-        auto staged = cache::StagedFile::create(path);
-        if (!staged)
-            return fromIo(staged.error(), Phase::Create);
-        impl.file = std::move(staged.value());
+        impl.file = std::move(staged);
         impl.dimensions = dimensions;
         impl.budgets = budgets;
         const std::array<std::byte, headerBytes> placeholder{};
@@ -284,7 +301,9 @@ Result<std::unique_ptr<TileWriter>> TileWriter::create(
         return writer;
     } catch (const std::bad_alloc &) {
         Error error{ErrorCode::ResourceExhausted, Phase::Create, QStringLiteral("Cannot allocate density writer")};
-        return writer ? writer->impl_->fail(std::move(error)) : std::move(error);
+        if (writer) return writer->impl_->fail(std::move(error));
+        error.cleanup = staged->discard();
+        return error;
     }
 }
 

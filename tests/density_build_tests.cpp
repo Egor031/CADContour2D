@@ -6,6 +6,8 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QProcess>
+#include <QProcessEnvironment>
 #include <QScopeGuard>
 #include <QTemporaryDir>
 #include <QTemporaryFile>
@@ -19,11 +21,13 @@
 #include <bit>
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <limits>
 #include <map>
 #include <new>
 #include <numeric>
 #include <span>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -85,6 +89,79 @@ QByteArray fingerprint(const QString &path)
 QStringList artifacts(const QString &path)
 {
     return QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+}
+
+struct OpenedFileInfo {
+    FILE_ID_INFO identity{};
+    std::uint64_t bytes = 0;
+};
+
+std::optional<OpenedFileInfo> openedFileInfo(const QString &path, bool directory)
+{
+    const auto nativePath = QDir::toNativeSeparators(path).toStdWString();
+    const auto handle = CreateFileW(nativePath.c_str(), FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        directory ? FILE_FLAG_BACKUP_SEMANTICS : FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        ADD_FAILURE() << "Cannot open " << path.toStdString() << ": " << error;
+        return {};
+    }
+    const auto close = qScopeGuard([&] { CloseHandle(handle); });
+    OpenedFileInfo info;
+    LARGE_INTEGER size{};
+    if (!GetFileInformationByHandleEx(handle, FileIdInfo, &info.identity, sizeof(info.identity))
+        || (!directory && !GetFileSizeEx(handle, &size))) {
+        const auto error = GetLastError();
+        ADD_FAILURE() << "Cannot inspect " << path.toStdString() << ": " << error;
+        return {};
+    }
+    info.bytes = static_cast<std::uint64_t>(size.QuadPart);
+    return info;
+}
+
+void expectIdentity(const FILE_ID_INFO &actual, const FILE_ID_INFO &expected)
+{
+    EXPECT_EQ(actual.VolumeSerialNumber, expected.VolumeSerialNumber);
+    EXPECT_EQ(std::memcmp(actual.FileId.Identifier, expected.FileId.Identifier,
+                          sizeof(actual.FileId.Identifier)), 0);
+}
+
+void createFixtureJunction(const QString &link, const QString &target)
+{
+    auto environment = QProcessEnvironment::systemEnvironment();
+    environment.insert(QStringLiteral("CADCONTOUR_DENSITY_FIXTURE_LINK"), QDir::toNativeSeparators(link));
+    environment.insert(QStringLiteral("CADCONTOUR_DENSITY_FIXTURE_TARGET"), QDir::toNativeSeparators(target));
+    QProcess command;
+    command.setProcessEnvironment(environment);
+    command.setProgram(QDir(qEnvironmentVariable("SystemRoot")).filePath(QStringLiteral("System32/cmd.exe")));
+    command.setNativeArguments(QStringLiteral(
+        "/d /v:off /c mklink /J \"%CADCONTOUR_DENSITY_FIXTURE_LINK%\" \"%CADCONTOUR_DENSITY_FIXTURE_TARGET%\""));
+    command.start();
+    ASSERT_TRUE(command.waitForFinished()) << command.errorString().toStdString();
+    ASSERT_EQ(command.exitStatus(), QProcess::NormalExit);
+    ASSERT_EQ(command.exitCode(), 0) << command.readAllStandardError().toStdString();
+}
+
+void removeFixtureJunction(const QString &link)
+{
+    const auto path = QDir::toNativeSeparators(link).toStdWString();
+    const auto attributes = GetFileAttributesW(path.c_str());
+    if (attributes == INVALID_FILE_ATTRIBUTES || !(attributes & FILE_ATTRIBUTE_REPARSE_POINT)) return;
+    const auto removed = RemoveDirectoryW(path.c_str());
+    const auto error = GetLastError();
+    EXPECT_TRUE(removed) << "Cannot remove fixture junction: " << error;
+}
+
+void rebindEmptyDirectory(const QString &directory, const QString &retained, const QString &target)
+{
+    ASSERT_TRUE(artifacts(directory).isEmpty());
+    const auto nativeDirectory = QDir::toNativeSeparators(directory).toStdWString();
+    const auto nativeRetained = QDir::toNativeSeparators(retained).toStdWString();
+    const auto moved = MoveFileExW(nativeDirectory.c_str(), nativeRetained.c_str(), 0);
+    const auto error = GetLastError();
+    ASSERT_TRUE(moved) << "Cannot move empty fixture directory: " << error;
+    createFixtureJunction(directory, target);
 }
 
 const BuildProduct *expectProduct(const BuildResult &result)
@@ -722,6 +799,264 @@ TEST_F(DensityBuild, EnforcesJointDiskPeakIncludingFutureOutputIndexOnSameVolume
         EXPECT_EQ(error->phase, BuildPhase::Replay);
         expectClean(digest);
     }
+}
+
+TEST_F(DensityBuild, UsesOpenedFileVolumesAfterOutputDirectoryRebind)
+{
+    constexpr auto variable = "CADCONTOUR_DENSITY_TEST_SECOND_VOLUME";
+    if (!qEnvironmentVariableIsSet(variable))
+        GTEST_SKIP() << "Set " << variable << " to a writable directory on a second volume";
+    const auto otherRoot = qEnvironmentVariable(variable);
+    ASSERT_TRUE(QFileInfo(otherRoot).isDir()) << otherRoot.toStdString();
+    QTemporaryDir otherVolume(QDir(otherRoot).absoluteFilePath(QStringLiteral("density-r9-XXXXXX")));
+    QTemporaryDir junctionTarget;
+    ASSERT_TRUE(otherVolume.isValid()) << otherVolume.errorString().toStdString();
+    ASSERT_TRUE(junctionTarget.isValid()) << junctionTarget.errorString().toStdString();
+
+    const auto scratchDirectory = openedFileInfo(scratch(), true);
+    const auto targetDirectory = openedFileInfo(junctionTarget.path(), true);
+    const auto otherDirectory = openedFileInfo(otherVolume.path(), true);
+    ASSERT_TRUE(scratchDirectory && targetDirectory && otherDirectory);
+    const auto scratchVolume = scratchDirectory->identity.VolumeSerialNumber;
+    ASSERT_EQ(targetDirectory->identity.VolumeSerialNumber, scratchVolume);
+    ASSERT_NE(otherDirectory->identity.VolumeSerialNumber, scratchVolume);
+
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+    constexpr std::uint64_t scratchLimit = 250;
+    constexpr std::uint64_t headerOnlyLimit = 100;
+    input.limits.chunkRecords = 1;
+    input.limits.scratchVolumeBytes = scratchLimit;
+    const auto expectBudgetFailure = [](const BuildResult &result, BuildResource resource) {
+        expectError(result, BuildErrorCode::BudgetExceeded, resource);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Replay);
+        EXPECT_FALSE(error->cleanup);
+        EXPECT_FALSE(error->secondaryCleanup);
+    };
+
+    expectBudgetFailure(buildDensityMap(input), BuildResource::ScratchVolume);
+    expectClean(digest);
+
+    auto separate = input;
+    const auto outputName = QStringLiteral("counts.d");
+    separate.outputPath = otherVolume.filePath(outputName);
+    std::uint64_t scratchBytes = 0;
+    std::uint64_t outputBytes = 0;
+    {
+        const auto result = buildDensityMap(separate);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        expectScan(product->metrics, saved.value());
+        scratchBytes = product->metrics.peakScratchBytes;
+        const auto outputInfo = openedFileInfo(separate.outputPath, false);
+        ASSERT_TRUE(outputInfo);
+        EXPECT_EQ(outputInfo->identity.VolumeSerialNumber, otherDirectory->identity.VolumeSerialNumber);
+        outputBytes = outputInfo->bytes;
+        EXPECT_EQ(product->metrics.writer.indexBytes, corners.size() * 32);
+        Oracle oracle({513, 515});
+        for (const auto point : corners)
+            oracle.count(linearIndex(point.x, 0, 513), linearIndex(point.y, 0, 515));
+        oracle.verify(separate.outputPath, Coordinate{1, 1});
+    }
+    EXPECT_TRUE(artifacts(otherVolume.path()).isEmpty());
+    expectClean(digest);
+
+    ASSERT_EQ(scratchBytes, corners.size() * (32 + 4));
+    ASSERT_GT(scratchBytes, headerOnlyLimit);
+    const auto jointBytes = scratchBytes + outputBytes;
+    ASSERT_GT(jointBytes, scratchLimit);
+    auto boundary = input;
+    boundary.limits.scratchVolumeBytes = boundary.limits.outputVolumeBytes = jointBytes;
+    expectRetry(boundary, digest);
+    boundary.limits.outputVolumeBytes = jointBytes - 1;
+    expectBudgetFailure(buildDensityMap(boundary), BuildResource::OutputVolume);
+    expectClean(digest);
+
+    const auto sentinelName = QStringLiteral("neighbor.tmp");
+    const auto targetSentinel = junctionTarget.filePath(sentinelName);
+    ASSERT_TRUE(writeFile(targetSentinel, "output neighbor"));
+    for (const auto &[atCheckpoint, outputLimit, resource] : {
+             std::tuple{false, input.limits.outputVolumeBytes, BuildResource::ScratchVolume},
+             std::tuple{false, headerOnlyLimit, BuildResource::OutputVolume},
+             std::tuple{true, headerOnlyLimit, BuildResource::OutputVolume}}) {
+        SCOPED_TRACE(testing::Message() << "checkpoint=" << atCheckpoint << " output limit=" << outputLimit);
+        QTemporaryDir attempt(otherVolume.filePath(QStringLiteral("attempt-XXXXXX")));
+        ASSERT_TRUE(attempt.isValid()) << attempt.errorString().toStdString();
+        ASSERT_TRUE(QDir(attempt.path()).mkdir(QStringLiteral("output")));
+        const auto outputDirectory = attempt.filePath(QStringLiteral("output"));
+        const auto movedDirectory = attempt.filePath(QStringLiteral("original"));
+        const auto original = openedFileInfo(outputDirectory, true);
+        ASSERT_TRUE(original);
+        ASSERT_EQ(original->identity.VolumeSerialNumber, otherDirectory->identity.VolumeSerialNumber);
+        auto redirected = input;
+        redirected.outputPath = QDir(outputDirectory).filePath(outputName);
+        redirected.limits.outputVolumeBytes = outputLimit;
+
+        const auto cleanup = qScopeGuard([&] { removeFixtureJunction(outputDirectory); });
+        const auto rebind = [&] {
+            rebindEmptyDirectory(outputDirectory, movedDirectory, junctionTarget.path());
+        };
+
+        std::uint64_t scanned = 0;
+        bool enteredReplay = false;
+        unsigned replayCheckpoints = 0;
+        std::optional<OpenedFileInfo> spool;
+        std::optional<qint64> stagedBytesAtFirstReplayRead;
+        {
+            const auto result = buildDensityMapForTest(redirected, {
+                .progress = [&](const BuildProgress &progress) {
+                    if (progress.phase == BuildPhase::Scan) scanned = progress.completed;
+                    if (progress.phase != BuildPhase::Replay || progress.completed != 0) return;
+                    enteredReplay = true;
+                    const QDir folder(scratch());
+                    const auto files = folder.entryList({QStringLiteral(".density-spool-*")},
+                                                        QDir::Files | QDir::Hidden);
+                    ASSERT_EQ(files.size(), 1);
+                    spool = openedFileInfo(folder.filePath(files.front()), false);
+                    if (!atCheckpoint) rebind();
+                },
+                .isCancelled = [&] {
+                    if (atCheckpoint && enteredReplay && ++replayCheckpoints == 2) rebind();
+                    return false;
+                }}, [&](cache::Operation op, const QString &) {
+                    if (op == cache::Operation::Read && !stagedBytesAtFirstReplayRead) {
+                        const QDir folder(junctionTarget.path());
+                        const auto files = folder.entryList({QStringLiteral(".pc2d-*.tmp")},
+                                                           QDir::Files | QDir::Hidden);
+                        stagedBytesAtFirstReplayRead = files.size() == 1
+                            ? QFileInfo(folder.filePath(files.front())).size() : -1;
+                    }
+                    return cache::success();
+                });
+            ASSERT_EQ(scanned, corners.size());
+            ASSERT_TRUE(spool);
+            ASSERT_EQ(spool->bytes, scratchBytes);
+            ASSERT_EQ(spool->identity.VolumeSerialNumber, scratchVolume);
+            const auto attached = openedFileInfo(outputDirectory, true);
+            const auto retained = openedFileInfo(movedDirectory, true);
+            ASSERT_TRUE(attached && retained);
+            expectIdentity(attached->identity, targetDirectory->identity);
+            expectIdentity(retained->identity, original->identity);
+
+            if (const auto *product = std::get_if<BuildProduct>(&result)) {
+                const auto published = openedFileInfo(product->file.path(), false);
+                ASSERT_TRUE(published);
+                EXPECT_EQ(published->identity.VolumeSerialNumber, spool->identity.VolumeSerialNumber);
+                ADD_FAILURE() << "Unexpected BuildProduct on the scratch volume: scratch=" << spool->bytes
+                              << " D=" << published->bytes << " scratch limit=" << scratchLimit;
+            } else {
+                expectBudgetFailure(result, resource);
+                EXPECT_FALSE(QFileInfo::exists(redirected.outputPath));
+            }
+            if (outputLimit == headerOnlyLimit) {
+                EXPECT_FALSE(stagedBytesAtFirstReplayRead.has_value())
+                    << "A scratch read started despite insufficient space for the staged header. "
+                    << "Visible staging size at the read: " << stagedBytesAtFirstReplayRead.value_or(-1);
+            }
+        }
+        EXPECT_TRUE(artifacts(movedDirectory).isEmpty());
+        EXPECT_EQ(artifacts(junctionTarget.path()), QStringList{sentinelName});
+        EXPECT_EQ(readFile(targetSentinel), "output neighbor");
+        expectClean(digest);
+    }
+    EXPECT_TRUE(artifacts(otherVolume.path()).isEmpty());
+}
+
+TEST_F(DensityBuild, UsesOpenedScratchVolumeAfterPrepareDirectoryRebind)
+{
+    constexpr auto variable = "CADCONTOUR_DENSITY_TEST_SECOND_VOLUME";
+    if (!qEnvironmentVariableIsSet(variable))
+        GTEST_SKIP() << "Set " << variable << " to a writable directory on a second volume";
+    const auto otherRoot = qEnvironmentVariable(variable);
+    ASSERT_TRUE(QFileInfo(otherRoot).isDir()) << otherRoot.toStdString();
+    QTemporaryDir otherVolume(QDir(otherRoot).absoluteFilePath(QStringLiteral("density-r9-XXXXXX")));
+    QTemporaryDir junctionTarget;
+    ASSERT_TRUE(otherVolume.isValid()) << otherVolume.errorString().toStdString();
+    ASSERT_TRUE(junctionTarget.isValid()) << junctionTarget.errorString().toStdString();
+    ASSERT_TRUE(QDir(otherVolume.path()).mkdir(QStringLiteral("scratch")));
+    const auto scratchDirectory = otherVolume.filePath(QStringLiteral("scratch"));
+    const auto retainedDirectory = otherVolume.filePath(QStringLiteral("original"));
+    const auto original = openedFileInfo(scratchDirectory, true);
+    const auto outputDirectory = openedFileInfo(directory_.path(), true);
+    const auto target = openedFileInfo(junctionTarget.path(), true);
+    ASSERT_TRUE(original && outputDirectory && target);
+    ASSERT_NE(original->identity.VolumeSerialNumber, outputDirectory->identity.VolumeSerialNumber);
+    ASSERT_EQ(target->identity.VolumeSerialNumber, outputDirectory->identity.VolumeSerialNumber);
+    const auto cleanup = qScopeGuard([&] { removeFixtureJunction(scratchDirectory); });
+
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+    input.scratchDirectory = scratchDirectory;
+    input.limits.chunkRecords = 1;
+
+    bool preparing = false;
+    unsigned checkpoints = 0;
+    unsigned beforeOpen = 0;
+    // Measure the last Prepare checkpoint with no scratch on the same input first.
+    // This targets the checkpoint ahead of open without counting reader/grid internals.
+    const auto progress = [&](const BuildProgress &value) { preparing = value.phase == BuildPhase::Prepare; };
+    {
+        const auto result = buildDensityMap(input, {.progress = progress, .isCancelled = [&] {
+            if (preparing && artifacts(scratchDirectory).isEmpty()) beforeOpen = ++checkpoints;
+            return false;
+        }});
+        ASSERT_NE(expectProduct(result), nullptr);
+    }
+    ASSERT_GT(beforeOpen, 1u);
+    ASSERT_TRUE(artifacts(scratchDirectory).isEmpty());
+    expectClean(digest);
+
+    preparing = false;
+    checkpoints = 0;
+    input.limits.outputVolumeBytes = 100;
+    QString foreignScratch;
+    std::optional<OpenedFileInfo> openedScratch;
+    unsigned scratchWrites = 0;
+    const auto result = buildDensityMapForTest(input, {
+        .progress = [&](const BuildProgress &value) {
+            progress(value);
+            if (value.phase != BuildPhase::Scan || value.completed != 0) return;
+            const auto files = artifacts(junctionTarget.path());
+            ASSERT_EQ(files.size(), 1);
+            openedScratch = openedFileInfo(junctionTarget.filePath(files.front()), false);
+            // Repoint only the junction. The opened scratch stays on the output volume.
+            foreignScratch = QDir(retainedDirectory).filePath(files.front());
+            ASSERT_TRUE(writeFile(foreignScratch, "foreign scratch"));
+            removeFixtureJunction(scratchDirectory);
+            createFixtureJunction(scratchDirectory, retainedDirectory);
+        },
+        .isCancelled = [&] {
+            if (preparing && ++checkpoints == beforeOpen)
+                rebindEmptyDirectory(scratchDirectory, retainedDirectory, junctionTarget.path());
+            return false;
+        }}, [&](cache::Operation op, const QString &) {
+            if (op == cache::Operation::Write) ++scratchWrites;
+            return cache::success();
+        });
+
+    ASSERT_TRUE(openedScratch);
+    EXPECT_EQ(openedScratch->identity.VolumeSerialNumber, outputDirectory->identity.VolumeSerialNumber);
+    EXPECT_EQ(openedScratch->bytes, 0u);
+    const auto attached = openedFileInfo(scratchDirectory, true);
+    ASSERT_TRUE(attached);
+    expectIdentity(attached->identity, original->identity);
+    expectError(result, BuildErrorCode::BudgetExceeded, BuildResource::OutputVolume);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->phase, BuildPhase::Scan);
+    EXPECT_FALSE(error->cleanup);
+    EXPECT_FALSE(error->secondaryCleanup);
+    EXPECT_EQ(scratchWrites, 0u);
+    EXPECT_TRUE(artifacts(junctionTarget.path()).isEmpty());
+    EXPECT_EQ(artifacts(retainedDirectory), QStringList{QFileInfo(foreignScratch).fileName()});
+    EXPECT_EQ(readFile(foreignScratch), "foreign scratch");
+    expectClean(digest);
 }
 
 TEST_F(DensityBuild, ReportsNativeVolumeFailureWhenOutputDirectoryDisappearsAfterScan)

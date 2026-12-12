@@ -19,8 +19,8 @@ struct BuildLimits {
     std::uint64_t writerCodecBytes = 0;
     std::uint64_t scratchBytes = 0;
     std::uint64_t outputBytes = 0;
-    // Logical bytes on each volume. When both paths share a volume, both limits
-    // apply to the sum of the scratch and D files.
+    // Logical bytes on each volume. Both limits apply to the sum of scratch
+    // and D unless the files are known to be on different volumes.
     std::uint64_t scratchVolumeBytes = 0;
     std::uint64_t outputVolumeBytes = 0;
     std::uint64_t maxBoundaryComparisons = 0;

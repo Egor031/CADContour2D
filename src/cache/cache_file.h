@@ -2,7 +2,7 @@
 
 #include "binary_codec.h"
 
-#include <QFileDevice>
+#include <QFile>
 #include <QIODevice>
 #include <QTemporaryFile>
 
@@ -16,6 +16,8 @@ Status writeExact(QIODevice &device, Bytes bytes);
 Status seek(QIODevice &device, std::uint64_t offset);
 Result<std::uint64_t> size(QFileDevice &device);
 Status flush(QFileDevice &device);
+// Borrows the native handle for the lifetime of the open device.
+void *nativeHandle(const QFileDevice &device);
 } // namespace file
 
 class StagedFile;
@@ -24,6 +26,25 @@ class CacheFileTestAccess;
 struct FileCleanupError {
     QString path;
     Error error;
+};
+
+// A new temporary file with delete access on its writing handle. Cleanup still
+// targets that object if a parent path has been redirected since creation.
+class OwnedTemporaryFile final : public QFile {
+public:
+    static Result<std::unique_ptr<OwnedTemporaryFile>> create(
+        const QString &directory, const QString &prefix, const QString &suffix = {});
+    ~OwnedTemporaryFile() override;
+    QString fileName() const override { return path_; }
+    std::optional<FileCleanupError> discard();
+    // Transfer cleanup responsibility to the caller.
+    void release() noexcept { owned_ = false; }
+private:
+    explicit OwnedTemporaryFile(const QString &path) : path_(path) {}
+    void closeDescriptor();
+    QString path_;
+    int descriptor_ = -1;
+    bool owned_ = false;
 };
 
 // Owns cleanup after rename, until the application explicitly takes the file.
@@ -54,8 +75,8 @@ private:
         void operator()(void *handle) const noexcept;
     };
     using NativeHandle = std::unique_ptr<void, CloseNativeHandle>;
-    PublishedFile(std::unique_ptr<QTemporaryFile> file, QString path, NativeHandle handle) noexcept;
-    std::unique_ptr<QTemporaryFile> file_;
+    PublishedFile(std::unique_ptr<QFile> file, QString path, NativeHandle handle) noexcept;
+    std::unique_ptr<QFile> file_;
     QString path_;
     NativeHandle handle_;
     NativeHandle pathGuard_;
@@ -66,11 +87,13 @@ public:
     using Validator = Status (*)(QIODevice &, std::uint64_t expectedSize);
     using ContextValidator = Status (*)(QIODevice &, std::uint64_t expectedSize, void *context);
     static Result<std::unique_ptr<StagedFile>> create(const QString &finalPath);
+    static Result<std::unique_ptr<StagedFile>> createProtected(const QString &finalPath);
     StagedFile(const StagedFile &) = delete;
     StagedFile &operator=(const StagedFile &) = delete;
     ~StagedFile() = default;
 
     QString temporaryPath() const;
+    void *nativeHandle() const;
     Status write(Bytes bytes);
     Status read(MutableBytes bytes);
     Status seek(std::uint64_t offset);
@@ -88,16 +111,18 @@ public:
     std::optional<FileCleanupError> discard();
 private:
     friend class CacheFileTestAccess;
-    StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath);
+    StagedFile(QString finalPath, bool ownedByHandle);
+    static Result<std::unique_ptr<StagedFile>> create(const QString &path, bool ownedByHandle);
     Status remember(Status result);
     Status writableState() const;
     Status beginPublication(std::uint64_t expectedSize, ContextValidator validator);
     Result<PublishedFile> failPublication(Error error);
 
-    std::unique_ptr<QTemporaryFile> file_;
+    std::unique_ptr<QFile> file_;
     std::optional<PublishedFile> retained_;
     QString finalPath_;
     std::optional<Error> firstError_;
+    bool ownedByHandle_;
     bool terminal_ = false;
     Status (*flush_)(QFileDevice &) = file::flush;
 };
