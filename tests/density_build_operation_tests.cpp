@@ -1,6 +1,8 @@
 #include "application/density_build_operation.h"
 #include "cache/cache_writer.h"
 #include "operation_test_support.h"
+#include "persistence/project_open.h"
+#include "persistence/project_storage.h"
 
 #include <QCryptographicHash>
 #include <QDir>
@@ -68,6 +70,18 @@ QStringList entries(const QString &path)
 QString attemptName(const QString &mapPath)
 {
     return QFileInfo(mapPath).dir().dirName();
+}
+
+testing::AssertionResult createDirectoryJunction(const QString &path, const QString &target)
+{
+    QProcess command;
+    command.start(QStringLiteral("cmd.exe"), {QStringLiteral("/d"), QStringLiteral("/c"),
+        QStringLiteral("mklink"), QStringLiteral("/J"),
+        QDir::toNativeSeparators(path), QDir::toNativeSeparators(target)});
+    if (command.waitForFinished() && command.exitStatus() == QProcess::NormalExit && command.exitCode() == 0)
+        return testing::AssertionSuccess();
+    return testing::AssertionFailure() << command.errorString().toStdString() << ": "
+        << command.readAllStandardError().toStdString();
 }
 
 void expectFixtureCounts(const QString &path)
@@ -530,6 +544,164 @@ TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAnd
     expectFixtureCounts(retained);
 }
 
+TEST_F(DensityBuildOperation, RetargetedProjectRootReportsMissingCacheAfterLease)
+{
+    // The full path fits Win32, but the path and diagnostic text exceed 256 code units.
+    constexpr qsizetype bindingLength = 244;
+    const auto aliasLength = bindingLength - area_.path().size() - relativePath().size() - 2;
+    ASSERT_GT(aliasLength, 0);
+    const auto alias = area_.filePath(QString(aliasLength, QLatin1Char('a')));
+    const auto otherRoot = area_.filePath(QStringLiteral("retarget"));
+    const auto bindingPath = QDir(alias).filePath(relativePath());
+    const auto missingPath = QDir(otherRoot).filePath(relativePath());
+    ASSERT_TRUE(QDir().mkpath(QFileInfo(missingPath).absolutePath()));
+    const auto nativeAlias = QDir::toNativeSeparators(alias).toStdWString();
+    const auto physicalCache = cachePath();
+    const auto nativeCache = QDir::toNativeSeparators(physicalCache).toStdWString();
+    constexpr DWORD share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+    const auto openPhysicalCache = [&](DWORD access) {
+        return CreateFileW(nativeCache.c_str(), access, share, nullptr, OPEN_EXISTING, 0, nullptr);
+    };
+    const auto observeIdentity = [&]() -> std::optional<persistence::DatasetFileIdentity> {
+        const auto handle = openPhysicalCache(GENERIC_READ);
+        if (handle == INVALID_HANDLE_VALUE) return {};
+        const auto close = qScopeGuard([handle] { CloseHandle(handle); });
+        const auto observed = persistence::observeDatasetFileIdentity(handle);
+        if (!observed) return {};
+        return observed.value();
+    };
+    const auto identity = observeIdentity();
+    ASSERT_TRUE(identity);
+    const auto location = std::make_shared<const DatasetLocation>(DatasetLocation{
+        "density-operation-test", alias.toStdWString(), relativePath().toStdWString()});
+    const auto work = [&] {
+        return densityBuildWork(location, metadata_, identity, root(), applicationDensityBuildLimits());
+    };
+    unsigned prepares = 0;
+    bool sawScan = false;
+    QString attempt;
+    QString openCause;
+    int deviceCode = QFileDevice::NoError;
+    QString retained;
+    const auto restoreFixture = qScopeGuard([&] {
+        if (runner_.busy()) runner_.drain();
+        if (!RemoveDirectoryW(nativeAlias.c_str())) {
+            const auto code = GetLastError();
+            EXPECT_TRUE(code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) << code;
+        }
+    });
+    ASSERT_TRUE(createDirectoryJunction(alias, project()));
+    retained = acceptFixture(work());
+    ASSERT_FALSE(retained.isEmpty());
+    const auto retainedDigest = digest(retained);
+    ASSERT_EQ(retainedDigest.size(), 32);
+
+    OperationRunnerTestAccess::afterProgress(runner_, [&](const OperationProgress &progress) {
+        if (progress.phase == OperationPhase::DensityScan) sawScan = true;
+        if (progress.phase != OperationPhase::Preparing || ++prepares != 2) return;
+        auto current = entries(root());
+        current.removeAll(QString::fromLatin1(neighborName));
+        current.removeAll(attemptName(retained));
+        ASSERT_EQ(current.size(), 1);
+        attempt = QDir(root()).filePath(current.front());
+        EXPECT_TRUE(QFileInfo(attempt).isDir());
+        ASSERT_TRUE(RemoveDirectoryW(nativeAlias.c_str()));
+        ASSERT_TRUE(createDirectoryJunction(alias, otherRoot));
+
+        const auto writable = openPhysicalCache(GENERIC_WRITE);
+        if (writable == INVALID_HANDLE_VALUE) EXPECT_EQ(GetLastError(), ERROR_SHARING_VIOLATION);
+        else {
+            CloseHandle(writable);
+            ADD_FAILURE() << "The original cache is writable during preparation";
+        }
+        EXPECT_EQ(observeIdentity(), identity);
+        const auto resolved = persistence::resolveDatasetPath(alias, relativePath());
+        ASSERT_TRUE(resolved);
+        EXPECT_FALSE(resolved.value().exists);
+        QFile unavailable(bindingPath);
+        ASSERT_FALSE(unavailable.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+        openCause = QDir::fromNativeSeparators(unavailable.errorString());
+        deviceCode = unavailable.error();
+    });
+    const auto checkDetail = [&](const QString &detail) {
+        auto reason = QDir::fromNativeSeparators(detail);
+        EXPECT_TRUE(reason.contains(bindingPath, Qt::CaseInsensitive)
+            || reason.contains(missingPath, Qt::CaseInsensitive)) << detail.toStdString();
+        for (const auto &path : {physicalCache, bindingPath, missingPath})
+            reason.remove(path, Qt::CaseInsensitive);
+        EXPECT_FALSE(openCause.isEmpty());
+        EXPECT_TRUE(reason.contains(openCause)) << detail.toStdString();
+    };
+    const auto checkFailure = [&](const OperationFailure &failure) {
+        EXPECT_EQ(failure.reason, FailureReason::DensityBuildFailed);
+        EXPECT_EQ(failure.category, FailureCategory::ResourceUnavailable);
+        EXPECT_EQ(failure.phase, OperationPhase::Preparing);
+        EXPECT_FALSE(failure.densityPathError);
+        EXPECT_FALSE(failure.densityDirectoryCleanupError);
+        EXPECT_FALSE(failure.densityCleanupError);
+        ASSERT_TRUE(failure.densityError);
+        const auto &buildError = *failure.densityError;
+        EXPECT_EQ(buildError.phase, BuildPhase::Prepare);
+        EXPECT_EQ(buildError.code, BuildErrorCode::MissingCache);
+        {
+            SCOPED_TRACE("Build detail");
+            checkDetail(buildError.detail);
+        }
+        ASSERT_TRUE(buildError.cacheError);
+        const auto &readerError = *buildError.cacheError;
+        EXPECT_EQ(readerError.phase, cache::Phase::CacheRead);
+        EXPECT_EQ(readerError.operation, cache::Operation::Open);
+        EXPECT_EQ(readerError.code, cache::ErrorCode::OpenFailed);
+        EXPECT_NE(deviceCode, QFileDevice::NoError);
+        EXPECT_EQ(readerError.deviceCode, deviceCode);
+        {
+            SCOPED_TRACE("Reader detail");
+            checkDetail(readerError.detail);
+        }
+    };
+
+    ASSERT_TRUE(begin(work()));
+    ASSERT_TRUE(awaitReady());
+    {
+        SCOPED_TRACE("Ready");
+        const auto lease = runner_.leaseReady(id_);
+        ASSERT_TRUE(lease);
+        EXPECT_EQ(lease.outcome().status, WorkerStatus::Failed);
+        EXPECT_FALSE(lease.outcome().density);
+        EXPECT_FALSE(lease.outcome().product);
+        checkFailure(lease.outcome().failure);
+        ASSERT_TRUE(runner_.decide(id_, PublicationDecision::Discard));
+    }
+    ASSERT_TRUE(finish());
+    ASSERT_TRUE(terminal_);
+    {
+        SCOPED_TRACE("released");
+        EXPECT_EQ(terminal_->status, WorkerStatus::Failed);
+        EXPECT_FALSE(terminal_->cleanupWarning);
+        checkFailure(terminal_->failure);
+    }
+    EXPECT_EQ(prepares, 2u);
+    EXPECT_FALSE(sawScan);
+    EXPECT_FALSE(attempt.isEmpty());
+    EXPECT_FALSE(QFileInfo::exists(attempt));
+    EXPECT_FALSE(QFileInfo::exists(missingPath));
+    EXPECT_EQ(observeIdentity(), identity);
+    EXPECT_EQ(digest(retained), retainedDigest);
+    expectFixtureCounts(retained);
+    expectPreserved({attemptName(retained)});
+
+    ASSERT_TRUE(RemoveDirectoryW(nativeAlias.c_str()));
+    ASSERT_TRUE(createDirectoryJunction(alias, project()));
+    const auto retried = acceptFixture(work());
+    ASSERT_FALSE(retried.isEmpty());
+    EXPECT_NE(retried, retained);
+    expectFixtureCounts(retried);
+    expectFixtureCounts(retained);
+    EXPECT_EQ(digest(retained), retainedDigest);
+    EXPECT_EQ(observeIdentity(), identity);
+    expectPreserved({attemptName(retained), attemptName(retried)});
+}
+
 TEST_F(DensityBuildOperation, ObservedBindingRejectsByteIdenticalReplacement)
 {
     persistence::ProjectSnapshot snapshot;
@@ -565,12 +737,7 @@ TEST_F(DensityBuildOperation, DescendantJunctionIsRejectedBeforeReadingTheCache)
     const auto inside = QDir(project()).filePath(QStringLiteral("data"));
     const auto outside = area_.filePath(QStringLiteral("outside-dataset"));
     ASSERT_TRUE(QDir().rename(inside, outside));
-    QProcess command;
-    command.start(QStringLiteral("cmd.exe"), {QStringLiteral("/d"), QStringLiteral("/c"),
-        QStringLiteral("mklink"), QStringLiteral("/J"),
-        QDir::toNativeSeparators(inside), QDir::toNativeSeparators(outside)});
-    ASSERT_TRUE(command.waitForFinished());
-    ASSERT_EQ(command.exitCode(), 0) << command.readAllStandardError().toStdString();
+    ASSERT_TRUE(createDirectoryJunction(inside, outside));
     const auto removeJunction = qScopeGuard([&] {
         EXPECT_TRUE(RemoveDirectoryW(QDir::toNativeSeparators(inside).toStdWString().c_str()));
     });

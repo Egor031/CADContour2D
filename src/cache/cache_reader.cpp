@@ -84,8 +84,12 @@ Status CacheReader::initialize(ResourceLimits limits, const OpenCheck &check)
         + format::pointCapacity * sizeof(PointRecord), *pathBytes) : std::nullopt;
     if (!reserve || *reserve > limits.memoryBytes) return openBudget(phase_);
     if (auto s = checkpoint(); !s) return s;
-    if (!file_.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
-        return makeError(ErrorCode::OpenFailed, phase_, Operation::Open, file_.errorString(), {}, file_.error());
+    if (!file_.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
+        auto failure = makeError(ErrorCode::OpenFailed, phase_, Operation::Open,
+                                 file_.errorString(), {}, file_.error());
+        failure.detail = QStringLiteral("Cannot open Point Cache at %1: %2").arg(file_.fileName(), failure.detail);
+        return failure;
+    }
     if (check) {
         if (auto s = check(file::nativeHandle(file_)); !s) return s;
     }

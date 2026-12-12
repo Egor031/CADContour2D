@@ -251,9 +251,11 @@ SHA-256 выявляет случайное повреждение; это не 
 прогресс без EOF (ReadFailed). Write ≤ 0 — WriteFailed. Seek проверяет qint64,
 открытость и random access. Size/flush проверяются отдельно.
 
-`Error` хранит категорию, phase, operation, optional offset, deviceCode и detail
-до 256 UTF-16 units. Qt отдаёт `QFileDevice::FileError`, не native errno/GetLastError;
-нулевой deviceCode означает отсутствие такого кода. Нативный код не угадывается.
+`Error` хранит категорию, phase, operation, optional offset, deviceCode и detail.
+`makeError()` ограничивает текст причины 256 UTF-16 units. При отказе `QFile::open`
+Reader добавляет к этой причине полное имя, переданное для открытия, без усечения имени.
+`deviceCode` содержит значение `QFileDevice::FileError`. Нулевое значение означает
+отсутствие кода Qt. Нативные errno/GetLastError в этом поле не передаются.
 `Result<T>` хранит либо значение, либо ошибку; low-level код не показывает dialogs.
 `ResourceLimits` — входные бюджеты caller (memory, temporary disk, open files), а не
 глобальный RAM-limit. Streaming sorter проверяет их до выделения рабочих массивов
