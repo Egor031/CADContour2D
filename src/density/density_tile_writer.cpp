@@ -246,7 +246,7 @@ struct TileWriter::Impl {
                                         cache::Operation::Publish, ctx.validationError->detail);
             return cache::success();
         };
-        auto published = file->publish(header.fileSize, validate, &context);
+        auto published = file->publishProtected(header.fileSize, validate, &context);
         if (context.validationError)
             return *context.validationError;
         if (!published)

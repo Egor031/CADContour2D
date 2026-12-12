@@ -755,8 +755,6 @@ BuildResult Builder::run()
         metrics_.writer = writer_->metrics();
         metrics_.readback = writer_->readbackMetrics();
         writer_.reset();
-        if (auto status = published_->protectContents(); !status)
-            tileFailure(detail::fromIo(status.error(), Phase::Publish));
         checkpoint();
         phase(BuildPhase::Handoff, 1);
         progress(1, 1);

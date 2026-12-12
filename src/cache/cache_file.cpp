@@ -1,13 +1,18 @@
 #include "cache_file.h"
 #include "windows_file_name.h"
 
+#include <QByteArray>
 #include <QDir>
+#include <QFile>
 #include <QFileInfo>
+#include <QScopeGuard>
 
 #define NOMINMAX
 #include <Windows.h>
+#include <fcntl.h>
 #include <io.h>
 
+#include <cerrno>
 #include <cstring>
 #include <new>
 #include <string>
@@ -61,6 +66,81 @@ std::optional<FileCleanupError> discardTemporary(std::unique_ptr<QTemporaryFile>
 }
 
 constexpr DWORD shareFile = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+Error publicationError(QString action, const QString &path, DWORD failure)
+{
+    return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
+                     QStringLiteral("%1 (Windows error %2): %3").arg(action).arg(failure).arg(path),
+                     {}, static_cast<int>(failure));
+}
+
+Result<HANDLE> retainStagedFile(QTemporaryFile &device)
+{
+    const auto descriptor = device.handle();
+    const auto nativeHandle = descriptor >= 0
+        ? reinterpret_cast<HANDLE>(_get_osfhandle(descriptor)) : INVALID_HANDLE_VALUE;
+    const auto identity = nativeHandle != INVALID_HANDLE_VALUE
+        ? ReOpenFile(nativeHandle, FILE_READ_ATTRIBUTES, shareFile, 0) : INVALID_HANDLE_VALUE;
+    if (identity == INVALID_HANDLE_VALUE) {
+        const auto failure = nativeHandle != INVALID_HANDLE_VALUE ? GetLastError() : ERROR_INVALID_HANDLE;
+        return publicationError(QStringLiteral("Cannot retain the file for publication"), device.fileName(), failure);
+    }
+    return identity;
+}
+
+Status validateStagedFile(QFileDevice &device, std::uint64_t expected,
+                          StagedFile::ContextValidator validator, void *context)
+{
+    auto length = file::size(device);
+    if (!length) return length.error();
+    if (length.value() != expected)
+        return makeError(ErrorCode::IncompleteCache, Phase::Publication, Operation::Size,
+                         QStringLiteral("Unexpected file size"));
+    if (auto s = file::seek(device, 0); !s) return s;
+    return validator(device, expected, context);
+}
+
+Status validateProtectedFile(HANDLE handle, const QString &path, std::uint64_t expected,
+                             StagedFile::ContextValidator validator, void *context)
+{
+    HANDLE duplicate = nullptr;
+    const auto process = GetCurrentProcess();
+    if (!DuplicateHandle(process, handle, process, &duplicate, 0, FALSE, DUPLICATE_SAME_ACCESS))
+        return publicationError(QStringLiteral("Cannot duplicate the protected file handle"), path, GetLastError());
+    const auto descriptor = _open_osfhandle(reinterpret_cast<intptr_t>(duplicate), _O_RDONLY | _O_BINARY);
+    if (descriptor == -1) {
+        const auto failure = errno;
+        CloseHandle(duplicate);
+        return makeError(ErrorCode::OpenFailed, Phase::Publication, Operation::Open,
+                         QStringLiteral("Cannot create a descriptor for the protected file: %1").arg(path),
+                         {}, failure);
+    }
+    const auto closeDescriptor = qScopeGuard([&] { _close(descriptor); });
+    QFile device;
+    if (!device.open(descriptor, QIODevice::ReadOnly, QFileDevice::DontCloseHandle))
+        return ioError(device, ErrorCode::OpenFailed, Operation::Open);
+    return validateStagedFile(device, expected, validator, context);
+}
+
+Status renameProtectedFile(HANDLE handle, const QString &path)
+{
+    const auto name = file::nativeWindowsPath(path);
+    if (name.size() >= 32767)
+        return publicationError(QStringLiteral("Cannot rename the protected file"), path, ERROR_FILENAME_EXCED_RANGE);
+    FILE_RENAME_INFO info{};
+    info.FileNameLength = static_cast<DWORD>(name.size() * sizeof(wchar_t));
+    QByteArray buffer(sizeof(info) + info.FileNameLength, '\0');
+    std::memcpy(buffer.data(), &info, offsetof(FILE_RENAME_INFO, FileName));
+    std::memcpy(buffer.data() + offsetof(FILE_RENAME_INFO, FileName), name.data(), info.FileNameLength);
+
+    const auto renameHandle = ReOpenFile(handle, DELETE, shareFile, 0);
+    if (renameHandle == INVALID_HANDLE_VALUE)
+        return publicationError(QStringLiteral("Cannot open the protected file for rename"), path, GetLastError());
+    const auto closeHandle = qScopeGuard([&] { CloseHandle(renameHandle); });
+    if (!SetFileInformationByHandle(renameHandle, FileRenameInfo, buffer.data(), static_cast<DWORD>(buffer.size())))
+        return publicationError(QStringLiteral("Cannot rename the protected file"), path, GetLastError());
+    return success();
+}
 
 DWORD removePublishedFile(HANDLE handle) noexcept
 {
@@ -180,12 +260,8 @@ Status PublishedFile::protectContents()
         return stateError();
     file_.reset();
     const auto readGuard = ReOpenFile(handle_.get(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, 0);
-    if (readGuard == INVALID_HANDLE_VALUE) {
-        const auto failure = GetLastError();
-        return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
-                         QStringLiteral("Cannot protect published contents (Windows error %1): %2")
-                             .arg(failure).arg(path_));
-    }
+    if (readGuard == INVALID_HANDLE_VALUE)
+        return publicationError(QStringLiteral("Cannot protect staged contents"), path_, GetLastError());
     handle_.reset(readGuard);
     return success();
 }
@@ -269,6 +345,8 @@ QString StagedFile::temporaryPath() const { return file_ ? file_->fileName() : Q
 std::optional<FileCleanupError> StagedFile::discard()
 {
     terminal_ = true;
+    if (retained_)
+        return retained_->discard();
     return discardTemporary(std::move(file_));
 }
 
@@ -319,44 +397,57 @@ Result<PublishedFile> StagedFile::publish(std::uint64_t expected, Validator vali
 }
 Result<PublishedFile> StagedFile::publish(std::uint64_t expected, ContextValidator validator, void *context)
 {
-    if (auto s = writableState(); !s) return s.error();
-    terminal_ = true;
-    auto fail = [this](Error error) -> Result<PublishedFile> {
-        remember(error);
-        return *firstError_;
-    };
-    if (!validator || !checked::fileOffset(expected))
-        return fail(makeError(ErrorCode::InvalidInput, Phase::Publication, Operation::Publish,
-                              QStringLiteral("Publication requires validator and representable size")));
-    if (auto s = flush_(*file_); !s) return fail(s.error());
-    auto length = file::size(*file_);
-    if (!length) return fail(length.error());
-    if (length.value() != expected)
-        return fail(makeError(ErrorCode::IncompleteCache, Phase::Publication, Operation::Size,
-                              QStringLiteral("Unexpected file size")));
-    if (auto s = file::seek(*file_, 0); !s) return fail(s.error());
-    if (auto s = validator(*file_, expected, context); !s) return fail(s.error());
+    if (auto s = beginPublication(expected, validator); !s) return s.error();
+    if (auto s = validateStagedFile(*file_, expected, validator, context); !s)
+        return failPublication(s.error());
     // Retain the staged object across rename, with sharing compatible with Qt readers.
     // DELETE access is acquired only during discard.
-    const auto descriptor = file_->handle();
-    const auto nativeHandle = descriptor >= 0
-        ? reinterpret_cast<HANDLE>(_get_osfhandle(descriptor)) : INVALID_HANDLE_VALUE;
-    const auto identity = nativeHandle != INVALID_HANDLE_VALUE
-        ? ReOpenFile(nativeHandle, FILE_READ_ATTRIBUTES, shareFile, 0) : INVALID_HANDLE_VALUE;
-    if (identity == INVALID_HANDLE_VALUE) {
-        const auto failure = nativeHandle != INVALID_HANDLE_VALUE ? GetLastError() : ERROR_INVALID_HANDLE;
-        return fail(makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
-                              QStringLiteral("Cannot retain the file for publication (Windows error %1)").arg(failure),
-                              {}, static_cast<int>(failure)));
-    }
-    PublishedFile::NativeHandle guard(identity);
+    auto identity = retainStagedFile(*file_);
+    if (!identity) return failPublication(identity.error());
+    PublishedFile::NativeHandle guard(identity.value());
     if (!file_->rename(finalPath_)) {
         auto e = ioError(*file_, ErrorCode::PublishFailed, Operation::Publish);
         e.phase = Phase::Publication;
-        return fail(std::move(e));
+        return failPublication(std::move(e));
     }
     file_->setAutoRemove(false);
     return PublishedFile{std::move(file_), finalPath_, std::move(guard)};
+}
+
+Result<PublishedFile> StagedFile::publishProtected(std::uint64_t expected, ContextValidator validator, void *context)
+{
+    if (auto s = beginPublication(expected, validator); !s) return s.error();
+    const auto stagedPath = file_->fileName();
+    auto identity = retainStagedFile(*file_);
+    if (!identity) return failPublication(identity.error());
+    file_->setAutoRemove(false);
+    retained_.emplace(PublishedFile{std::move(file_), stagedPath, PublishedFile::NativeHandle(identity.value())});
+
+    // Closing the writer and reopening by identity establishes the protection
+    // before readback. A writer that slipped in before the reopen makes it fail.
+    if (auto s = retained_->protectContents(); !s) return failPublication(s.error());
+    if (auto s = validateProtectedFile(retained_->handle_.get(), stagedPath, expected, validator, context); !s)
+        return failPublication(s.error());
+    if (auto s = renameProtectedFile(retained_->handle_.get(), finalPath_); !s)
+        return failPublication(s.error());
+    retained_->path_ = finalPath_;
+    return std::move(*retained_);
+}
+
+Status StagedFile::beginPublication(std::uint64_t expected, ContextValidator validator)
+{
+    if (auto s = writableState(); !s) return s;
+    terminal_ = true;
+    if (!validator || !checked::fileOffset(expected))
+        return remember(makeError(ErrorCode::InvalidInput, Phase::Publication, Operation::Publish,
+                                  QStringLiteral("Publication requires validator and representable size")));
+    return remember(flush_(*file_));
+}
+
+Result<PublishedFile> StagedFile::failPublication(Error error)
+{
+    remember(std::move(error));
+    return *firstError_;
 }
 
 } // namespace cadcontour::cache

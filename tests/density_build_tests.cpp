@@ -237,6 +237,13 @@ protected:
     QString output() const { return directory_.filePath(QStringLiteral("counts.d")); }
     QString cachePath() const { return directory_.filePath(QStringLiteral("points.cache")); }
 
+    QString stagedDensityPath() const
+    {
+        const QDir directory(directory_.path());
+        const auto files = directory.entryList({QStringLiteral(".pc2d-*.tmp")}, QDir::Files | QDir::Hidden);
+        return files.size() == 1 ? directory.filePath(files.front()) : QString{};
+    }
+
     cache::Result<cache::PendingCache> writeCache(std::span<const Measurement> input)
     {
         auto writer = cache::CacheWriter::create(cachePath(), cacheLimits, directory_.path());
@@ -1130,6 +1137,96 @@ TEST_F(DensityBuild, RejectsReplacementAtHandoffAndProtectsVerifiedOutputUntilTr
     oracle.verify(moved);
     ASSERT_TRUE(QFile::remove(moved));
     expectClean(digest);
+}
+
+TEST_F(DensityBuild, ProtectsSealedFileBeforeFinalValidation)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    bool finalizing = false;
+    unsigned sealedCheckpoints = 0;
+    {
+        const auto result = buildDensityMap(request(saved.value()), {
+            [&](const BuildProgress &progress) { finalizing = progress.phase == BuildPhase::Finalize; },
+            [&] {
+                if (!finalizing) return false;
+                const auto staged = stagedDensityPath();
+                if (staged.isEmpty()) return false;
+                QFile reader(staged);
+                if (!reader.open(QIODevice::ReadOnly) || reader.read(8) != "PC2DDENS") return false;
+                reader.close();
+
+                ++sealedCheckpoints;
+                const auto path = QDir::toNativeSeparators(staged).toStdWString();
+                const auto writer = CreateFileW(path.c_str(), FILE_WRITE_DATA,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+                const auto failure = writer == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+                EXPECT_EQ(failure, ERROR_SHARING_VIOLATION) << "Sealed checkpoint " << sealedCheckpoints;
+                if (writer != INVALID_HANDLE_VALUE) {
+                    const auto close = qScopeGuard([&] { CloseHandle(writer); });
+                    // The fifth checkpoint followed envelope validation without a write guard.
+                    if (sealedCheckpoints == 5) {
+                        DWORD written = 0;
+                        EXPECT_TRUE(WriteFile(writer, "X", 1, &written, nullptr));
+                        EXPECT_EQ(written, 1u);
+                    }
+                }
+                return false;
+            }
+        });
+        EXPECT_GT(sealedCheckpoints, 0u);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        Oracle oracle({513, 515});
+        oracle.count(0, 0);
+        oracle.count(512, 0);
+        oracle.count(0, 514);
+        oracle.count(512, 514);
+        oracle.verify(product->file.path());
+        expectClean(digest, true);
+    }
+    expectClean(digest);
+}
+
+TEST_F(DensityBuild, RejectsOutstandingStagedWriterBeforeValidation)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    const auto result = [&] {
+        HANDLE writer = INVALID_HANDLE_VALUE;
+        const auto close = qScopeGuard([&] {
+            if (writer != INVALID_HANDLE_VALUE) CloseHandle(writer);
+        });
+        auto built = buildDensityMap(input, {[&](const BuildProgress &progress) {
+            if (progress.phase != BuildPhase::Finalize) return;
+            ASSERT_EQ(writer, INVALID_HANDLE_VALUE);
+            const auto staged = stagedDensityPath();
+            ASSERT_FALSE(staged.isEmpty());
+            const auto path = QDir::toNativeSeparators(staged).toStdWString();
+            writer = CreateFileW(path.c_str(), FILE_WRITE_DATA,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+            const auto failure = writer == INVALID_HANDLE_VALUE ? GetLastError() : ERROR_SUCCESS;
+            EXPECT_EQ(failure, ERROR_SUCCESS);
+        }, {}});
+        EXPECT_NE(writer, INVALID_HANDLE_VALUE);
+        return built;
+    }();
+    expectError(result, BuildErrorCode::TileIo);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->phase, BuildPhase::Finalize);
+    ASSERT_TRUE(error->tileError);
+    EXPECT_EQ(error->tileError->phase, Phase::Publish);
+    ASSERT_TRUE(error->tileError->io);
+    EXPECT_EQ(error->tileError->io->code, cache::ErrorCode::PublishFailed);
+    EXPECT_EQ(error->tileError->io->deviceCode, static_cast<int>(ERROR_SHARING_VIOLATION));
+    EXPECT_FALSE(error->cleanup);
+    EXPECT_FALSE(error->secondaryCleanup);
+    expectClean(digest);
+    expectRetry(input, digest);
 }
 
 TEST_F(DensityBuild, RenameCannotReplaceAnOutputCreatedWhileReplaying)

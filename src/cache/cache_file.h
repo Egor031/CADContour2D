@@ -36,7 +36,7 @@ public:
     PublishedFile(const PublishedFile &) = delete;
     PublishedFile &operator=(const PublishedFile &) = delete;
     QString path() const noexcept;
-    // Close the staging device and deny writes through a new handle to the same
+    // Close the writing device and deny writes through a new handle to the same
     // file. The file remains movable until its final path is verified.
     Status protectContents();
     // One successful call per owned file. Verify that the name still refers to this file
@@ -81,6 +81,8 @@ public:
     Result<PublishedFile> publish(std::uint64_t expectedSize, Validator validator);
     // Context is borrowed only for this synchronous call (e.g. buffers and cancellation).
     Result<PublishedFile> publish(std::uint64_t expectedSize, ContextValidator validator, void *context);
+    // Validate the same file object with writes denied, then keep it protected across rename.
+    Result<PublishedFile> publishProtected(std::uint64_t expectedSize, ContextValidator validator, void *context);
     const std::optional<Error> &firstError() const noexcept { return firstError_; }
     // Terminal explicit cleanup with the same ownership contract as PublishedFile.
     std::optional<FileCleanupError> discard();
@@ -89,8 +91,11 @@ private:
     StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath);
     Status remember(Status result);
     Status writableState() const;
+    Status beginPublication(std::uint64_t expectedSize, ContextValidator validator);
+    Result<PublishedFile> failPublication(Error error);
 
     std::unique_ptr<QTemporaryFile> file_;
+    std::optional<PublishedFile> retained_;
     QString finalPath_;
     std::optional<Error> firstError_;
     bool terminal_ = false;
