@@ -524,6 +524,9 @@ QString ProjectViewModel::phaseText() const
     case OperationPhase::BuildingCache: return QStringLiteral("Построение Point Cache: сортировка, индекс и проверка");
     case OperationPhase::Finalizing: return QStringLiteral("Проверка результата");
     case OperationPhase::Cleanup: return QStringLiteral("Освобождение ресурсов");
+    case OperationPhase::DensityScan: return QStringLiteral("Чтение измерений Point Cache");
+    case OperationPhase::DensityReplay: return QStringLiteral("Подсчёт плотности по занятым группам");
+    case OperationPhase::DensityHandoff: return QStringLiteral("Подготовка карты плотности к передаче");
     }
     return {};
 }
@@ -550,6 +553,7 @@ QString ProjectViewModel::operationText() const
         case OperationKind::DiscoverRecovery: return QStringLiteral("Поиск записей восстановления");
         case OperationKind::RestoreRecovery: return QStringLiteral("Восстановление проекта");
         case OperationKind::RejectRecovery: return QStringLiteral("Отклонение записи восстановления");
+        case OperationKind::BuildDensity: return QStringLiteral("Построение карты плотности");
         default: return QStringLiteral("Фоновая операция");
         }
     };
@@ -583,6 +587,7 @@ QString ProjectViewModel::operationText() const
             case FailureReason::PreparationFailed: reason = QStringLiteral("Не удалось подготовить операцию"); break;
             case FailureReason::PublicationFailed: reason = QStringLiteral("Не удалось применить результат"); break;
             case FailureReason::InvalidProduct: reason = QStringLiteral("Некорректный результат"); break;
+            case FailureReason::DensityBuildFailed: reason = QStringLiteral("Не удалось построить карту плотности"); break;
             default: break;
             }
         }

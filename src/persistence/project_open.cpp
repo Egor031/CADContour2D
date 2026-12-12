@@ -21,26 +21,6 @@ Error systemError(const QString &detail, DWORD code)
 struct ReadLease {
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~ReadLease() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
-    Result<DatasetFileIdentity> identity() const
-    {
-        BY_HANDLE_FILE_INFORMATION info{};
-        FILE_BASIC_INFO basic{};
-        if (!GetFileInformationByHandle(handle, &info)) {
-            const auto code = GetLastError();
-            return systemError(QStringLiteral("Cannot read dataset file identity"), code);
-        }
-        if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
-            const auto code = GetLastError();
-            return systemError(QStringLiteral("Cannot read dataset basic file information"), code);
-        }
-        if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
-            return Error{ErrorCode::InvalidReference, QStringLiteral("path"),
-                QStringLiteral("Dataset handle refers to a directory or reparse point")};
-        return DatasetFileIdentity{info.dwVolumeSerialNumber,
-            (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
-            (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
-            std::uint64_t(basic.LastWriteTime.QuadPart), std::uint64_t(basic.ChangeTime.QuadPart)};
-    }
 };
 bool sameMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b)
 {
@@ -78,7 +58,7 @@ Result<LoadedProject> probe(std::shared_ptr<SavedProject> saved, cache::Resource
             const auto code = GetLastError();
             return unavailable(systemError(QStringLiteral("Cannot lease dataset"), code));
         }
-        const auto identity = lease.identity();
+        const auto identity = observeDatasetFileIdentity(lease.handle);
         if (!identity) return unavailable(identity.error());
         {
             // The resolver's observation is repeated immediately before path-based Reader I/O.
@@ -101,7 +81,7 @@ Result<LoadedProject> probe(std::shared_ptr<SavedProject> saved, cache::Resource
                     availability->cacheError = cache::makeError(cache::ErrorCode::CorruptCache,
                         cache::Phase::CacheRead, cache::Operation::Decode, QStringLiteral("Dataset metadata differs from manifest"));
                 } else {
-                    const auto repeatedIdentity = lease.identity();
+                    const auto repeatedIdentity = observeDatasetFileIdentity(lease.handle);
                     if (!repeatedIdentity) return unavailable(repeatedIdentity.error());
                     if (identity.value() != repeatedIdentity.value()) {
                         availability->access = CacheAccess::Corrupt;
@@ -118,6 +98,30 @@ Result<LoadedProject> probe(std::shared_ptr<SavedProject> saved, cache::Resource
     return LoadedProject{std::move(saved), std::move(availability)};
 }
 } // namespace
+
+Result<DatasetFileIdentity> observeDatasetFileIdentity(void *handle, std::uint32_t *systemCode)
+{
+    if (systemCode) *systemCode = 0;
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandle(handle, &info)) {
+        const auto code = GetLastError();
+        if (systemCode) *systemCode = code;
+        return systemError(QStringLiteral("Cannot read dataset file identity"), code);
+    }
+    if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
+        const auto code = GetLastError();
+        if (systemCode) *systemCode = code;
+        return systemError(QStringLiteral("Cannot read dataset basic file information"), code);
+    }
+    if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
+        return Error{ErrorCode::InvalidReference, QStringLiteral("path"),
+            QStringLiteral("Dataset handle refers to a directory or reparse point")};
+    return DatasetFileIdentity{info.dwVolumeSerialNumber,
+        (std::uint64_t(info.nFileIndexHigh) << 32) | info.nFileIndexLow,
+        (std::uint64_t(info.nFileSizeHigh) << 32) | info.nFileSizeLow,
+        std::uint64_t(basic.LastWriteTime.QuadPart), std::uint64_t(basic.ChangeTime.QuadPart)};
+}
 
 Result<LoadedProject> loadProject(const QString &path, ManifestLimits limits,
     cache::ResourceLimits readerLimits, cache::CacheReader::CancelCheck cancel, void *context)

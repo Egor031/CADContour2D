@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/project_state.h"
+#include "density/density_build.h"
 #include "io/asc_xyz_importer.h"
 #include "persistence/save_transaction.h"
 #include "persistence/project_open.h"
@@ -27,7 +28,8 @@ struct NonZeroZRequest {
     double value = 0;
     bool operator==(const NonZeroZRequest &) const = default;
 };
-enum class OperationPhase { Preparing, Computing, Parsing, BuildingCache, Finalizing, Cleanup };
+enum class OperationPhase { Preparing, Computing, Parsing, BuildingCache, Finalizing, Cleanup,
+                            DensityScan, DensityReplay, DensityHandoff };
 enum class WorkerStatus { Succeeded, Cancelled, Failed };
 enum class PublicationDecision { Pending, Accept, Discard };
 enum class OperationStatus { Idle, Starting, Running, Cancelling, Finishing,
@@ -35,9 +37,10 @@ enum class OperationStatus { Idle, Starting, Running, Cancelling, Finishing,
 enum class ShutdownState { Open, Closing, Ready };
 enum class FailureCategory { InvalidInput, ResourceUnavailable, ExecutionFailure };
 enum class FailureReason { PreparationFailed, LaunchFailed, NativeObservationFailed, OutOfMemory, StandardException,
-                           UnknownException, InvalidProduct, PublicationFailed, ImportFailed, CandidatePreparationFailed, SaveFailed, OpenFailed, RecoveryFailed };
+                           UnknownException, InvalidProduct, PublicationFailed, ImportFailed, CandidatePreparationFailed,
+                           SaveFailed, OpenFailed, RecoveryFailed, DensityBuildFailed };
 enum class OperationKind { Verification, Import, Save, Open, RecheckCache, Autosave,
-                           DiscoverRecovery, RestoreRecovery, RejectRecovery, CloseRecovery };
+                           DiscoverRecovery, RestoreRecovery, RejectRecovery, CloseRecovery, BuildDensity };
 
 struct OperationFailure {
     FailureCategory category = FailureCategory::ExecutionFailure;
@@ -49,6 +52,10 @@ struct OperationFailure {
     std::optional<persistence::SaveError> saveError;
     std::optional<persistence::Error> openError;
     std::optional<persistence::Error> recoveryError;
+    std::optional<density::BuildError> densityError;
+    std::optional<persistence::Error> densityPathError;
+    std::optional<cache::FileCleanupError> densityCleanupError;
+    std::optional<cache::FileCleanupError> densityDirectoryCleanupError;
     static OperationFailure make(FailureReason reason, OperationPhase phase,
                                  const char *detail = nullptr) noexcept;
 };
@@ -97,6 +104,42 @@ struct WorkerImportProduct {
     ImportReadyProduct ready;
 };
 
+struct DensityReadyProduct {
+    QString path;
+    QString directory;
+    cache::CacheMetadata source;
+    RasterGrid grid;
+    density::BuildLimits limits;
+    density::BuildMetrics metrics;
+};
+
+// Owns the newly created directory by handle. Discard removes only that
+// directory, and succeeds only when it is empty.
+class DensityAttemptDirectory {
+public:
+    DensityAttemptDirectory() = default;
+    DensityAttemptDirectory(void *handle, QString path) noexcept;
+    DensityAttemptDirectory(DensityAttemptDirectory &&) noexcept;
+    DensityAttemptDirectory &operator=(DensityAttemptDirectory &&) = delete;
+    ~DensityAttemptDirectory();
+    const QString &path() const noexcept { return path_; }
+    explicit operator bool() const noexcept { return handle_ != nullptr; }
+    void releaseToOwner() noexcept;
+    std::optional<cache::FileCleanupError> discard() noexcept;
+private:
+    void *handle_ = nullptr;
+    QString path_;
+};
+
+struct WorkerDensityProduct {
+    // Destroy the D guard before the containing directory.
+    DensityAttemptDirectory directory;
+    density::BuildProduct data;
+    DensityReadyProduct ready;
+    cache::CacheMetadata source;
+    density::BuildLimits limits;
+};
+
 struct WorkerOutcome {
     WorkerStatus status = WorkerStatus::Failed;
     OperationFailure failure;
@@ -107,12 +150,14 @@ struct WorkerOutcome {
     std::unique_ptr<persistence::RecoveryTransaction> recovery;
     std::shared_ptr<const persistence::RestoredRecovery> restored;
     std::shared_ptr<const std::vector<persistence::RecoveryCandidate>> discovered;
+    std::unique_ptr<WorkerDensityProduct> density;
     static WorkerOutcome success(std::unique_ptr<VerificationProduct> product) noexcept;
     static WorkerOutcome success(std::unique_ptr<WorkerImportProduct> product) noexcept;
     static WorkerOutcome success(std::unique_ptr<persistence::SaveTransaction> product) noexcept;
     static WorkerOutcome success(std::shared_ptr<const persistence::LoadedProject> product) noexcept;
+    static WorkerOutcome success(std::unique_ptr<WorkerDensityProduct> product) noexcept;
     static WorkerOutcome success(std::nullptr_t) noexcept { return success(std::unique_ptr<VerificationProduct>{}); }
-    static WorkerOutcome cancelled() noexcept;
+    static WorkerOutcome cancelled(OperationFailure failure = {}) noexcept;
     static WorkerOutcome failed(OperationFailure failure) noexcept;
 };
 
@@ -128,6 +173,7 @@ struct ReadyOutcome {
     std::shared_ptr<const persistence::RecoveryLease> recoveryLease;
     std::shared_ptr<const persistence::RestoredRecovery> restored;
     std::shared_ptr<const std::vector<persistence::RecoveryCandidate>> discovered;
+    std::optional<DensityReadyProduct> density;
 };
 
 struct OperationState {

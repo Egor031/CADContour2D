@@ -114,7 +114,7 @@ set_target_properties(density_tile_benchmark PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(density_tile_benchmark PRIVATE cadcontour_density)
 target_compile_options(density_tile_benchmark PRIVATE /W4 /permissive- /fp:precise /utf-8)
 
-add_executable(operation_tests operation_test_main.cpp operation_tests.cpp)
+add_executable(operation_tests operation_test_main.cpp operation_tests.cpp density_build_operation_tests.cpp)
 set_target_properties(operation_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(operation_tests PRIVATE cadcontour_application GTest::gtest)
 target_compile_options(operation_tests PRIVATE /W4 /permissive- /utf-8)

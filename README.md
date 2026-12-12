@@ -539,8 +539,9 @@ scanAll с bounded events и обработкой только occupied groups. 
 отдельно. Отчёты/evidence сохраняют исходные рекомендации и ограничения.
 
 **Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1), headless
-хранилище counts D (06.2) и построение из Point Cache через C1 (06.3.1).
-Подключение Build к состоянию проекта начинается в 06.3.2.
+хранилище counts D (06.2), построение из Point Cache через C1 (06.3.1) и
+worker-адаптер с передачей результата через `OperationRunner` (06.3.2-T1).
+Команда и атомарное принятие результата в сеанс относятся к 06.3.2-T2.
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
@@ -561,13 +562,27 @@ real scans входят в 06.8.
 Reader проверяет заголовок и индекс при открытии и декодирует только
 запрошенные payload. [Формат D v1](docs/density-count-format.md).
 
-**06.3.1 — headless построение готово к ревью.** `density::buildDensityMap`
+**06.3.1 — headless построение прошло ревью.** `density::buildDensityMap`
 проверяет снимок CacheMetadata, читает Point Cache одним `scanAll` и передаёт
 точные counts только занятых групп в D v1. Успех возвращает `PublishedFile` под
 cleanup guard и типизированные метаданные сетки. Команда приложения и проверка
 применимости при принятии результата входят в 06.3.2.
 [Контракт и ограничения](docs/architecture.md#152-построение-c1-и-ресурсы),
 [Release-замеры](docs/reports/task-06/density-build-benchmark.md).
+
+**06.3.2-T1 — worker Build готов к ревью.** `densityBuildWork` проверяет
+Point Cache, передаёт прогресс и отмену и отдаёт `OperationRunner` типизированный
+Ready. Файл D и каталог остаются под защитой worker до решения и освобождения
+lease. Accept передаёт их владельцу, Discard удаляет принадлежащие попытке
+объекты. Адресные headless-тесты прошли по 11/11 в Debug и Release.
+Команды выполняются в x64 Developer Command Prompt с runtime соответствующего пресета.
+
+```bat
+cmake --build --preset windows-debug --target operation_tests CADContour2D --parallel 4
+ctest --preset windows-debug -R "^DensityBuildOperation[.]" --output-on-failure
+cmake --build --preset windows-release --target operation_tests CADContour2D --parallel 4
+ctest --preset windows-release -R "^DensityBuildOperation[.]" --output-on-failure
+```
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

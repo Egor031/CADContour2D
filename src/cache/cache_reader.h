@@ -11,6 +11,7 @@ struct ReadStatistics {
     std::uint64_t readOperations = 0, seekOperations = 0, returnedRecords = 0;
     std::uint64_t bufferBytes = 0;
     std::uint32_t traversalFrames = 0;
+    bool operator==(const ReadStatistics &) const = default;
 };
 
 class CacheReaderTestAccess;
@@ -21,11 +22,13 @@ class CacheReader {
 public:
     using CancelCheck = PointStreamSort::CancelCheck;
     using Sink = PointStreamSort::Sink;
+    // Checks the borrowed native read handle after opening, before any reads.
+    using OpenCheck = std::function<Status(void *nativeHandle)>;
     // A positive but insufficient memory limit reports ResourceExhausted /
     // Open; allocation failure reports ResourceExhausted / Calculate.
     static Result<std::unique_ptr<CacheReader>> open(
         const QString &path, ResourceLimits limits,
-        CancelCheck cancel = nullptr, void *context = nullptr);
+        CancelCheck cancel = nullptr, void *context = nullptr, const OpenCheck &check = {});
     ~CacheReader() = default;
     CacheReader(const CacheReader &) = delete;
     CacheReader &operator=(const CacheReader &) = delete;
@@ -53,7 +56,7 @@ private:
         std::uint32_t count = 0, next = 0;
     };
     explicit CacheReader(const QString &path) : file_(path) {}
-    Status initialize(ResourceLimits limits);
+    Status initialize(ResourceLimits limits, const OpenCheck &check);
     Status envelope(bool initial);
     Status shape();
     Status checkpoint();

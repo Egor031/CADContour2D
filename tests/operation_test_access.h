@@ -39,6 +39,12 @@ public:
             runner.nextHooks_ = std::make_shared<OperationRunner::TestHooks>();
         runner.nextHooks_->beforeOwnershipFinalization = std::move(hook);
     }
+    static void afterProgress(OperationRunner &runner, std::function<void(const OperationProgress &)> hook)
+    {
+        if (!runner.nextHooks_)
+            runner.nextHooks_ = std::make_shared<OperationRunner::TestHooks>();
+        runner.nextHooks_->afterProgress = std::move(hook);
+    }
     static bool waitZero(OperationRunner &runner) { return runner.thread_->wait(0); }
     static void *nativeHandle(const std::shared_ptr<detail::OperationContext> &context)
     { return context->nativeCompletion.handle_.load(std::memory_order_acquire); }

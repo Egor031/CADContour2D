@@ -32,10 +32,11 @@ WorkerOutcome WorkerOutcome::success(std::unique_ptr<VerificationProduct> produc
     result.product = std::move(product);
     return result;
 }
-WorkerOutcome WorkerOutcome::cancelled() noexcept
+WorkerOutcome WorkerOutcome::cancelled(OperationFailure failure) noexcept
 {
     WorkerOutcome result;
     result.status = WorkerStatus::Cancelled;
+    result.failure = std::move(failure);
     return result;
 }
 WorkerOutcome WorkerOutcome::success(std::unique_ptr<WorkerImportProduct> product) noexcept
@@ -65,6 +66,14 @@ WorkerOutcome WorkerOutcome::success(std::shared_ptr<const persistence::LoadedPr
     WorkerOutcome result;
     result.status = WorkerStatus::Succeeded;
     result.loaded = std::move(product);
+    return result;
+}
+
+WorkerOutcome WorkerOutcome::success(std::unique_ptr<WorkerDensityProduct> product) noexcept
+{
+    WorkerOutcome result;
+    result.status = WorkerStatus::Succeeded;
+    result.density = std::move(product);
     return result;
 }
 

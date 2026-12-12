@@ -22,6 +22,7 @@ struct OperationContext {
     std::mutex mutex;
     std::condition_variable decisionChanged;
     OperationId id = 0;
+    OperationKind kind = OperationKind::Verification;
     QUuid zRequestId;
     bool zConsumerAvailable = false;
     bool zRequested = false;
@@ -52,12 +53,14 @@ private:
     friend class OperationRunner;
     explicit WorkerControl(std::shared_ptr<detail::OperationContext> context,
                            std::function<void()> beforeRequest = {},
-                           std::function<void()> beforeWait = {})
+                           std::function<void()> beforeWait = {},
+                           std::function<void(const OperationProgress &)> afterProgress = {})
         : context_(std::move(context)), beforeZRequest_(std::move(beforeRequest)),
-          beforeZWait_(std::move(beforeWait)) {}
+          beforeZWait_(std::move(beforeWait)), afterProgress_(std::move(afterProgress)) {}
     std::shared_ptr<detail::OperationContext> context_;
     std::function<void()> beforeZRequest_;
     std::function<void()> beforeZWait_;
+    std::function<void(const OperationProgress &)> afterProgress_;
 };
 
 using OperationWork = std::function<WorkerOutcome(const OperationSnapshot &, const WorkerControl &)>;
@@ -120,6 +123,7 @@ private:
         std::function<void()> beforeDecisionWait;
         std::function<void()> beforeZRequest;
         std::function<void()> beforeZWait;
+        std::function<void(const OperationProgress &)> afterProgress;
         std::function<void(PublicationDecision)> afterDecision;
         std::function<void(PublicationDecision)> beforeOwnershipFinalization;
         bool skipStart = false;

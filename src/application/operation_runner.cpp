@@ -2,6 +2,7 @@
 
 #include <QScopedValueRollback>
 #include <QDir>
+#include <QFileInfo>
 
 #include <bit>
 #include <cassert>
@@ -12,24 +13,74 @@
 
 namespace cadcontour {
 namespace {
+bool sameBits(double a, double b) noexcept
+{
+    return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
+}
+
+bool sameCacheMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b) noexcept
+{
+    return a.id == b.id && a.pointCount == b.pointCount && a.hasNonZeroZ == b.hasNonZeroZ
+        && sameBits(a.bounds.minX, b.bounds.minX) && sameBits(a.bounds.minY, b.bounds.minY)
+        && sameBits(a.bounds.maxX, b.bounds.maxX) && sameBits(a.bounds.maxY, b.bounds.maxY);
+}
+
 bool validImportTransport(const WorkerImportProduct &p)
 {
-    const auto &actual = p.data.cache.metadata();
-    const auto &m = p.ready.metadata;
-    const auto same = [](double a, double b) { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
     return p.directory && p.directory->isValid() && p.directory->autoRemove()
         && p.directory->path() == p.ready.storageDirectory
         && p.data.cache.path() == QDir(p.ready.storageDirectory).filePath(p.ready.relativeCachePath)
-        && actual.id == m.id && actual.pointCount == m.pointCount && actual.hasNonZeroZ == m.hasNonZeroZ
-        && same(actual.bounds.minX, m.bounds.minX) && same(actual.bounds.minY, m.bounds.minY)
-        && same(actual.bounds.maxX, m.bounds.maxX) && same(actual.bounds.maxY, m.bounds.maxY)
+        && sameCacheMetadata(p.data.cache.metadata(), p.ready.metadata)
         && p.data.source.measurements == p.ready.source.measurements
         && p.data.source.bytesRead == p.ready.source.bytesRead
         && p.data.source.physicalLines == p.ready.source.physicalLines
         && p.data.source.firstNonZeroZ.has_value() == p.ready.source.firstNonZeroZ.has_value();
 }
+
+bool validDensityTransport(const WorkerDensityProduct &p, double cell)
+{
+    const auto &bounds = p.source.bounds;
+    const auto &grid = p.data.grid;
+    const auto &readyGrid = p.ready.grid;
+    const auto &path = p.ready.path;
+    return p.directory && p.directory.path() == p.ready.directory
+        && !path.isEmpty() && path == p.data.file.path()
+        && QFileInfo(path).path() == p.directory.path()
+        && p.data.cacheId == p.source.id && p.data.pointCount == p.source.pointCount
+        && sameCacheMetadata(p.source, p.ready.source)
+        && sameBits(grid.minimum().x, bounds.minX) && sameBits(grid.minimum().y, bounds.minY)
+        && sameBits(grid.maximum().x, bounds.maxX) && sameBits(grid.maximum().y, bounds.maxY)
+        && sameBits(grid.minimum().x, readyGrid.minimum().x) && sameBits(grid.minimum().y, readyGrid.minimum().y)
+        && sameBits(grid.maximum().x, readyGrid.maximum().x) && sameBits(grid.maximum().y, readyGrid.maximum().y)
+        && sameBits(grid.cell(), cell) && sameBits(readyGrid.cell(), cell)
+        && grid.width() == readyGrid.width() && grid.height() == readyGrid.height()
+        && p.limits == p.ready.limits && p.data.metrics == p.ready.metrics;
+}
+
+bool discardDensity(WorkerDensityProduct &product, OperationFailure &failure) noexcept
+{
+    bool warning = false;
+    try {
+        failure.densityCleanupError = product.data.file.discard();
+    } catch (...) {
+        // discard relinquishes the file handle even if diagnostics allocation fails.
+        warning = true;
+    }
+    failure.densityDirectoryCleanupError = product.directory.discard();
+    return warning || failure.densityCleanupError.has_value()
+        || failure.densityDirectoryCleanupError.has_value();
+}
+
+bool densityCleanupWarning(const OperationFailure &failure) noexcept
+{
+    return failure.densityCleanupError || failure.densityDirectoryCleanupError
+        || (failure.densityError && (failure.densityError->cleanup || failure.densityError->secondaryCleanup
+            || (failure.densityError->tileError && failure.densityError->tileError->cleanup)));
+}
+
 static_assert(std::is_nothrow_copy_constructible_v<ImportReadyProduct>);
 static_assert(std::is_nothrow_copy_assignable_v<ImportReadyProduct>);
+static_assert(std::is_nothrow_copy_assignable_v<std::optional<DensityReadyProduct>>);
 } // namespace
 
 bool WorkerControl::cancelled() const noexcept
@@ -41,9 +92,13 @@ void WorkerControl::report(OperationProgress progress) const
     // Invalid totals are shown as unknown, never as a fictitious percentage.
     if (progress.total && (*progress.total == 0 || progress.completed > *progress.total))
         progress.total.reset();
-    std::lock_guard lock(context_->mutex);
-    context_->progress = progress;
-    context_->progressDirty = true;
+    {
+        std::lock_guard lock(context_->mutex);
+        context_->progress = progress;
+        context_->progressDirty = true;
+    }
+    if (afterProgress_)
+        afterProgress_(progress);
 }
 
 bool WorkerControl::nonZeroZConfirmationAvailable() const
@@ -110,6 +165,7 @@ bool ReadyProductLease::accept(void *candidate, void (*commit)(void *) noexcept)
     {
         std::lock_guard lock(context_->mutex);
         if (context_->decision != PublicationDecision::Pending
+            || (context_->kind == OperationKind::BuildDensity && !context_->outcome.density)
             || context_->cancellation.load(std::memory_order_acquire))
             return false;
         commit(candidate);
@@ -135,6 +191,7 @@ std::optional<OperationFailure> OperationRunner::start(OperationId id, Operation
     try {
         auto context = std::make_shared<detail::OperationContext>();
         context->id = id;
+        context->kind = snapshot.kind;
         context->zRequestId = QUuid::createUuid();
         context->zConsumerAvailable = snapshot.nonZeroZConsumerAvailable;
         if (hooks) {
@@ -178,9 +235,17 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
     context->workerEntered.store(true, std::memory_order_release); // first wrapper action
     WorkerOutcome outcome;
     OperationPhase phase = OperationPhase::Computing;
+    const auto reject = [&] (OperationFailure failure) noexcept {
+        if (outcome.density && discardDensity(*outcome.density, failure)) {
+            std::lock_guard lock(context->mutex);
+            context->cleanupWarning = true;
+        }
+        outcome = WorkerOutcome::failed(std::move(failure));
+    };
     try {
         const WorkerControl control(context, hooks ? hooks->beforeZRequest : std::function<void()>{},
-                                    hooks ? hooks->beforeZWait : std::function<void()>{});
+                                    hooks ? hooks->beforeZWait : std::function<void()>{},
+                                    hooks ? hooks->afterProgress : std::function<void(const OperationProgress &)>{});
         if (!context->nativeCompletion.captureCurrent()) {
             auto failure = OperationFailure::make(FailureReason::NativeObservationFailed,
                 OperationPhase::Preparing, "DuplicateHandle failed; operation was not executed");
@@ -192,22 +257,28 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
         }
         const auto products = int(bool(outcome.product)) + int(bool(outcome.imported)) + int(bool(outcome.save))
             + int(bool(outcome.loaded)) + int(bool(outcome.recovery)) + int(bool(outcome.restored))
-            + int(bool(outcome.discovered));
+            + int(bool(outcome.discovered)) + int(bool(outcome.density));
         if (outcome.status == WorkerStatus::Succeeded && (products != (snapshot.kind == OperationKind::CloseRecovery ? 0 : 1)
             || (snapshot.kind == OperationKind::Save) != bool(outcome.save)
             || (snapshot.kind == OperationKind::Open || snapshot.kind == OperationKind::RecheckCache) != bool(outcome.loaded)
             || (snapshot.kind == OperationKind::Autosave || snapshot.kind == OperationKind::RejectRecovery) != bool(outcome.recovery)
             || (snapshot.kind == OperationKind::RestoreRecovery) != bool(outcome.restored)
-            || (snapshot.kind == OperationKind::DiscoverRecovery) != bool(outcome.discovered)))
-            outcome = WorkerOutcome::failed(OperationFailure::make(FailureReason::InvalidProduct, phase));
-        if (outcome.status == WorkerStatus::Succeeded && outcome.imported && !validImportTransport(*outcome.imported))
-            outcome = WorkerOutcome::failed(OperationFailure::make(FailureReason::InvalidProduct, phase));
+            || (snapshot.kind == OperationKind::DiscoverRecovery) != bool(outcome.discovered)
+            || (snapshot.kind == OperationKind::BuildDensity) != bool(outcome.density)
+            || (outcome.imported && !validImportTransport(*outcome.imported))
+            || (outcome.density && !validDensityTransport(*outcome.density, snapshot.cell))))
+            reject(OperationFailure::make(FailureReason::InvalidProduct, phase));
     } catch (const std::bad_alloc &) {
-        outcome = WorkerOutcome::failed(OperationFailure::make(FailureReason::OutOfMemory, phase));
+        reject(OperationFailure::make(FailureReason::OutOfMemory, phase));
     } catch (const std::exception &error) {
-        outcome = WorkerOutcome::failed(OperationFailure::make(FailureReason::StandardException, phase, error.what()));
+        reject(OperationFailure::make(FailureReason::StandardException, phase, error.what()));
     } catch (...) {
-        outcome = WorkerOutcome::failed(OperationFailure::make(FailureReason::UnknownException, phase));
+        reject(OperationFailure::make(FailureReason::UnknownException, phase));
+    }
+    bool densityWarning = densityCleanupWarning(outcome.failure);
+    if (outcome.status != WorkerStatus::Succeeded && outcome.density) {
+        densityWarning = discardDensity(*outcome.density, outcome.failure) || densityWarning;
+        outcome.density.reset();
     }
     {
         std::lock_guard lock(context->mutex);
@@ -225,6 +296,9 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
         }
         context->outcome.restored = std::move(outcome.restored);
         context->outcome.discovered = std::move(outcome.discovered);
+        if (outcome.density)
+            context->outcome.density = outcome.density->ready;
+        context->cleanupWarning = context->cleanupWarning || densityWarning;
         context->ready = true;
         if (context->zRequest) { // also clear a request if a test hook/worker threw
             context->zRequest.reset();
@@ -264,6 +338,20 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
         // Both guards are finalized here, on their creation thread, before cleanup.
         outcome.imported->directory->setAutoRemove(false);
         outcome.imported->data.cache.releaseToOwner();
+    }
+    if (outcome.density) {
+        if (decision == PublicationDecision::Accept) {
+            outcome.density->data.file.releaseToOwner();
+            outcome.density->directory.releaseToOwner();
+        } else {
+            auto failure = OperationFailure::make(FailureReason::DensityBuildFailed, OperationPhase::Cleanup);
+            if (discardDensity(*outcome.density, failure)) {
+                std::lock_guard lock(context->mutex);
+                context->outcome.failure = std::move(failure);
+                context->cleanupWarning = true;
+            }
+        }
+        outcome.density.reset();
     }
     if (decision == PublicationDecision::Accept && outcome.save) {
         // Accept is permission only. File I/O runs here, outside the decision mutex.
@@ -333,7 +421,8 @@ void OperationRunner::shutdown() noexcept
 }
 bool OperationRunner::decide(OperationId id, PublicationDecision decision) noexcept
 {
-    if (!context_ || id != id_ || decision == PublicationDecision::Pending)
+    if (!context_ || id != id_ || decision == PublicationDecision::Pending
+        || (decision == PublicationDecision::Accept && context_->kind == OperationKind::BuildDensity))
         return false;
     bool changed = false;
     {

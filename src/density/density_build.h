@@ -28,6 +28,7 @@ struct BuildLimits {
     std::uint32_t maxOpenFiles = 0;
     // Positive and at most 65,536. Bounds the sorting and scratch I/O units.
     std::size_t chunkRecords = 0;
+    bool operator==(const BuildLimits &) const = default;
 };
 
 struct BuildRequest {
@@ -51,6 +52,7 @@ struct BuildProgress {
 struct BuildCallbacks {
     std::function<void(const BuildProgress &)> progress;
     Cancel isCancelled;
+    cache::CacheReader::OpenCheck checkSource = {};
 };
 
 struct BuildMetrics {
@@ -65,6 +67,7 @@ struct BuildMetrics {
     std::uint32_t peakTemporaryFiles = 0, peakOpenFiles = 0;
     std::array<std::uint64_t, 5> phaseNs{};
     std::uint64_t appendNs = 0; // includes encoding and writing
+    bool operator==(const BuildMetrics &) const = default;
 };
 
 enum class BuildErrorCode {

@@ -57,6 +57,7 @@ struct IoMetrics {
     // Writer, using the selected width for each stored tile. Nullopt on overflow.
     std::optional<std::uint64_t> rawPayloadBytes = 0;
     std::uint64_t storedTiles = 0;
+    bool operator==(const IoMetrics &) const = default;
 };
 
 enum class ErrorCode {

@@ -62,20 +62,20 @@ bool matches(std::span<const BoundingBox> boxes, BoundingBox bounds)
 } // namespace
 
 Result<std::unique_ptr<CacheReader>> CacheReader::open(
-    const QString &path, ResourceLimits limits, CancelCheck cancel, void *context)
+    const QString &path, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
 {
     try {
         auto reader = std::unique_ptr<CacheReader>(new CacheReader(path));
         reader->cancel_ = cancel;
         reader->cancelContext_ = context;
-        if (auto s = reader->initialize(limits); !s) return s.error();
+        if (auto s = reader->initialize(limits, check); !s) return s.error();
         reader->cancel_ = nullptr;
         reader->cancelContext_ = nullptr;
         return reader;
     } catch (const std::bad_alloc &) { return resource(Phase::CacheRead); }
 }
 
-Status CacheReader::initialize(ResourceLimits limits)
+Status CacheReader::initialize(ResourceLimits limits, const OpenCheck &check)
 {
     if (!limits.memoryBytes || !limits.maxOpenFiles)
         return makeError(ErrorCode::InvalidInput, phase_, Operation::Open, QStringLiteral("Zero reader budget"));
@@ -86,6 +86,9 @@ Status CacheReader::initialize(ResourceLimits limits)
     if (auto s = checkpoint(); !s) return s;
     if (!file_.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
         return makeError(ErrorCode::OpenFailed, phase_, Operation::Open, file_.errorString(), {}, file_.error());
+    if (check) {
+        if (auto s = check(file::nativeHandle(file_)); !s) return s;
+    }
     page_ = std::make_unique<std::byte[]>(format::pageSize);
     if (auto s = envelope(true); !s) return s;
     if (auto s = shape(); !s) return s;

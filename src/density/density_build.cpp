@@ -417,7 +417,7 @@ void Builder::prepare()
         [](void *context) noexcept {
             const auto &self = *static_cast<const Builder *>(context);
             return self.callbacks_.isCancelled && self.callbacks_.isCancelled();
-        }, this);
+        }, this, callbacks_.checkSource);
     if (!opened) {
         const auto &cause = opened.error();
         if (cause.code == cache::ErrorCode::ResourceExhausted && cause.operation == cache::Operation::Open) {
@@ -427,6 +427,7 @@ void Builder::prepare()
             throw result;
         }
         if (cause.code == cache::ErrorCode::Cancelled) cacheFailure(cause, BuildErrorCode::Cancelled);
+        if (cause.code == cache::ErrorCode::SourceChanged) cacheFailure(cause, BuildErrorCode::SnapshotMismatch);
         if (cause.code == cache::ErrorCode::ResourceExhausted) cacheFailure(cause, BuildErrorCode::ResourceExhausted);
         if (cause.code == cache::ErrorCode::OpenFailed && missing(request_.cachePath))
             cacheFailure(cause, BuildErrorCode::MissingCache);

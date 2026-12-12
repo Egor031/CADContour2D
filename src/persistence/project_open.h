@@ -18,6 +18,9 @@ struct LoadedProject {
     std::shared_ptr<const CacheAvailability> availability;
 };
 
+// Reads identity from the borrowed native handle of a regular dataset file.
+Result<DatasetFileIdentity> observeDatasetFileIdentity(void *handle, std::uint32_t *systemCode = nullptr);
+
 // Metadata-only binding shared by Open and Recovery; no filesystem access.
 Result<std::shared_ptr<const SavedProject>> bindProjectSnapshot(ProjectSnapshot snapshot,
     QString directory, QString manifestPath = {}, QByteArray digest = {});
