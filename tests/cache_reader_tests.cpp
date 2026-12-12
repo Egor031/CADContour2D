@@ -356,7 +356,10 @@ TEST(CacheReader, ValidationBudgetsCancellationAndCleanup)
 {
     QTemporaryDir dir;
     auto cache = write(dir.filePath("budgets"), dir.path(), data(10000)); ASSERT_TRUE(cache);
-    EXPECT_FALSE(CacheReader::open(cache.value().path(), {1, 0, 1}));
+    auto tooSmall = CacheReader::open(cache.value().path(), {1, 0, 1});
+    ASSERT_FALSE(tooSmall);
+    EXPECT_EQ(tooSmall.error().code, ErrorCode::ResourceExhausted);
+    EXPECT_EQ(tooSmall.error().operation, Operation::Open);
     EXPECT_FALSE(CacheReader::open(cache.value().path(), {0, 0, 0}));
     auto r = CacheReader::open(cache.value().path(), readLimits); ASSERT_TRUE(r);
     const auto entries = QDir(dir.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);

@@ -16,6 +16,13 @@
 #include <utility>
 #include <vector>
 
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
 namespace cadcontour::density {
 class TileWriterTestAccess {
 public:
@@ -895,6 +902,100 @@ TEST(DensityTileStore, CancellationAfterReadbackAtPublishGateDeletesStaging)
     EXPECT_TRUE(artifacts(directory).isEmpty());
 }
 
+TEST(DensityTileStore, MetricsCountActuallyOverlappingBuffersAndEncodedWidths)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("resource-metrics.density"));
+    auto created = TileWriter::create(path, {513, 1}, budgets);
+    auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+    ASSERT_NE(writer, nullptr);
+    const auto narrow = tileValues({256, 1}, 42);
+    ASSERT_FALSE((*writer)->append({0, 0}, narrow));
+    const auto first = (*writer)->metrics();
+    ASSERT_EQ(first.rawPayloadBytes, 256u * 4);
+    EXPECT_EQ(first.peakBufferBytes, first.peakCodecBytes);
+
+    ASSERT_FALSE((*writer)->append({1, 0}, narrow));
+    const auto second = (*writer)->metrics();
+    EXPECT_EQ(second.peakIndexBytes, 3 * first.peakIndexBytes);
+    EXPECT_EQ(second.peakCodecBytes, first.peakCodecBytes);
+    // At the codec peak, only the previous index is live. Growth happens
+    // later, when the raw/compressed arrays remain but zlib workspace is gone.
+    EXPECT_EQ(second.peakBufferBytes, second.peakCodecBytes + first.peakIndexBytes);
+
+    ASSERT_FALSE((*writer)->append({2, 0}, std::array{maxNarrow + 1}));
+    auto published = (*writer)->finish();
+    auto *guard = std::get_if<cadcontour::cache::PublishedFile>(&published);
+    ASSERT_NE(guard, nullptr);
+    EXPECT_EQ((*writer)->metrics().rawPayloadBytes, 2u * 256 * 4 + 8);
+    EXPECT_EQ((*writer)->metrics().storedTiles, 3u);
+    const auto &readback = (*writer)->readbackMetrics();
+    EXPECT_EQ(readback.peakBufferBytes, readback.peakIndexBytes);
+    EXPECT_EQ(readback.storedTiles, 3u);
+    EXPECT_FALSE(guard->discard());
+    EXPECT_TRUE(guard->path().isEmpty());
+    EXPECT_TRUE(artifacts(directory).isEmpty());
+}
+
+#ifdef _WIN32
+TEST(DensityTileStore, FailedExplicitRemovalReportsOwnedPathAndPreservesPrimaryError)
+{
+    namespace cache = cadcontour::cache;
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("locked.density"));
+    const auto lockDeletion = [](const QString &filePath) {
+        return CreateFileW(reinterpret_cast<LPCWSTR>(filePath.utf16()), GENERIC_READ,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    };
+    struct Lock {
+        HANDLE handle;
+        ~Lock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
+    };
+
+    QString stage;
+    {
+        auto created = TileWriter::create(path, {1, 1}, budgets);
+        auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+        ASSERT_NE(writer, nullptr);
+        stage = TileWriterTestAccess::stage(**writer).temporaryPath();
+        const Lock lock{lockDeletion(QDir::toNativeSeparators(stage))};
+        ASSERT_NE(lock.handle, INVALID_HANDLE_VALUE) << GetLastError();
+        const auto error = (*writer)->append({1, 0}, std::array<std::uint64_t, 1>{42});
+        ASSERT_TRUE(error);
+        EXPECT_EQ(error->code, ErrorCode::InvalidKey);
+        ASSERT_TRUE(error->cleanup);
+        EXPECT_EQ(error->cleanup->path, stage);
+        EXPECT_EQ(error->cleanup->error.code, cache::ErrorCode::CleanupFailed);
+        EXPECT_EQ(error->cleanup->error.operation, cache::Operation::Remove);
+        EXPECT_TRUE(QFile::exists(stage));
+        EXPECT_FALSE(QFile::exists(path));
+        EXPECT_FALSE((*writer)->discard());
+    }
+    ASSERT_TRUE(QFile::remove(stage));
+
+    {
+        auto created = TileWriter::create(path, {1, 1}, budgets);
+        auto *writer = std::get_if<std::unique_ptr<TileWriter>>(&created);
+        ASSERT_NE(writer, nullptr);
+        ASSERT_FALSE((*writer)->append({0, 0}, std::array<std::uint64_t, 1>{42}));
+        auto published = (*writer)->finish();
+        auto *guard = std::get_if<cache::PublishedFile>(&published);
+        ASSERT_NE(guard, nullptr);
+        const Lock lock{lockDeletion(QDir::toNativeSeparators(path))};
+        ASSERT_NE(lock.handle, INVALID_HANDLE_VALUE) << GetLastError();
+        const auto failure = guard->discard();
+        ASSERT_TRUE(failure);
+        EXPECT_EQ(failure->path, path);
+        EXPECT_EQ(failure->error.code, cache::ErrorCode::CleanupFailed);
+        EXPECT_TRUE(guard->path().isEmpty());
+    }
+    ASSERT_TRUE(QFile::remove(path));
+    EXPECT_TRUE(artifacts(directory).isEmpty());
+}
+#endif
+
 TEST(DensityTileStore, StagedWriteAndFlushFailuresAreTerminalAndCleanUp)
 {
     QTemporaryDir directory;
@@ -912,6 +1013,9 @@ TEST(DensityTileStore, StagedWriteAndFlushFailuresAreTerminalAndCleanUp)
         ASSERT_TRUE(appended);
         EXPECT_EQ(appended->code, ErrorCode::Io);
         EXPECT_EQ(appended->phase, Phase::Payload);
+        ASSERT_TRUE(appended->io);
+        EXPECT_EQ(appended->io->operation, cadcontour::cache::Operation::Write);
+        EXPECT_FALSE(appended->cleanup);
         EXPECT_TRUE(std::holds_alternative<Error>((*writer)->finish()));
         EXPECT_TRUE(artifacts(directory).isEmpty());
     }
@@ -927,6 +1031,9 @@ TEST(DensityTileStore, StagedWriteAndFlushFailuresAreTerminalAndCleanUp)
         EXPECT_EQ(error->code, ErrorCode::Io);
         EXPECT_EQ(error->phase, Phase::Publish);
         EXPECT_EQ(error->detail, QStringLiteral("Injected density tile flush failure"));
+        ASSERT_TRUE(error->io);
+        EXPECT_EQ(error->io->code, cadcontour::cache::ErrorCode::FlushFailed);
+        EXPECT_FALSE(error->cleanup);
         EXPECT_EQ((*writer)->readbackMetrics().envelopeCalls, 0u);
         EXPECT_TRUE(std::holds_alternative<Error>((*writer)->finish()));
         EXPECT_TRUE(artifacts(directory).isEmpty());

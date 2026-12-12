@@ -39,6 +39,19 @@ Error stateError()
     return makeError(ErrorCode::InvalidInput, Phase::Publication, Operation::Publish,
                      QStringLiteral("Publication attempt is terminal"));
 }
+
+std::optional<FileCleanupError> discardTemporary(std::unique_ptr<QTemporaryFile> file)
+{
+    if (!file)
+        return {};
+    const auto path = file->fileName();
+    file->setAutoRemove(false);
+    if (file->remove())
+        return {};
+    auto error = makeError(ErrorCode::CleanupFailed, Phase::Cleanup, Operation::Remove,
+                           file->errorString(), {}, static_cast<int>(file->error()));
+    return FileCleanupError{path, std::move(error)};
+}
 } // namespace
 
 namespace file {
@@ -110,6 +123,11 @@ QString PublishedFile::releaseToOwner() noexcept
     return name;
 }
 
+std::optional<FileCleanupError> PublishedFile::discard()
+{
+    return discardTemporary(std::move(file_));
+}
+
 StagedFile::StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath)
     : file_(std::move(file)), finalPath_(std::move(finalPath)) {}
 
@@ -122,14 +140,21 @@ Result<std::unique_ptr<StagedFile>> StagedFile::create(const QString &path)
                          QStringLiteral("Destination requires an existing directory and a file name"));
     try {
         auto file = std::make_unique<QTemporaryFile>(destination.absoluteDir().filePath(QStringLiteral(".pc2d-XXXXXX.tmp")));
-        if (!file->open()) return ioError(*file, ErrorCode::OpenFailed, Operation::Open);
-        return std::unique_ptr<StagedFile>(new StagedFile(std::move(file), destination.absoluteFilePath()));
+        auto stage = std::unique_ptr<StagedFile>(new StagedFile(std::move(file), destination.absoluteFilePath()));
+        if (!stage->file_->open()) return ioError(*stage->file_, ErrorCode::OpenFailed, Operation::Open);
+        return stage;
     } catch (const std::bad_alloc &) {
         return makeError(ErrorCode::ResourceExhausted, Phase::FileIO, Operation::Open,
                          QStringLiteral("Cannot allocate temporary file owner"));
     }
 }
 QString StagedFile::temporaryPath() const { return file_ ? file_->fileName() : QString{}; }
+std::optional<FileCleanupError> StagedFile::discard()
+{
+    terminal_ = true;
+    return discardTemporary(std::move(file_));
+}
+
 Status StagedFile::writableState() const
 {
     if (firstError_) return *firstError_;

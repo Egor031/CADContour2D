@@ -97,6 +97,18 @@ target_compile_options(density_tile_store_tests PRIVATE /W4 /permissive- /fp:pre
 gtest_discover_tests(density_tile_store_tests DISCOVERY_MODE PRE_TEST
     PROPERTIES LABELS production TIMEOUT 30)
 
+add_executable(density_build_tests density_build_tests.cpp)
+set_target_properties(density_build_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(density_build_tests PRIVATE cadcontour_density GTest::gtest_main)
+target_compile_options(density_build_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
+gtest_discover_tests(density_build_tests DISCOVERY_MODE PRE_TEST
+    PROPERTIES LABELS production TIMEOUT 30)
+
+add_executable(density_build_benchmark EXCLUDE_FROM_ALL density_build_benchmark.cpp)
+set_target_properties(density_build_benchmark PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(density_build_benchmark PRIVATE cadcontour_density)
+target_compile_options(density_build_benchmark PRIVATE /W4 /permissive- /fp:precise /utf-8)
+
 add_executable(density_tile_benchmark EXCLUDE_FROM_ALL density_tile_benchmark.cpp)
 set_target_properties(density_tile_benchmark PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(density_tile_benchmark PRIVATE cadcontour_density)

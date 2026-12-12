@@ -49,13 +49,27 @@ struct TileWriter::Impl {
     std::size_t capacity = 0;
     std::uint64_t cursor = headerBytes;
 
-    void abandon() noexcept
+    std::optional<cache::FileCleanupError> discard()
     {
         entries.reset();
-        file.reset();
+        auto stage = std::move(file);
+        return stage ? stage->discard() : std::nullopt;
     }
 
-    Status growIndex(TileKey key)
+    Error fail(Error error)
+    {
+        error.cleanup = discard();
+        return error;
+    }
+
+    void trackAppendBuffers(std::uint64_t indexBytes, std::uint64_t codecBytes) noexcept
+    {
+        writes.peakIndexBytes = std::max(writes.peakIndexBytes, indexBytes);
+        writes.peakCodecBytes = std::max(writes.peakCodecBytes, codecBytes);
+        writes.peakBufferBytes = std::max(writes.peakBufferBytes, indexBytes + codecBytes);
+    }
+
+    Status growIndex(TileKey key, std::uint64_t liveCodecBytes)
     {
         if (size < capacity)
             return {};
@@ -66,13 +80,14 @@ struct TileWriter::Impl {
         if (!peakBytes || !checked::memorySize(*nextBytes)
             || *nextBytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())
             || *peakBytes > budgets.indexBytes)
-            return Error{ErrorCode::BudgetExceeded, Phase::Index, QStringLiteral("Density index growth exceeds budget"), key};
+            return Error{ErrorCode::BudgetExceeded, Phase::Index, QStringLiteral("Density index growth exceeds budget"),
+                         key, {}, TileBudgetResource::Index};
         auto next = std::make_unique_for_overwrite<Entry[]>(static_cast<std::size_t>(*nextCapacity));
+        trackAppendBuffers(*peakBytes, liveCodecBytes);
         if (size != 0)
             std::copy_n(entries.get(), size, next.get());
         entries = std::move(next);
         capacity = static_cast<std::size_t>(*nextCapacity);
-        writes.peakIndexBytes = std::max(writes.peakIndexBytes, *peakBytes);
         return {};
     }
 
@@ -95,9 +110,11 @@ struct TileWriter::Impl {
         const std::uint64_t bound = detail::compressedBound(rawBytes);
         if (rawBytes + bound > budgets.codecBytes || !checked::memorySize(rawBytes + bound)
             || bound > std::numeric_limits<uInt>::max() || rawBytes > std::numeric_limits<uInt>::max())
-            return Error{ErrorCode::BudgetExceeded, Phase::Payload, QStringLiteral("Density encoder buffers exceed budget"), key};
+            return Error{ErrorCode::BudgetExceeded, Phase::Payload, QStringLiteral("Density encoder buffers exceed budget"),
+                         key, {}, TileBudgetResource::Codec};
         auto raw = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(rawBytes));
-        writes.peakCodecBytes = std::max(writes.peakCodecBytes, rawBytes);
+        const auto indexStorageBytes = capacity * sizeof(Entry);
+        trackAppendBuffers(indexStorageBytes, rawBytes);
         auto compressed = std::make_unique_for_overwrite<std::byte[]>(static_cast<std::size_t>(bound));
         const cache::MutableBytes rawSpan{raw.get(), static_cast<std::size_t>(rawBytes)};
         if (countBytes == 4) {
@@ -109,7 +126,8 @@ struct TileWriter::Impl {
         }
 
         z_stream stream{};
-        detail::ZlibBudget workspace(budgets.codecBytes, rawBytes + bound, writes.peakCodecBytes);
+        std::uint64_t codecPeakBytes = 0;
+        detail::ZlibBudget workspace(budgets.codecBytes, rawBytes + bound, codecPeakBytes);
         workspace.install(stream);
         int rc = deflateInit(&stream, encoding);
         if (rc == Z_OK) {
@@ -122,8 +140,10 @@ struct TileWriter::Impl {
             if (rc == Z_STREAM_END && endCode != Z_OK)
                 rc = endCode;
         }
+        trackAppendBuffers(indexStorageBytes, codecPeakBytes);
         if (workspace.limitExceeded())
-            return Error{ErrorCode::BudgetExceeded, Phase::Payload, QStringLiteral("Density zlib workspace exceeds budget"), key};
+            return Error{ErrorCode::BudgetExceeded, Phase::Payload, QStringLiteral("Density zlib workspace exceeds budget"),
+                         key, {}, TileBudgetResource::Codec};
         if (rc == Z_MEM_ERROR)
             return Error{ErrorCode::ResourceExhausted, Phase::Payload, QStringLiteral("Cannot allocate density zlib workspace"), key};
         const auto length = static_cast<std::uint64_t>(stream.total_out);
@@ -137,13 +157,18 @@ struct TileWriter::Impl {
         const auto indexLength = nextCount ? checked::multiply(*nextCount, entryBytes) : std::nullopt;
         const auto fileLength = end && indexLength ? checked::add(*end, *indexLength) : std::nullopt;
         if (!fileLength || !checked::fileOffset(*fileLength) || *fileLength > budgets.fileBytes)
-            return Error{ErrorCode::BudgetExceeded, Phase::Append, QStringLiteral("Density output including index exceeds budget"), key, cursor};
-        if (auto error = growIndex(key))
+            return Error{ErrorCode::BudgetExceeded, Phase::Append, QStringLiteral("Density output including index exceeds budget"),
+                         key, cursor, TileBudgetResource::File};
+        // zlib workspace was released above; the raw and compressed arrays remain live.
+        if (auto error = growIndex(key, rawBytes + bound))
             return error;
         if (auto result = file->write({compressed.get(), static_cast<std::size_t>(length)}); !result)
             return fromIo(result.error(), Phase::Payload, key);
         writes.payloadBytes += length;
         ++writes.payloadCalls;
+        if (writes.rawPayloadBytes)
+            writes.rawPayloadBytes = checked::add(*writes.rawPayloadBytes, rawBytes);
+        ++writes.storedTiles;
         // Fill the allocated slot directly to keep the append within the index budget.
         auto &entry = entries[size];
         entry.key = key;
@@ -162,8 +187,10 @@ struct TileWriter::Impl {
             return {};
         const auto peakBytes = checked::add(capacity * sizeof(Entry), entriesPerBlock * entryBytes);
         if (!peakBytes || *peakBytes > budgets.indexBytes)
-            return Error{ErrorCode::BudgetExceeded, Phase::Index, QStringLiteral("Density index serialization exceeds budget")};
+            return Error{ErrorCode::BudgetExceeded, Phase::Index, QStringLiteral("Density index serialization exceeds budget"),
+                         {}, {}, TileBudgetResource::Index};
         writes.peakIndexBytes = std::max(writes.peakIndexBytes, *peakBytes);
+        writes.peakBufferBytes = std::max(writes.peakBufferBytes, *peakBytes);
 
         std::array<std::byte, entriesPerBlock * entryBytes> block;
         for (std::size_t begin = 0; begin < size;) {
@@ -237,23 +264,27 @@ Result<std::unique_ptr<TileWriter>> TileWriter::create(
     if (dimensions.width == 0 || dimensions.height == 0)
         return Error{ErrorCode::InvalidInput, Phase::Create, QStringLiteral("Density dimensions must be positive")};
     if (budgets.fileBytes < headerBytes)
-        return Error{ErrorCode::BudgetExceeded, Phase::Create, QStringLiteral("Density header exceeds file budget")};
+        return Error{ErrorCode::BudgetExceeded, Phase::Create, QStringLiteral("Density header exceeds file budget"),
+                     {}, {}, TileBudgetResource::File};
+    std::unique_ptr<TileWriter> writer;
     try {
+        writer.reset(new TileWriter(std::make_unique<Impl>()));
+        auto &impl = *writer->impl_;
         auto staged = cache::StagedFile::create(path);
         if (!staged)
             return fromIo(staged.error(), Phase::Create);
-        auto impl = std::make_unique<Impl>();
-        impl->file = std::move(staged.value());
-        impl->dimensions = dimensions;
-        impl->budgets = budgets;
+        impl.file = std::move(staged.value());
+        impl.dimensions = dimensions;
+        impl.budgets = budgets;
         const std::array<std::byte, headerBytes> placeholder{};
-        if (auto result = impl->file->write(placeholder); !result)
-            return fromIo(result.error(), Phase::Create);
-        impl->writes.envelopeBytes = placeholder.size();
-        impl->writes.envelopeCalls = 1;
-        return std::unique_ptr<TileWriter>(new TileWriter(std::move(impl)));
+        if (auto result = impl.file->write(placeholder); !result)
+            return impl.fail(fromIo(result.error(), Phase::Create));
+        impl.writes.envelopeBytes = placeholder.size();
+        impl.writes.envelopeCalls = 1;
+        return writer;
     } catch (const std::bad_alloc &) {
-        return Error{ErrorCode::ResourceExhausted, Phase::Create, QStringLiteral("Cannot allocate density writer")};
+        Error error{ErrorCode::ResourceExhausted, Phase::Create, QStringLiteral("Cannot allocate density writer")};
+        return writer ? writer->impl_->fail(std::move(error)) : std::move(error);
     }
 }
 
@@ -262,13 +293,12 @@ Status TileWriter::append(TileKey key, std::span<const std::uint64_t> counts, co
     if (!impl_->file)
         return terminal(Phase::Append);
     try {
-        auto error = impl_->append(key, counts, cancel);
-        if (error)
-            impl_->abandon();
-        return error;
+        if (auto error = impl_->append(key, counts, cancel))
+            return impl_->fail(std::move(*error));
+        return {};
     } catch (const std::bad_alloc &) {
-        impl_->abandon();
-        return Error{ErrorCode::ResourceExhausted, Phase::Append, QStringLiteral("Cannot allocate density writer buffers"), key};
+        return impl_->fail(Error{ErrorCode::ResourceExhausted, Phase::Append,
+                                 QStringLiteral("Cannot allocate density writer buffers"), key});
     }
 }
 
@@ -278,16 +308,19 @@ Result<cache::PublishedFile> TileWriter::finish(const Cancel &cancel)
         return terminal(Phase::Publish);
     try {
         auto result = impl_->finish(cancel);
-        impl_->abandon();
+        if (auto *error = std::get_if<Error>(&result))
+            return impl_->fail(std::move(*error));
+        impl_->file.reset(); // the guard now owns the published file
         return result;
     } catch (const std::bad_alloc &) {
-        impl_->abandon();
-        return Error{ErrorCode::ResourceExhausted, Phase::Publish, QStringLiteral("Cannot allocate density publication buffers")};
+        return impl_->fail(Error{ErrorCode::ResourceExhausted, Phase::Publish,
+                                 QStringLiteral("Cannot allocate density publication buffers")});
     }
 }
 
 const IoMetrics &TileWriter::metrics() const noexcept { return impl_->writes; }
 const IoMetrics &TileWriter::readbackMetrics() const noexcept { return impl_->readback; }
+std::optional<cache::FileCleanupError> TileWriter::discard() { return impl_->discard(); }
 cache::StagedFile *TileWriter::stagedFile() noexcept { return impl_->file.get(); }
 
 } // namespace cadcontour::density

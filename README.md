@@ -231,6 +231,18 @@ ctest --preset windows-debug -L production --output-on-failure
 Отдельный Release target `density_tile_benchmark` запускает synthetic
 измерения sparse и entropy. [Команды, методика и результаты](docs/reports/task-06/density-storage-benchmark.md).
 
+Для headless Build 06.3.1 из той же среды:
+
+```bat
+cmake --build --preset windows-debug --target density_build_tests raster_grid_tests density_tile_store_tests cache_tests --parallel 3
+ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
+```
+
+Команды также проверены с preset `windows-release`. Отдельный target
+`density_build_benchmark` воспроизводит три Release-профиля, включая две
+разреженные карты с одинаковой занятой работой.
+[Команды, параметры и замеры](docs/reports/task-06/density-build-benchmark.md).
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -524,15 +536,15 @@ scanAll с bounded events и обработкой только occupied groups. 
 независимого 06.0D — **INCONCLUSIVE**, выявлен P1; последующее закрытие P1 учитывается
 отдельно. Отчёты/evidence сохраняют исходные рекомендации и ограничения.
 
-**Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1) и headless
-хранилище counts D (06.2). Построение из Point Cache, версии, Canvas и ROI
-запланированы на 06.3–06.8.
+**Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1), headless
+хранилище counts D (06.2) и построение из Point Cache через C1 (06.3.1).
+Подключение Build к состоянию проекта начинается в 06.3.2.
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
-Сторона тайла 256 зафиксирована в D v1. Group 512×512 остаётся инженерным
-кандидатом для C1. Проверка полного Point Cache → C1 → D, physical cold-HDD I/O
-и representative real scans входит в 06.3/06.8.
+Сторона тайла 256 зафиксирована в D v1. Group 512×512 используется в C1
+как заменяемый инженерный параметр. Physical cold-HDD/network и representative
+real scans входят в 06.8.
 
 **06.1 — Raster Foundation прошёл ревью.** Headless `RasterGrid` задаёт единое преобразование
 между `ModelPoint` и индексом ячейки, номинальные физические границы ячейки и размеры
@@ -546,6 +558,14 @@ scanAll с bounded events и обработкой только occupied groups. 
 с точными uint32/uint64 counts и публикует завершённый файл под cleanup guard.
 Reader проверяет заголовок и индекс при открытии и декодирует только
 запрошенные payload. [Формат D v1](docs/density-count-format.md).
+
+**06.3.1 — headless построение готово к ревью.** `density::buildDensityMap`
+проверяет снимок CacheMetadata, читает Point Cache одним `scanAll` и передаёт
+точные counts только занятых групп в D v1. Успех возвращает `PublishedFile` под
+cleanup guard и типизированные метаданные сетки. Команда приложения и проверка
+применимости при принятии результата входят в 06.3.2.
+[Контракт и ограничения](docs/architecture.md#152-построение-c1-и-ресурсы),
+[Release-замеры](docs/reports/task-06/density-build-benchmark.md).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

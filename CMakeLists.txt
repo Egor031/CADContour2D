@@ -39,6 +39,7 @@ target_link_libraries(cadcontour_cache PUBLIC cadcontour_core Qt6::Core)
 target_compile_options(cadcontour_cache PRIVATE /W4 /permissive- /fp:precise /utf-8)
 
 add_library(cadcontour_density STATIC
+    src/density/density_build.h src/density/density_build.cpp src/density/density_build_test_access.h
     src/density/density_tile_store.h
     src/density/density_tile_format.h src/density/density_tile_format.cpp
     src/density/density_zlib.h

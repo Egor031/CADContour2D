@@ -21,6 +21,8 @@ class CacheReader {
 public:
     using CancelCheck = PointStreamSort::CancelCheck;
     using Sink = PointStreamSort::Sink;
+    // A positive but insufficient memory limit reports ResourceExhausted /
+    // Open; allocation failure reports ResourceExhausted / Calculate.
     static Result<std::unique_ptr<CacheReader>> open(
         const QString &path, ResourceLimits limits,
         CancelCheck cancel = nullptr, void *context = nullptr);

@@ -20,6 +20,11 @@ Error resource(Phase phase)
     return makeError(ErrorCode::ResourceExhausted, phase, Operation::Calculate,
                      QStringLiteral("Insufficient cache reader resources"));
 }
+Error openBudget(Phase phase)
+{
+    return makeError(ErrorCode::ResourceExhausted, phase, Operation::Open,
+                     QStringLiteral("Cache reader reserve exceeds the memory budget"));
+}
 Error busy()
 {
     return makeError(ErrorCode::InvalidState, Phase::CacheRead, Operation::Read,
@@ -77,7 +82,7 @@ Status CacheReader::initialize(ResourceLimits limits)
     const auto pathBytes = checked::multiply(static_cast<std::uint64_t>(QFileInfo(file_).absoluteFilePath().size()), 16);
     auto reserve = pathBytes ? checked::add(65536 + format::pageSize
         + format::pointCapacity * sizeof(PointRecord), *pathBytes) : std::nullopt;
-    if (!reserve || *reserve > limits.memoryBytes) return resource(phase_);
+    if (!reserve || *reserve > limits.memoryBytes) return openBudget(phase_);
     if (auto s = checkpoint(); !s) return s;
     if (!file_.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
         return makeError(ErrorCode::OpenFailed, phase_, Operation::Open, file_.errorString(), {}, file_.error());
@@ -85,7 +90,7 @@ Status CacheReader::initialize(ResourceLimits limits)
     if (auto s = envelope(true); !s) return s;
     if (auto s = shape(); !s) return s;
     reserve = checked::add(*reserve, header_.index.height * sizeof(Frame));
-    if (!reserve || *reserve > limits.memoryBytes) return resource(phase_);
+    if (!reserve || *reserve > limits.memoryBytes) return openBudget(phase_);
     reserve_ = *reserve;
     statistics_.bufferBytes = format::pageSize + format::pointCapacity * sizeof(PointRecord)
         + header_.index.height * sizeof(Frame);

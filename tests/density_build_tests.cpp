@@ -1,0 +1,786 @@
+#include "cache/cache_writer.h"
+#include "density/density_build.h"
+#include "density/density_build_test_access.h"
+
+#include <QCryptographicHash>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QTemporaryDir>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <new>
+#include <numeric>
+#include <span>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace cadcontour;
+using namespace cadcontour::density;
+using cache::Measurement;
+
+constexpr std::uint64_t mib = 1024 * 1024;
+constexpr std::uint64_t oracleTileSide = 256;
+constexpr double infinity = std::numeric_limits<double>::infinity();
+constexpr cache::ResourceLimits cacheLimits{8 * mib, 64 * mib, 4};
+constexpr TileBudgets readBudgets{8 * mib, 8 * mib, 64 * mib};
+constexpr std::array<Measurement, 4> corners{{{0, 0, 1}, {513, 0}, {0, 515}, {513, 515}}};
+
+static_assert(!std::is_copy_constructible_v<BuildProduct>);
+static_assert(std::is_move_constructible_v<BuildProduct>);
+
+BuildLimits limits()
+{
+    return {.memoryBytes = 64 * mib,
+            .readerBytes = 4 * mib,
+            .writerIndexBytes = 8 * mib,
+            .writerCodecBytes = 4 * mib,
+            .scratchBytes = 64 * mib,
+            .outputBytes = 64 * mib,
+            .scratchVolumeBytes = 128 * mib,
+            .outputVolumeBytes = 128 * mib,
+            .maxBoundaryComparisons = 1'000,
+            .maxTemporaryFiles = 2,
+            .maxOpenFiles = 2,
+            .chunkRecords = 43};
+}
+
+bool writeFile(const QString &path, const QByteArray &contents)
+{
+    QFile file(path);
+    return file.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+        && file.write(contents) == contents.size() && file.flush();
+}
+
+QByteArray readFile(const QString &path)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly)) {
+        ADD_FAILURE() << file.errorString().toStdString();
+        return {};
+    }
+    return file.readAll();
+}
+
+QByteArray fingerprint(const QString &path)
+{
+    return QCryptographicHash::hash(readFile(path), QCryptographicHash::Sha256);
+}
+
+QStringList artifacts(const QString &path)
+{
+    return QDir(path).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot);
+}
+
+const BuildProduct *expectProduct(const BuildResult &result)
+{
+    if (const auto *product = std::get_if<BuildProduct>(&result)) return product;
+    ADD_FAILURE() << std::get<BuildError>(result).detail.toStdString();
+    return nullptr;
+}
+
+void expectError(const BuildResult &result, BuildErrorCode code,
+                 std::optional<BuildResource> resource = std::nullopt)
+{
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->code, code) << error->detail.toStdString();
+    EXPECT_EQ(error->resource, resource) << error->detail.toStdString();
+}
+
+void expectScan(const BuildMetrics &metrics, const cache::PendingCache &saved)
+{
+    const auto &layout = saved.layout();
+    const auto count = saved.metadata().pointCount;
+    EXPECT_EQ(metrics.open.indexPages, 1u);
+    EXPECT_EQ(metrics.open.pointPages, 0u);
+    EXPECT_EQ(metrics.open.readBytes,
+              cache::format::headerSize + cache::format::footerSize + cache::format::pageSize);
+    EXPECT_EQ(metrics.scan.indexPages, 0u);
+    EXPECT_EQ(metrics.scan.pointPages, layout.pointPages);
+    EXPECT_EQ(metrics.scan.readBytes, layout.pointPages * cache::format::pageSize);
+    EXPECT_EQ(metrics.pointPages, layout.pointPages);
+    EXPECT_EQ(metrics.scan.returnedRecords, count);
+    EXPECT_EQ(metrics.acceptedRecords, count);
+    EXPECT_EQ(metrics.replayedRecords, count);
+    EXPECT_EQ(metrics.storedCount, count);
+    EXPECT_EQ(metrics.visitedGroups, metrics.occupiedGroups);
+    EXPECT_EQ(metrics.scratchReadBytes, metrics.scratchWriteBytes);
+    EXPECT_EQ(metrics.peakScratchBytes, metrics.scratchWriteBytes);
+    EXPECT_GE(metrics.scratchWriteBytes, count * sizeof(std::uint32_t));
+    EXPECT_EQ(metrics.peakTemporaryFiles, 2u);
+    EXPECT_EQ(metrics.peakOpenFiles, 2u);
+}
+
+using Coordinate = std::pair<std::uint64_t, std::uint64_t>; // (Y, X)
+
+TileDimensions expectedShape(TileDimensions raster, Coordinate key)
+{
+    return {std::min(oracleTileSide, raster.width - key.second * oracleTileSide),
+            std::min(oracleTileSide, raster.height - key.first * oracleTileSide)};
+}
+
+class Oracle {
+public:
+    explicit Oracle(TileDimensions raster) : raster_(raster) {}
+
+    void count(std::uint64_t x, std::uint64_t y)
+    {
+        const Coordinate key{y / oracleTileSide, x / oracleTileSide};
+        auto &tile = tiles_[key];
+        const auto shape = expectedShape(raster_, key);
+        if (tile.empty()) tile.resize(static_cast<std::size_t>(shape.width * shape.height));
+        ++tile[static_cast<std::size_t>((y % oracleTileSide) * shape.width + x % oracleTileSide)];
+        ++total_;
+    }
+
+    void verify(const QString &path, std::optional<Coordinate> omitted = std::nullopt) const
+    {
+        auto opened = TileReader::open(path, readBudgets);
+        const auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
+        ASSERT_NE(reader, nullptr) << std::get<Error>(opened).detail.toStdString();
+        EXPECT_EQ((*reader)->dimensions(), raster_);
+        ASSERT_EQ((*reader)->storedTileCount(), tiles_.size());
+        std::uint64_t total = 0;
+        std::size_t ordinal = 0;
+        for (const auto &[key, counts] : tiles_) {
+            SCOPED_TRACE(testing::Message() << "tile x=" << key.second << " y=" << key.first);
+            const TileKey tileKey{key.second, key.first};
+            ASSERT_EQ((*reader)->storedKey(ordinal++), tileKey);
+            const auto payload = (*reader)->read(tileKey);
+            const auto *tile = std::get_if<TileCounts>(&payload);
+            ASSERT_NE(tile, nullptr) << std::get<Error>(payload).detail.toStdString();
+            EXPECT_EQ(tile->shape, expectedShape(raster_, key));
+            EXPECT_EQ(tile->counts, counts);
+            total = std::accumulate(tile->counts.begin(), tile->counts.end(), total);
+        }
+        EXPECT_EQ(total, total_);
+        if (!omitted) return;
+        ASSERT_FALSE(tiles_.contains(*omitted));
+        const auto reads = (*reader)->metrics().payloadCalls;
+        const auto missing = (*reader)->read({omitted->second, omitted->first});
+        const auto *tile = std::get_if<TileCounts>(&missing);
+        ASSERT_NE(tile, nullptr) << std::get<Error>(missing).detail.toStdString();
+        const auto shape = expectedShape(raster_, *omitted);
+        EXPECT_EQ(tile->shape, shape);
+        ASSERT_EQ(tile->counts.size(), shape.width * shape.height);
+        EXPECT_TRUE(std::ranges::all_of(tile->counts, [](auto count) { return count == 0; }));
+        EXPECT_EQ((*reader)->metrics().payloadCalls, reads);
+    }
+
+private:
+    TileDimensions raster_;
+    std::map<Coordinate, std::vector<std::uint64_t>> tiles_;
+    std::uint64_t total_ = 0;
+};
+
+// Fixtures with binary-exact origins and cell=1 let the oracle enumerate rounded
+// boundaries directly, independent of production validation/search and scratch addressing.
+std::uint64_t linearIndex(double value, double origin, std::uint64_t cells)
+{
+    std::uint64_t index = 0;
+    while (index + 1 < cells && value >= origin + static_cast<double>(index + 1)) ++index;
+    return index;
+}
+
+void expectYDropInPhysicalOrder(const QString &path)
+{
+    const auto bytes = readFile(path);
+    const auto little = [&bytes](qsizetype offset) {
+        std::uint64_t value = 0;
+        for (unsigned index = 0; index < 8; ++index)
+            value |= std::uint64_t{static_cast<unsigned char>(bytes.at(offset + index))} << (8 * index);
+        return value;
+    };
+    ASSERT_GE(bytes.size(), 80);
+    const auto indexStart = little(48);
+    const auto records = little(40);
+    ASSERT_LE(indexStart, bytes.size());
+    ASSERT_EQ(records * 32, static_cast<std::uint64_t>(bytes.size()) - indexStart);
+    bool dropped = false;
+    TileKey previous{};
+    for (std::uint64_t index = 0; index < records; ++index) {
+        const auto offset = static_cast<qsizetype>(indexStart + index * 32);
+        const TileKey key{little(offset), little(offset + 8)};
+        if (index && key.x / 2 > previous.x / 2 && key.y < previous.y) dropped = true;
+        previous = key;
+    }
+    EXPECT_TRUE(dropped);
+}
+
+class DensityBuild : public testing::Test {
+protected:
+    void SetUp() override
+    {
+        ASSERT_TRUE(directory_.isValid());
+        ASSERT_TRUE(QDir(directory_.path()).mkdir(QStringLiteral("scratch")));
+        ASSERT_TRUE(writeFile(sentinel(), "neighbor"));
+    }
+
+    QString scratch() const { return directory_.filePath(QStringLiteral("scratch")); }
+    QString sentinel() const { return QDir(scratch()).filePath(QStringLiteral("neighbor.tmp")); }
+    QString output() const { return directory_.filePath(QStringLiteral("counts.d")); }
+    QString cachePath() const { return directory_.filePath(QStringLiteral("points.cache")); }
+
+    cache::Result<cache::PendingCache> writeCache(std::span<const Measurement> input)
+    {
+        auto writer = cache::CacheWriter::create(cachePath(), cacheLimits, directory_.path());
+        if (!writer) return writer.error();
+        if (const auto appended = writer.value()->append(input); !appended) return appended.error();
+        return writer.value()->finish();
+    }
+
+    BuildRequest request(const cache::PendingCache &saved) const
+    {
+        return {saved.path(), saved.metadata(), 1, scratch(), output(), limits()};
+    }
+
+    void expectClean(const QByteArray &digest, bool outputExists = false) const
+    {
+        EXPECT_EQ(fingerprint(cachePath()), digest);
+        EXPECT_EQ(readFile(sentinel()), "neighbor");
+        EXPECT_EQ(artifacts(scratch()), QStringList{QStringLiteral("neighbor.tmp")});
+        auto expected = QStringList{QStringLiteral("points.cache"), QStringLiteral("scratch")};
+        if (outputExists) expected.prepend(QStringLiteral("counts.d"));
+        EXPECT_EQ(artifacts(directory_.path()), expected);
+    }
+
+    void expectRetry(const BuildRequest &input, const QByteArray &digest) const
+    {
+        {
+            const auto result = buildDensityMap(input);
+            const auto *product = expectProduct(result);
+            ASSERT_NE(product, nullptr);
+            EXPECT_EQ(product->pointCount, input.expected.pointCount);
+            expectClean(digest, true);
+        }
+        expectClean(digest);
+    }
+
+    QTemporaryDir directory_;
+};
+
+TEST_F(DensityBuild, ExactCellsAcrossPagesChunksAndTileAndGroupBoundaries)
+{
+    constexpr ModelPoint origin{-1.5, -3.25};
+    constexpr ModelPoint maximum{origin.x + 513, origin.y + 514.75};
+    constexpr TileDimensions dimensions{513, 515};
+    const Measurement repeated{origin.x + 9.75, origin.y + 12.25, 2};
+    std::vector<Measurement> points(2 * cache::format::pointCapacity + 23, repeated);
+    points.insert(points.end(), {{origin.x, origin.y}, {maximum.x, maximum.y},
+                                 {origin.x, maximum.y}, {maximum.x, origin.y}});
+    for (double index : {255., 256., 511., 512.}) {
+        const double x = origin.x + index;
+        const double y = origin.y + index;
+        for (double neighbor : {-infinity, infinity}) {
+            points.push_back({std::nextafter(x, neighbor), origin.y + 11.5});
+            points.push_back({origin.x + 2.5, std::nextafter(y, neighbor)});
+        }
+        points.push_back({x, origin.y + 11.5});
+        points.push_back({origin.x + 2.5, y});
+    }
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    ASSERT_GT(saved.value().layout().pointPages, 2u);
+    const auto digest = fingerprint(cachePath());
+
+    auto input = request(saved.value());
+    std::vector<BuildProgress> progress;
+    const auto result = buildDensityMap(input, {[&](const BuildProgress &value) { progress.push_back(value); }, {}});
+    const auto *product = expectProduct(result);
+    ASSERT_NE(product, nullptr);
+    EXPECT_EQ(product->cacheId, saved.value().metadata().id);
+    EXPECT_EQ(product->pointCount, points.size());
+    EXPECT_EQ(product->grid.width(), dimensions.width);
+    EXPECT_EQ(product->grid.height(), dimensions.height);
+    EXPECT_EQ(product->grid.origin().x, origin.x);
+    EXPECT_EQ(product->grid.origin().y, origin.y);
+    EXPECT_EQ(product->grid.minimum().x, origin.x);
+    EXPECT_EQ(product->grid.minimum().y, origin.y);
+    EXPECT_EQ(product->grid.maximum().x, maximum.x);
+    EXPECT_EQ(product->grid.maximum().y, maximum.y);
+    EXPECT_EQ(product->grid.cell(), input.cell);
+    EXPECT_EQ(product->file.path(), output());
+    EXPECT_EQ(product->metrics.occupiedGroups, 4u);
+    expectScan(product->metrics, saved.value());
+    EXPECT_GT(product->metrics.scratchWriteCalls, saved.value().layout().pointPages);
+    EXPECT_GT(product->metrics.scratchReadCalls, saved.value().layout().pointPages);
+    EXPECT_EQ(product->metrics.readback.envelopeBytes, 80u);
+    EXPECT_EQ(product->metrics.readback.indexBytes, product->metrics.writer.storedTiles * 32);
+    EXPECT_EQ(product->metrics.readback.payloadBytes, 0u);
+    for (auto phase : {BuildPhase::Prepare, BuildPhase::Scan, BuildPhase::Replay, BuildPhase::Finalize}) {
+        EXPECT_TRUE(std::ranges::any_of(progress, [phase](const auto &value) { return value.phase == phase; }));
+    }
+    EXPECT_TRUE(std::ranges::any_of(progress, [&](const auto &value) {
+        return value.phase == BuildPhase::Scan && value.completed == points.size();
+    }));
+    EXPECT_TRUE(std::ranges::any_of(progress, [&](const auto &value) {
+        return value.phase == BuildPhase::Replay && value.completed == product->metrics.occupiedGroups;
+    }));
+
+    Oracle oracle(dimensions);
+    for (const auto point : points)
+        oracle.count(linearIndex(point.x, origin.x, dimensions.width),
+                     linearIndex(point.y, origin.y, dimensions.height));
+    oracle.verify(output(), Coordinate{1, 2}); // partial width, omitted inside an occupied X group
+    expectYDropInPhysicalOrder(output());
+    expectClean(digest, true);
+}
+
+TEST_F(DensityBuild, DegenerateAxisAndGuardOwnership)
+{
+    const std::array<Measurement, 4> points{{{-2, 0}, {-2, 255.5}, {-2, 256}, {-2, 258.25}}};
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    expectRetry(input, digest);
+
+    {
+        auto result = buildDensityMap(input);
+        ASSERT_NE(expectProduct(result), nullptr);
+        auto &product = std::get<BuildProduct>(result);
+        EXPECT_EQ(product.file.releaseToOwner(), output());
+        EXPECT_TRUE(product.file.path().isEmpty());
+    }
+    expectClean(digest, true);
+    Oracle oracle({1, 259});
+    for (const auto point : points) oracle.count(0, linearIndex(point.y, 0, 259));
+    oracle.verify(output());
+}
+
+TEST_F(DensityBuild, LogicalGroupRectangleCanExceedUint64)
+{
+    constexpr std::uint64_t size = std::uint64_t{1} << 42;
+    constexpr double high = static_cast<double>(size);
+    const std::array<Measurement, 4> points{{{0, 0}, {high, 0}, {0, high}, {high, high}}};
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    auto input = request(saved.value());
+    input.limits.outputBytes = mib;
+    input.limits.scratchBytes = 1024;
+    input.limits.scratchVolumeBytes = 2 * mib;
+    input.limits.outputVolumeBytes = 2 * mib;
+
+    const auto result = buildDensityMap(input);
+    const auto *product = expectProduct(result);
+    ASSERT_NE(product, nullptr);
+    EXPECT_EQ(product->grid.width(), size);
+    EXPECT_EQ(product->grid.height(), size);
+    expectScan(product->metrics, saved.value());
+    EXPECT_EQ(product->metrics.occupiedGroups, 4u);
+    EXPECT_EQ(product->metrics.writer.storedTiles, 4u);
+    Oracle oracle({size, size});
+    for (auto y : {std::uint64_t{0}, size - 1})
+        for (auto x : {std::uint64_t{0}, size - 1}) oracle.count(x, y);
+    oracle.verify(output(), Coordinate{1u << 25, 1u << 25});
+}
+
+TEST_F(DensityBuild, ChecksEachSnapshotFieldBitwiseOnOpen)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    const std::array<void (*)(cache::CacheMetadata &), 7> changes{{
+        [](auto &meta) { meta.id.bytes[0] ^= std::byte{1}; },
+        [](auto &meta) { ++meta.pointCount; },
+        [](auto &meta) { meta.hasNonZeroZ = !meta.hasNonZeroZ; },
+        [](auto &meta) {
+            meta.bounds.minX = std::bit_cast<double>(
+                std::bit_cast<std::uint64_t>(meta.bounds.minX) ^ (std::uint64_t{1} << 63));
+        },
+        [](auto &meta) { meta.bounds.minY = std::nextafter(meta.bounds.minY, infinity); },
+        [](auto &meta) { meta.bounds.maxX = std::nextafter(meta.bounds.maxX, infinity); },
+        [](auto &meta) { meta.bounds.maxY = std::nextafter(meta.bounds.maxY, infinity); },
+    }};
+    for (std::size_t change = 0; change < changes.size(); ++change) {
+        SCOPED_TRACE(change);
+        auto mismatch = input;
+        changes[change](mismatch.expected);
+        expectError(buildDensityMap(mismatch), BuildErrorCode::SnapshotMismatch);
+        expectClean(digest);
+    }
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, DistinguishesEmptyMissingAndInvalidInput)
+{
+    auto saved = writeCache({});
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    expectError(buildDensityMap(input), BuildErrorCode::EmptyCache);
+    auto missing = input;
+    missing.cachePath = directory_.filePath(QStringLiteral("absent.cache"));
+    expectError(buildDensityMap(missing), BuildErrorCode::MissingCache);
+    expectClean(digest);
+}
+
+TEST_F(DensityBuild, RejectsInvalidCellAndUnrepresentableGrid)
+{
+    constexpr auto maximum = std::numeric_limits<double>::max();
+    const std::array<Measurement, 2> points{{{0, 0}, {maximum, 1}}};
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    for (double cell : {0.0, -1.0, infinity, std::numeric_limits<double>::quiet_NaN()}) {
+        auto invalid = input;
+        invalid.cell = cell;
+        expectError(buildDensityMap(invalid), BuildErrorCode::InvalidInput);
+        expectClean(digest);
+    }
+    const auto result = buildDensityMap(input);
+    expectError(result, BuildErrorCode::Grid);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    ASSERT_TRUE(error->gridError);
+    EXPECT_EQ(error->gridError->code, RasterGridErrorCode::Unrepresentable);
+    expectClean(digest);
+}
+
+TEST_F(DensityBuild, SharesExactBoundaryValidationAllowanceBetweenAxes)
+{
+    constexpr double origin = 0x1p52;
+    const std::array<Measurement, 2> points{{{origin, origin + 10}, {origin + 3, origin + 12}}};
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+    input.limits.maxBoundaryComparisons = 5;
+    expectRetry(input, digest);
+
+    input.limits.maxBoundaryComparisons = 4;
+    const auto result = buildDensityMap(input);
+    expectError(result, BuildErrorCode::BudgetExceeded, BuildResource::BoundaryComparisons);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    ASSERT_TRUE(error->gridError);
+    EXPECT_EQ(error->gridError->code, RasterGridErrorCode::ValidationBudgetExceeded);
+    EXPECT_EQ(error->gridError->axis, RasterGridAxis::Y);
+    expectClean(digest);
+}
+
+TEST_F(DensityBuild, ChecksMandatoryAndActualIoExpenses)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+
+    using Limit = std::uint64_t BuildLimits::*;
+    struct Case { Limit limit; std::uint64_t bytes; BuildResource resource; BuildPhase phase; };
+    const std::array cases{
+        Case{&BuildLimits::readerBytes, 1, BuildResource::ReaderMemory, BuildPhase::Prepare},
+        Case{&BuildLimits::scratchBytes, corners.size() * sizeof(std::uint32_t) - 1,
+             BuildResource::ScratchBytes, BuildPhase::Prepare},
+        Case{&BuildLimits::scratchBytes, corners.size() * sizeof(std::uint32_t),
+             BuildResource::ScratchBytes, BuildPhase::Scan},
+        Case{&BuildLimits::outputBytes, 79, BuildResource::OutputBytes, BuildPhase::Prepare},
+        Case{&BuildLimits::outputBytes, 80, BuildResource::OutputBytes, BuildPhase::Replay},
+        Case{&BuildLimits::writerIndexBytes, 1, BuildResource::WriterIndex, BuildPhase::Replay},
+        Case{&BuildLimits::writerCodecBytes, 1, BuildResource::WriterCodec, BuildPhase::Replay},
+    };
+    for (const auto &test : cases) {
+        SCOPED_TRACE(testing::Message() << static_cast<int>(test.resource) << " limit " << test.bytes);
+        auto constrained = input;
+        constrained.limits.*test.limit = test.bytes;
+        const auto result = buildDensityMap(constrained);
+        expectError(result, BuildErrorCode::BudgetExceeded, test.resource);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, test.phase);
+        expectClean(digest);
+    }
+    auto constrained = input;
+    constrained.limits.maxTemporaryFiles = 1;
+    expectError(buildDensityMap(constrained), BuildErrorCode::BudgetExceeded, BuildResource::TemporaryFiles);
+    expectClean(digest);
+    constrained = input;
+    constrained.limits.maxOpenFiles = 1;
+    expectError(buildDensityMap(constrained), BuildErrorCode::BudgetExceeded, BuildResource::OpenFiles);
+    expectClean(digest);
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, RejectsOverflowingMandatoryReplayReservation)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    for (auto limit : {&BuildLimits::writerIndexBytes, &BuildLimits::writerCodecBytes}) {
+        auto oversized = input;
+        oversized.limits.*limit = std::numeric_limits<std::uint64_t>::max();
+        const auto result = buildDensityMap(oversized);
+        expectError(result, BuildErrorCode::Address);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Prepare);
+        expectClean(digest);
+    }
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, EnforcesJointDiskPeakIncludingFutureOutputIndexOnSameVolume)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto measured = request(saved.value());
+    std::uint64_t total = 0;
+    {
+        const auto result = buildDensityMap(measured);
+        const auto *product = expectProduct(result);
+        ASSERT_NE(product, nullptr);
+        const auto outputSize = QFileInfo(output()).size();
+        ASSERT_GT(outputSize, 80);
+        total = product->metrics.peakScratchBytes + static_cast<std::uint64_t>(outputSize);
+    }
+    ASSERT_GT(total, 80 + corners.size() * sizeof(std::uint32_t));
+    measured.limits.scratchVolumeBytes = measured.limits.outputVolumeBytes = total;
+    expectRetry(measured, digest);
+
+    for (auto [resource, limit] : {
+             std::pair{BuildResource::ScratchVolume, &BuildLimits::scratchVolumeBytes},
+             std::pair{BuildResource::OutputVolume, &BuildLimits::outputVolumeBytes}}) {
+        auto constrained = measured;
+        constrained.limits.*limit = total - 1;
+        const auto result = buildDensityMap(constrained);
+        expectError(result, BuildErrorCode::BudgetExceeded, resource);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Replay);
+        expectClean(digest);
+    }
+}
+
+TEST_F(DensityBuild, AccountsConcurrentBuffersAndReleasesDisjointPhaseReservations)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    for (bool readerDominates : {false, true}) {
+        SCOPED_TRACE(readerDominates);
+        auto measured = request(saved.value());
+        measured.limits.chunkRecords = 1;
+        if (readerDominates) measured.limits.readerBytes = 24 * mib;
+        std::uint64_t peak = 0;
+        {
+            const auto result = buildDensityMap(measured);
+            const auto *product = expectProduct(result);
+            ASSERT_NE(product, nullptr);
+            peak = product->metrics.peakMemoryBytes;
+            // Each phase needs additional owned storage beyond its lower-level reserve.
+            EXPECT_GT(peak, measured.limits.readerBytes);
+            EXPECT_GT(peak, measured.limits.writerIndexBytes + measured.limits.writerCodecBytes);
+            EXPECT_LT(peak, measured.limits.readerBytes + measured.limits.writerIndexBytes
+                             + measured.limits.writerCodecBytes);
+        }
+        measured.limits.memoryBytes = peak;
+        expectRetry(measured, digest);
+
+        measured.limits.memoryBytes = peak - 1;
+        const auto result = buildDensityMap(measured);
+        expectError(result, BuildErrorCode::BudgetExceeded, BuildResource::Memory);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, readerDominates ? BuildPhase::Scan : BuildPhase::Replay);
+        expectClean(digest);
+    }
+}
+
+TEST_F(DensityBuild, DetectsSecondPageCorruptionAfterWritingTheValidPrefix)
+{
+    const std::vector<Measurement> points(cache::format::pointCapacity + 1, Measurement{4, 5, 0});
+    auto saved = writeCache(points);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    ASSERT_EQ(saved.value().layout().pointPages, 2u);
+    const auto digest = fingerprint(cachePath());
+    auto corrupt = request(saved.value());
+    corrupt.cachePath = directory_.filePath(QStringLiteral("corrupt.cache"));
+    ASSERT_TRUE(QFile::copy(cachePath(), corrupt.cachePath));
+    {
+        QFile file(corrupt.cachePath);
+        ASSERT_TRUE(file.open(QIODevice::ReadWrite | QIODevice::Unbuffered));
+        constexpr qint64 offset = cache::format::headerSize + cache::format::pageSize + 100;
+        ASSERT_TRUE(file.seek(offset));
+        char byte = 0;
+        ASSERT_TRUE(file.getChar(&byte));
+        ASSERT_TRUE(file.seek(offset));
+        ASSERT_TRUE(file.putChar(static_cast<char>(static_cast<unsigned char>(byte) ^ 1)));
+        ASSERT_TRUE(file.flush());
+    }
+    const auto corruptedDigest = fingerprint(corrupt.cachePath);
+    std::uint64_t prefix = 0;
+    std::size_t chunks = 0;
+    const auto result = buildDensityMapForTest(corrupt, {[&](const BuildProgress &progress) {
+        if (progress.phase == BuildPhase::Scan) prefix = progress.completed;
+    }, {}}, [&](cache::Operation op, const QString &) {
+        if (op == cache::Operation::Write) ++chunks;
+        return cache::success();
+    });
+    expectError(result, BuildErrorCode::CacheIo);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    ASSERT_TRUE(error->cacheError);
+    EXPECT_EQ(error->cacheError->code, cache::ErrorCode::CorruptCache);
+    EXPECT_EQ(error->phase, BuildPhase::Scan);
+    EXPECT_EQ(prefix, cache::format::pointCapacity);
+    EXPECT_GT(chunks, 1u);
+    EXPECT_EQ(fingerprint(corrupt.cachePath), corruptedDigest);
+    ASSERT_TRUE(QFile::remove(corrupt.cachePath));
+    expectClean(digest);
+    expectRetry(request(saved.value()), digest);
+}
+
+TEST_F(DensityBuild, PreservesScratchIoCauseAndReportsAnyOwnedRemainder)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+    input.limits.chunkRecords = 1;
+    QString remaining;
+    using Op = cache::Operation;
+    using Code = cache::ErrorCode;
+    const auto fail = [&](Op failure, Code code, bool refuseRemoval) {
+        return buildDensityMapForTest(input, {}, [&](Op op, const QString &path) -> cache::Status {
+            if (op == Op::Remove && refuseRemoval) {
+                remaining = path;
+                return cache::makeError(Code::CleanupFailed, cache::Phase::Cleanup, op,
+                                        QStringLiteral("Injected scratch removal refusal"));
+            }
+            if (op == failure) {
+                return cache::makeError(code, cache::Phase::FileIO, op,
+                                        QStringLiteral("Injected scratch I/O failure"), 17, 5);
+            }
+            return cache::success();
+        });
+    };
+    for (const auto &[operation, code] : {std::pair{Op::Write, Code::WriteFailed}, std::pair{Op::Read, Code::ReadFailed}}) {
+        SCOPED_TRACE(static_cast<int>(operation));
+        const auto result = fail(operation, code, false);
+        expectError(result, BuildErrorCode::ScratchIo);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        ASSERT_TRUE(error->cacheError);
+        EXPECT_EQ(error->cacheError->code, code);
+        EXPECT_EQ(error->cacheError->operation, operation);
+        EXPECT_EQ(error->cacheError->offset, 17u);
+        EXPECT_EQ(error->cacheError->deviceCode, 5);
+        EXPECT_FALSE(error->cleanup);
+        expectClean(digest);
+    }
+    {
+        const auto result = buildDensityMapForTest(input, {}, [](Op op, const QString &) {
+            if (op == Op::Write) throw std::bad_alloc{};
+            return cache::success();
+        });
+        expectError(result, BuildErrorCode::ResourceExhausted);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, BuildPhase::Scan);
+        EXPECT_FALSE(error->cacheError);
+        expectClean(digest);
+    }
+    const auto inspectRemaining = [&](const BuildResult &result) {
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        ASSERT_TRUE(error->cleanup);
+        EXPECT_EQ(error->cleanup->path, remaining);
+        EXPECT_EQ(error->cleanup->error.code, Code::CleanupFailed);
+        EXPECT_EQ(error->cleanup->error.operation, Op::Remove);
+        ASSERT_FALSE(remaining.isEmpty());
+        EXPECT_NE(remaining, sentinel());
+        EXPECT_EQ(QFileInfo(remaining).absolutePath(), scratch());
+        EXPECT_TRUE(QFileInfo::exists(remaining));
+        EXPECT_FALSE(QFileInfo::exists(output()));
+        ASSERT_TRUE(QFile::remove(remaining));
+        expectClean(digest);
+    };
+    {
+        const auto failure = fail(Op::Write, Code::WriteFailed, true);
+        expectError(failure, BuildErrorCode::ScratchIo);
+        const auto *error = std::get_if<BuildError>(&failure);
+        ASSERT_NE(error, nullptr);
+        ASSERT_TRUE(error->cacheError);
+        EXPECT_EQ(error->cacheError->code, Code::WriteFailed);
+        inspectRemaining(failure);
+    }
+    {
+        remaining.clear();
+        // No primary I/O failure. Refusal to remove required scratch still blocks handoff.
+        const auto failure = fail(Op::Remove, Code::CleanupFailed, true);
+        expectError(failure, BuildErrorCode::Cleanup);
+        inspectRemaining(failure);
+    }
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, CancelsAtEveryPhaseIncludingAfterRenameAndCanRetry)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    auto input = request(saved.value());
+    input.limits.chunkRecords = 1;
+    for (const auto phase : {BuildPhase::Prepare, BuildPhase::Scan, BuildPhase::Replay,
+                             BuildPhase::Finalize, BuildPhase::Handoff}) {
+        SCOPED_TRACE(static_cast<int>(phase));
+        bool cancel = phase == BuildPhase::Prepare;
+        bool renamed = false;
+        const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+            if (progress.phase != phase) return;
+            if ((phase == BuildPhase::Scan || phase == BuildPhase::Replay) && !progress.completed) return;
+            if (phase == BuildPhase::Handoff) renamed = QFileInfo::exists(output());
+            cancel = true;
+        }, [&] { return cancel; }});
+        expectError(result, BuildErrorCode::Cancelled);
+        const auto *error = std::get_if<BuildError>(&result);
+        ASSERT_NE(error, nullptr);
+        EXPECT_EQ(error->phase, phase);
+        EXPECT_TRUE(cancel);
+        EXPECT_EQ(renamed, phase == BuildPhase::Handoff);
+        expectClean(digest);
+    }
+    expectRetry(input, digest);
+}
+
+TEST_F(DensityBuild, RenameCannotReplaceAnOutputCreatedWhileReplaying)
+{
+    auto saved = writeCache(corners);
+    ASSERT_TRUE(saved) << saved.error().detail.toStdString();
+    const auto digest = fingerprint(cachePath());
+    const auto input = request(saved.value());
+    bool wrote = false;
+    const auto result = buildDensityMap(input, {[&](const BuildProgress &progress) {
+        if (!wrote && progress.phase == BuildPhase::Replay && progress.completed > 0) {
+            wrote = writeFile(output(), "preexisting destination");
+            EXPECT_TRUE(wrote);
+        }
+    }, {}});
+    ASSERT_TRUE(wrote);
+    expectError(result, BuildErrorCode::TileIo);
+    const auto *error = std::get_if<BuildError>(&result);
+    ASSERT_NE(error, nullptr);
+    ASSERT_TRUE(error->tileError);
+    EXPECT_EQ(error->tileError->phase, Phase::Publish);
+    EXPECT_EQ(readFile(output()), "preexisting destination");
+    expectClean(digest, true);
+    ASSERT_TRUE(QFile::remove(output()));
+    expectRetry(input, digest);
+}
+
+} // namespace

@@ -164,7 +164,7 @@ Error fromIo(const cache::Error &error, Phase phase, std::optional<TileKey> key)
     case cache::ErrorCode::Cancelled: code = ErrorCode::Cancelled; break;
     default: break;
     }
-    return {code, phase, error.detail, key, error.offset};
+    return {code, phase, error.detail, key, error.offset, {}, error};
 }
 
 Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, TileBudgets budgets,
@@ -175,7 +175,8 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
     if (fileSize < headerBytes)
         return Error{ErrorCode::Incomplete, Phase::Header, QStringLiteral("Truncated header"), {}, 0};
     if (fileSize > budgets.fileBytes)
-        return Error{ErrorCode::BudgetExceeded, Phase::Header, QStringLiteral("Dataset exceeds the file budget"), {}, 0};
+        return Error{ErrorCode::BudgetExceeded, Phase::Header, QStringLiteral("Dataset exceeds the file budget"),
+                     {}, 0, TileBudgetResource::File};
 
     HeaderBytes headerData;
     if (const auto status = cache::file::seek(device, 0); !status)
@@ -201,7 +202,8 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
             || *storedBytes > static_cast<std::uint64_t>(std::numeric_limits<std::ptrdiff_t>::max())
             || *storedBytes > budgets.indexBytes || budgets.indexBytes - *storedBytes < minimumScratchBytes)
             return Error{ErrorCode::BudgetExceeded, Phase::Index,
-                         QStringLiteral("Index entries and scratch exceed the index budget"), {}, header.indexOffset};
+                         QStringLiteral("Index entries and scratch exceed the index budget"),
+                         {}, header.indexOffset, TileBudgetResource::Index};
 
         sortPeakBytes = *storedBytes + sortScratchBytes;
         const auto available = budgets.indexBytes - *storedBytes;
@@ -212,8 +214,10 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
             envelope.size = static_cast<std::size_t>(header.count);
             envelope.entries = std::make_unique_for_overwrite<Entry[]>(envelope.size);
             metrics.peakIndexBytes = std::max(metrics.peakIndexBytes, *storedBytes);
+            metrics.peakBufferBytes = metrics.peakIndexBytes;
             auto buffer = std::make_unique_for_overwrite<std::byte[]>(blockSize);
             metrics.peakIndexBytes = std::max(metrics.peakIndexBytes, *storedBytes + blockSize);
+            metrics.peakBufferBytes = metrics.peakIndexBytes;
             if (const auto status = cache::file::seek(device, header.indexOffset); !status)
                 return fromIo(status.error(), Phase::Index);
 
@@ -255,6 +259,7 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
         auto *const first = envelope.entries.get();
         auto *const end = first + envelope.size;
         metrics.peakIndexBytes = std::max(metrics.peakIndexBytes, sortPeakBytes);
+        metrics.peakBufferBytes = metrics.peakIndexBytes;
         sortEntries(first, envelope.size);
         const auto *duplicate = std::adjacent_find(first, end, [](const Entry &a, const Entry &b) {
             return a.key.x == b.key.x && a.key.y == b.key.y;
@@ -266,6 +271,7 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
             return Error{ErrorCode::Cancelled, Phase::Index, QStringLiteral("Index validation cancelled"),
                          {}, header.indexOffset};
     }
+    metrics.storedTiles = header.count;
     return envelope;
 }
 

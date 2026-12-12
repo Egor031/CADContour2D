@@ -457,6 +457,20 @@ LOD и необязательный PNG-export разделены по
   не публикуют partial и очищают scratch. Проверены applicability и сохранность
   прежних данных; никаких неподтверждённых CPU/time/max map size нормативов.
 
+**06.3.1. Построение точных counts из Point Cache через C1 — реализовано, готово к ревью.**
+Синхронный headless-вызов [`density::buildDensityMap`](../src/density/density_build.h)
+принимает пути, `CacheMetadata`, `cell`, явные лимиты и callbacks. Он возвращает
+`PublishedFile`, `CacheId`, точное число измерений, `RasterGrid` и метрики.
+Structured error различает снимок, отмену, ресурс, превышение бюджета, I/O и
+остатки после cleanup. [Сборка и CTest](../README.md#configure--build--tests) · [Release-профили, команды и ограничения](reports/task-06/density-build-benchmark.md).
+
+**06.3.2. Адаптер Build и атомарное принятие — следующий подэтап после ревью 06.3.1.**
+Адаптер передаёт builder snapshot и удерживает immutable cache. Принимающая сторона
+вызывает `releaseToOwner()` только при действующем разрешении на публикацию в
+исходный проект. До принятия файл принадлежит cleanup guard. Бюджеты Release-профилей
+относятся к измеренным synthetic workloads. Адаптеру нужна собственная настройка
+лимитов для рабочего окружения.
+
 #### 06.4. Версии и Project State
 
 - **Цель/результат:** постоянные identities, собственные immutable datasets,

@@ -33,6 +33,8 @@ struct TileCounts {
 };
 
 // Caller-chosen limits for one storage operation. Zero is a literal limit.
+// Index and codec limits may overlap in time. Reserve fixed owners, Qt I/O
+// overhead, paths and caller buffers separately.
 struct TileBudgets {
     std::uint64_t indexBytes = 0;
     std::uint64_t codecBytes = 0;
@@ -49,6 +51,12 @@ struct IoMetrics {
     std::uint64_t payloadCalls = 0;
     std::uint64_t peakIndexBytes = 0;
     std::uint64_t peakCodecBytes = 0;
+    // Writer/staged readback only, without fixed/path costs. Counts the buffers
+    // simultaneously live at each measured peak rather than summing independent maxima.
+    std::uint64_t peakBufferBytes = 0;
+    // Writer, using the selected width for each stored tile. Nullopt on overflow.
+    std::optional<std::uint64_t> rawPayloadBytes = 0;
+    std::uint64_t storedTiles = 0;
 };
 
 enum class ErrorCode {
@@ -56,6 +64,7 @@ enum class ErrorCode {
     BudgetExceeded, Cancelled, ResourceExhausted
 };
 enum class Phase { Create, Append, Header, Index, Payload, Publish };
+enum class TileBudgetResource { Index, Codec, File };
 
 struct Error {
     ErrorCode code;
@@ -63,6 +72,9 @@ struct Error {
     QString detail;
     std::optional<TileKey> key = std::nullopt;
     std::optional<std::uint64_t> offset = std::nullopt;
+    std::optional<TileBudgetResource> budget = std::nullopt;
+    std::optional<cache::Error> io = std::nullopt;
+    std::optional<cache::FileCleanupError> cleanup = std::nullopt;
 };
 
 template<typename T>
@@ -85,6 +97,8 @@ public:
     // Any failure is terminal and abandons the staging file.
     Status append(TileKey key, std::span<const std::uint64_t> counts, const Cancel &cancel = {});
     Result<cache::PublishedFile> finish(const Cancel &cancel = {});
+    // Terminal cleanup when the caller fails or stops outside append/finish.
+    std::optional<cache::FileCleanupError> discard();
 
     const IoMetrics &metrics() const noexcept;
     const IoMetrics &readbackMetrics() const noexcept;

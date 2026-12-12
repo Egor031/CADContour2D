@@ -21,6 +21,11 @@ Status flush(QFileDevice &device);
 class StagedFile;
 class CacheFileTestAccess;
 
+struct FileCleanupError {
+    QString path;
+    Error error;
+};
+
 // Owns cleanup after rename, until the application explicitly takes the file.
 // This is a file guard, not a PendingCache or a domain dataset.
 class PublishedFile {
@@ -32,6 +37,9 @@ public:
     QString path() const noexcept;
     // Caller becomes responsible for the persistent file. No deletion on destruction.
     QString releaseToOwner() noexcept;
+    // Close and remove the owned file. On failure report the remaining path and
+    // relinquish ownership so destruction does not hide a second attempt.
+    std::optional<FileCleanupError> discard();
 private:
     friend class StagedFile;
     friend class CacheFileTestAccess;
@@ -61,6 +69,8 @@ public:
     // Context is borrowed only for this synchronous call (e.g. buffers and cancellation).
     Result<PublishedFile> publish(std::uint64_t expectedSize, ContextValidator validator, void *context);
     const std::optional<Error> &firstError() const noexcept { return firstError_; }
+    // Terminal explicit cleanup with the same ownership contract as PublishedFile.
+    std::optional<FileCleanupError> discard();
 private:
     friend class CacheFileTestAccess;
     StagedFile(std::unique_ptr<QTemporaryFile> file, QString finalPath);
