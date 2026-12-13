@@ -29,10 +29,11 @@ public:
     static Result<std::unique_ptr<CacheReader>> open(
         const QString &path, ResourceLimits limits,
         CancelCheck cancel = nullptr, void *context = nullptr, const OpenCheck &check = {});
-    // Uses the caller's already-opened read-only unbuffered device. Takes ownership
-    // of its read lease and does not open the path or any other file.
+    // Takes ownership of the caller's read-only unbuffered lease without reopening it.
+    // The budget includes the verified absolute path length in UTF-16 code units.
     static Result<std::unique_ptr<CacheReader>> openProtected(
-        std::unique_ptr<QFile> file, ResourceLimits limits, CancelCheck cancel = nullptr, void *context = nullptr);
+        std::unique_ptr<QFile> file, std::uint64_t pathLengthUtf16, ResourceLimits limits,
+        CancelCheck cancel = nullptr, void *context = nullptr);
     ~CacheReader() = default;
     CacheReader(const CacheReader &) = delete;
     CacheReader &operator=(const CacheReader &) = delete;
@@ -60,9 +61,9 @@ private:
         std::uint32_t count = 0, next = 0;
     };
     explicit CacheReader(std::unique_ptr<QFile> file) : file_(std::move(file)) {}
-    static Result<std::unique_ptr<CacheReader>> prepare(std::unique_ptr<QFile> file, ResourceLimits limits,
-        CancelCheck cancel, void *context, const OpenCheck &check);
-    Status initialize(ResourceLimits limits, const OpenCheck &check);
+    static Result<std::unique_ptr<CacheReader>> prepare(std::unique_ptr<QFile> file,
+        std::uint64_t pathLengthUtf16, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check);
+    Status initialize(std::uint64_t pathLengthUtf16, ResourceLimits limits, const OpenCheck &check);
     Status envelope(bool initial);
     Status shape();
     Status checkpoint();

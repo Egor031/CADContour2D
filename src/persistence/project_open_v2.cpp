@@ -265,10 +265,12 @@ Result<CacheAvailability> probePointCache(const QString &root, const DatasetDesc
     const auto identity = verifyBinding(handle, root, descriptor.relativePath, absolute);
     if (!identity) return unavailableCache(identity.error());
     auto callback = &cancel;
-    auto reader = cache::CacheReader::openProtected(std::move(device.value()), limits, [](void *context) noexcept {
-        const auto &check = **static_cast<const density::Cancel **>(context);
-        return check && check();
-    }, &callback);
+    const auto pathLengthUtf16 = static_cast<std::uint64_t>(absolute.size());
+    auto reader = cache::CacheReader::openProtected(
+        std::move(device.value()), pathLengthUtf16, limits, [](void *context) noexcept {
+            const auto &check = **static_cast<const density::Cancel **>(context);
+            return check && check();
+        }, &callback);
     if (!reader) {
         const auto &error = reader.error();
         if (error.code == cache::ErrorCode::Cancelled) return cancelled();

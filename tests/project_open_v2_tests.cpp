@@ -12,6 +12,7 @@
 #include <QProcess>
 #include <QScopeGuard>
 #include <QStorageInfo>
+#include <QStringList>
 #include <QTemporaryDir>
 #include <QtEndian>
 #include <gtest/gtest.h>
@@ -579,6 +580,102 @@ TEST_F(ProjectOpenV2, DatasetLimitsRejectWholePreparationAndReleaseTheLeases)
     expectUnleased(manifest_);
     expectUnleased(cachePath());
     for (std::size_t n = 0; n < snapshot_.densityDatasets.size(); ++n) expectUnleased(densityPath(n));
+}
+
+TEST_F(ProjectOpenV2, CacheReserveIncludesAbsolutePathUtf16Units)
+{
+    ASSERT_NO_FATAL_FAILURE(makeMeasured(fourPoints, {}));
+    const auto destination = root_ + QStringLiteral("-\U0001F4D0");
+    ASSERT_NO_FATAL_FAILURE(copyTo(destination));
+    const auto relocatedManifest = QDir(destination).filePath(QFileInfo(manifest_).fileName());
+    const auto &descriptor = snapshot_.project.datasets.front();
+    const auto originalSlot = QFileInfo(cachePath()).canonicalFilePath();
+    const auto relocatedSlot = QFileInfo(QDir(destination).filePath(descriptor.relativePath)).canonicalFilePath();
+    ASSERT_FALSE(originalSlot.isEmpty());
+    ASSERT_EQ(relocatedSlot.size() - originalSlot.size(), 3); // Hyphen and a surrogate pair.
+
+    constexpr std::uint64_t bufferBytes = 188200; // Encoded page, 2726 records and one frame on x64.
+    const auto reserveFor = [](qsizetype pathUnits) {
+        return 65536 + bufferBytes + 16 * static_cast<std::uint64_t>(pathUnits);
+    };
+    EXPECT_EQ(reserveFor(relocatedSlot.size()) - reserveFor(originalSlot.size()), 48u);
+    const std::array fixtures{std::pair{manifest_, originalSlot}, std::pair{relocatedManifest, relocatedSlot}};
+    for (const auto &[manifest, slot] : fixtures) {
+        const auto reserve = reserveFor(slot.size());
+        SCOPED_TRACE(testing::Message() << "UTF-16 path units: " << slot.size() << ", reserve bytes: " << reserve);
+        auto limits = openLimits;
+        limits.pointCache.memoryBytes = reserve;
+        QStringList names{slot};
+        if (const auto relative = QDir::current().relativeFilePath(slot); QDir::isRelativePath(relative))
+            names.push_back(relative);
+        for (const auto &name : names) {
+            const auto opened = cache::CacheReader::open(name, limits.pointCache);
+            ASSERT_TRUE(opened) << opened.error().detail.toStdString();
+            EXPECT_EQ(opened.value()->index().height, 1u);
+            EXPECT_EQ(opened.value()->statistics().bufferBytes, bufferBytes);
+            auto insufficient = limits.pointCache;
+            --insufficient.memoryBytes;
+            const auto rejected = cache::CacheReader::open(name, insufficient);
+            ASSERT_FALSE(rejected);
+            EXPECT_EQ(rejected.error().code, cache::ErrorCode::ResourceExhausted);
+            EXPECT_EQ(rejected.error().phase, cache::Phase::CacheRead);
+            EXPECT_EQ(rejected.error().operation, cache::Operation::Open);
+        }
+
+        --limits.pointCache.memoryBytes;
+        if (const auto rejected = loadProjectV2(manifest, limits); rejected) {
+            ADD_FAILURE() << "Open v2 accepted reserve minus one with Cache identity confirmed: "
+                          << rejected.value().pointCacheIdentity.has_value();
+        } else {
+            EXPECT_EQ(rejected.error().code, ErrorCode::BudgetExceeded);
+        }
+        expectUnleased(manifest);
+        expectUnleased(slot);
+
+        constexpr DWORD shareAll = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+        const auto handle = openNative(slot, FILE_READ_ATTRIBUTES, shareAll);
+        ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+        const auto identity = observeDatasetFileIdentity(handle);
+        EXPECT_TRUE(CloseHandle(handle));
+        ASSERT_TRUE(succeeded(identity));
+
+        ++limits.pointCache.memoryBytes;
+        unsigned guardedCheckpoints = 0;
+        const auto result = loadProjectV2(manifest, limits, [&] {
+            unsigned blocked = 0;
+            for (const DWORD access : std::array<DWORD, 2>{GENERIC_WRITE, DELETE}) {
+                const auto attempt = openNative(slot, access, shareAll);
+                if (attempt == INVALID_HANDLE_VALUE) {
+                    EXPECT_EQ(GetLastError(), ERROR_SHARING_VIOLATION);
+                    ++blocked;
+                } else {
+                    EXPECT_TRUE(CloseHandle(attempt));
+                }
+            }
+            EXPECT_NE(blocked, 1u);
+            if (blocked == 2) ++guardedCheckpoints;
+            return false;
+        });
+        ASSERT_TRUE(succeeded(result));
+        const auto &loaded = result.value();
+        EXPECT_GE(guardedCheckpoints, 3u);
+        EXPECT_EQ(loaded.pointCacheAvailability.access, CacheAccess::AvailableLimited);
+        ASSERT_TRUE(loaded.pointCacheIdentity);
+        EXPECT_EQ(*loaded.pointCacheIdentity, identity.value());
+        EXPECT_EQ(loaded.pointCache.cacheId, descriptor.metadata.id);
+        EXPECT_EQ(loaded.pointCache.pointCount, descriptor.metadata.pointCount);
+        EXPECT_EQ(loaded.pointCache.cachePath(), std::filesystem::path(slot.toStdWString()));
+        const auto &reads = loaded.pointCacheAvailability.reads;
+        EXPECT_EQ(reads.readBytes, 73728u);
+        EXPECT_EQ(reads.readOperations, 3u);
+        EXPECT_EQ(reads.indexPages, 1u);
+        EXPECT_EQ(reads.pointPages, 0u);
+        EXPECT_EQ(reads.bufferBytes, bufferBytes);
+        EXPECT_EQ(reads.traversalFrames, 1u);
+        EXPECT_EQ(loaded.peakOpenFiles, 2u);
+        expectUnleased(manifest);
+        expectUnleased(slot);
+    }
 }
 
 TEST_F(ProjectOpenV2, UnicodeRelocationAndLongPathRebindEveryProvenance)

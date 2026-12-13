@@ -64,37 +64,40 @@ bool matches(std::span<const BoundingBox> boxes, BoundingBox bounds)
 Result<std::unique_ptr<CacheReader>> CacheReader::open(
     const QString &path, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
 try {
-    return prepare(std::make_unique<QFile>(path), limits, cancel, context, check);
+    auto file = std::make_unique<QFile>(path);
+    const auto pathLengthUtf16 = static_cast<std::uint64_t>(QFileInfo(*file).absoluteFilePath().size());
+    return prepare(std::move(file), pathLengthUtf16, limits, cancel, context, check);
 } catch (const std::bad_alloc &) { return resource(Phase::CacheRead); }
 
 Result<std::unique_ptr<CacheReader>> CacheReader::openProtected(
-    std::unique_ptr<QFile> file, ResourceLimits limits, CancelCheck cancel, void *context)
+    std::unique_ptr<QFile> file, std::uint64_t pathLengthUtf16, ResourceLimits limits,
+    CancelCheck cancel, void *context)
 {
     if (!file || file->openMode() != (QIODevice::ReadOnly | QIODevice::Unbuffered))
         return makeError(ErrorCode::InvalidInput, Phase::CacheRead, Operation::Open,
                          QStringLiteral("Expected an open read-only unbuffered cache device"));
-    return prepare(std::move(file), limits, cancel, context, {});
+    return prepare(std::move(file), pathLengthUtf16, limits, cancel, context, {});
 }
 
 Result<std::unique_ptr<CacheReader>> CacheReader::prepare(std::unique_ptr<QFile> file,
-    ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
+    std::uint64_t pathLengthUtf16, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
 {
     try {
         auto reader = std::unique_ptr<CacheReader>(new CacheReader(std::move(file)));
         reader->cancel_ = cancel;
         reader->cancelContext_ = context;
-        if (auto s = reader->initialize(limits, check); !s) return s.error();
+        if (auto s = reader->initialize(pathLengthUtf16, limits, check); !s) return s.error();
         reader->cancel_ = nullptr;
         reader->cancelContext_ = nullptr;
         return reader;
     } catch (const std::bad_alloc &) { return resource(Phase::CacheRead); }
 }
 
-Status CacheReader::initialize(ResourceLimits limits, const OpenCheck &check)
+Status CacheReader::initialize(std::uint64_t pathLengthUtf16, ResourceLimits limits, const OpenCheck &check)
 {
     if (!limits.memoryBytes || !limits.maxOpenFiles)
         return makeError(ErrorCode::InvalidInput, phase_, Operation::Open, QStringLiteral("Zero reader budget"));
-    const auto pathBytes = checked::multiply(static_cast<std::uint64_t>(QFileInfo(*file_).absoluteFilePath().size()), 16);
+    const auto pathBytes = checked::multiply(pathLengthUtf16, 16);
     auto reserve = pathBytes ? checked::add(65536 + format::pageSize
         + format::pointCapacity * sizeof(PointRecord), *pathBytes) : std::nullopt;
     if (!reserve || *reserve > limits.memoryBytes) return openBudget(phase_);
