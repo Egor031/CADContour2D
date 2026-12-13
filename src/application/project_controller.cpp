@@ -7,10 +7,14 @@
 #include <QStandardPaths>
 #include <QUuid>
 
+#include <algorithm>
+#include <bit>
 #include <cassert>
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <stdexcept>
+#include <type_traits>
 
 namespace cadcontour {
 namespace {
@@ -131,6 +135,12 @@ const ProjectState *ProjectController::project() const noexcept
     return session_ ? &session_->state : nullptr;
 }
 
+const std::vector<DensityReadyProduct> &ProjectController::densityMaps() const noexcept
+{
+    static const std::vector<DensityReadyProduct> empty;
+    return session_ ? session_->densityMaps : empty;
+}
+
 bool ProjectController::isDirty() const noexcept
 {
     return session_ && (!session_->saved || !persistence::matchesSavedContent(session_->state, *session_->saved));
@@ -205,13 +215,17 @@ CommandResult ProjectController::recheckPointCache(cache::ResourceLimits limits)
     if (entry.outcome == CommandOutcome::Rejected) return entry;
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
     if (!session_) return CommandResult::rejected(CommandError::NoProject);
-    if ((!session_->saved && !session_->recovery) || session_->unconfirmed) return CommandResult::rejected(CommandError::UnsafeState);
+    if (session_->unconfirmed) return CommandResult::rejected(CommandError::UnsafeState);
+    const auto binding = session_->datasetBinding ? session_->datasetBinding
+        : session_->recovery ? session_->recovery->state : nullptr;
+    const auto *dataset = session_->state.dataset();
+    if (!binding || !dataset || !dataset->location || binding->content.location != dataset->location)
+        return CommandResult::rejected(CommandError::UnsafeState);
     if (!limits.memoryBytes || !limits.maxOpenFiles) return CommandResult::rejected(CommandError::InvalidValue);
     try {
         OpenRequest request;
         request.readerLimits = limits;
-        return startWork(openWork(std::move(request), session_->saved ? session_->saved : session_->recovery->state),
-                         OperationKind::RecheckCache);
+        return startWork(openWork(std::move(request), binding), OperationKind::RecheckCache);
     } catch (const std::bad_alloc &) {
         return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
     }
@@ -275,6 +289,7 @@ void ProjectController::processSaveReceipt(OperationId id,
     if (receipt.publication == persistence::SavePublication::Persisted) {
         // All allocations and path construction were completed before permission.
         session_->state.bindDataset(prepared->content.location);
+        session_->datasetBinding = prepared;
         session_->saved = std::move(prepared);
         session_->recoveryConflict = false;
         emit stateChanged();
@@ -386,6 +401,37 @@ CommandResult ProjectController::startOperation(OperationWork work,
 CommandResult ProjectController::importAscXyz(ImportRequest request)
 {
     return startImport(std::move(request), {});
+}
+
+CommandResult ProjectController::startDensityBuild(density::BuildLimits limits)
+{
+    const auto entry = checkEntry();
+    if (entry.outcome == CommandOutcome::Rejected) return entry;
+    if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
+    if (!session_) return CommandResult::rejected(CommandError::NoProject);
+    const auto *dataset = session_->state.dataset();
+    if (!cacheAvailable() || !dataset || !dataset->location)
+        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
+
+    const DensityBuildSnapshot input{dataset->location, {dataset->cacheId, dataset->pointCount,
+        {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ}, limits};
+    const auto &binding = session_->datasetBinding;
+    const auto identity = binding && binding->content.location == input.location
+        ? binding->datasetIdentity : std::nullopt;
+    try {
+        auto work = densityBuildWork(input.location, input.source, identity, storageRoot_, input.limits);
+        if (densityWorkHook_) {
+            work = [work = std::move(work), hook = densityWorkHook_]
+                (const OperationSnapshot &snapshot, const WorkerControl &control) {
+                auto result = work(snapshot, control);
+                hook(result, snapshot, control);
+                return result;
+            };
+        }
+        return startWork(std::move(work), OperationKind::BuildDensity, false, input);
+    } catch (const std::bad_alloc &) {
+        return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
+    }
 }
 
 std::optional<ImportContext> ProjectController::importContext() const noexcept
@@ -502,7 +548,8 @@ CommandResult ProjectController::startImport(ImportRequest request, io::ZHandler
     return result;
 }
 
-CommandResult ProjectController::startWork(OperationWork work, OperationKind kind, bool confirmed)
+CommandResult ProjectController::startWork(OperationWork work, OperationKind kind, bool confirmed,
+                                           std::optional<DensityBuildSnapshot> densitySnapshot)
 {
     const auto entry = checkEntry();
     if (entry.outcome == CommandOutcome::Rejected
@@ -531,6 +578,7 @@ CommandResult ProjectController::startWork(OperationWork work, OperationKind kin
     snapshot.nonZeroZConsumerAvailable = !zConsumer_.isNull();
     CommandScope guard(*this);
     snapshot_ = snapshot;
+    densityBuildSnapshot_ = std::move(densitySnapshot);
     operation_ = {};
     operation_.id = ++lastOperationId_;
     if (kind != OperationKind::Autosave) lastImportContextOperation_ = operation_.id;
@@ -567,9 +615,12 @@ bool ProjectController::applicable(OperationId id) const noexcept
         ? current && snapshot_.projectContext && current->projectIdentity == snapshot_.projectContext->projectIdentity
         : snapshot_.projectContext == current;
     return shutdown_ == ShutdownState::Open && operation_.active
-        && id == operation_.id && operation_.decision == PublicationDecision::Pending
+        && id == operation_.id && snapshot_.kind == operation_.kind && operation_.decision == PublicationDecision::Pending
         && !operation_.publicationRevoked && !operation_.cancellationRequested
         && snapshot_.contextEpoch == contextEpoch_ && sameContext
+        && (snapshot_.kind != OperationKind::BuildDensity
+            || (densityBuildSnapshot_ && cacheAvailable() && session_->state.dataset()
+                && session_->state.dataset()->location == densityBuildSnapshot_->location))
         && ((snapshot_.kind != OperationKind::Import && snapshot_.kind != OperationKind::Open
              && snapshot_.kind != OperationKind::RestoreRecovery) || !snapshot_.projectContext
             || snapshot_.replacementConfirmed);
@@ -616,6 +667,42 @@ ProjectController::prepareImport(const ImportReadyProduct &product)
     return candidate;
 }
 
+bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &lease)
+{
+    const auto &product = lease.outcome().density;
+    const auto &input = *densityBuildSnapshot_;
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    // Transport validation ties the grid to the worker-owned file; check its provenance independently.
+    if (!product || !sameCacheMetadata(product->source, input.source) || product->limits != input.limits
+        || bits(product->grid.cell()) != bits(snapshot_.cell)
+        || bits(product->grid.minimum().x) != bits(input.source.bounds.minX)
+        || bits(product->grid.minimum().y) != bits(input.source.bounds.minY)
+        || bits(product->grid.maximum().x) != bits(input.source.bounds.maxX)
+        || bits(product->grid.maximum().y) != bits(input.source.bounds.maxY)
+        || !product->grid.width() || !product->grid.height())
+        throw std::invalid_argument("density map does not match the build snapshot");
+
+    auto candidate = *product;
+    auto &maps = session_->densityMaps;
+    if (maps.size() == maps.capacity()) {
+        if (maps.size() == maps.max_size()) throw std::length_error("density map capacity exhausted");
+        maps.reserve(maps.size() + std::min(std::max(std::size_t{1}, maps.size()), maps.max_size() - maps.size()));
+    }
+    if (prepareDensityHook_) prepareDensityHook_(*product);
+    if (!applicable(id)) return false;
+
+    static_assert(std::is_nothrow_move_constructible_v<DensityReadyProduct>);
+    struct Commit {
+        ProjectController &controller;
+        DensityReadyProduct &candidate;
+    } commit{*this, candidate};
+    return lease.accept(&commit, [](void *data) noexcept {
+        auto &c = *static_cast<Commit *>(data);
+        c.controller.session_->densityMaps.push_back(std::move(c.candidate));
+        c.controller.operation_.decision = PublicationDecision::Accept;
+    });
+}
+
 void ProjectController::processReady(OperationId id)
 {
     if (id != operation_.id || !operation_.active || operation_.decision != PublicationDecision::Pending)
@@ -642,6 +729,11 @@ void ProjectController::processReady(OperationId id)
     if (outcome.status == WorkerStatus::Failed)
         operation_.failure = outcome.failure;
     bool committed = false;
+    const bool preparesCandidate = operation_.kind == OperationKind::BuildDensity || operation_.kind == OperationKind::Import;
+    const auto preparationFailure = [this, id](FailureReason reason, const char *detail = nullptr) {
+        if (operation_.kind != OperationKind::BuildDensity || applicable(id))
+            operation_.failure = OperationFailure::make(reason, OperationPhase::Finalizing, detail);
+    };
     if (outcome.status == WorkerStatus::Succeeded && (applicable(id) || operation_.kind == OperationKind::CloseRecovery)) {
         try {
             if (operation_.kind == OperationKind::Autosave || operation_.kind == OperationKind::RejectRecovery) {
@@ -665,6 +757,8 @@ void ProjectController::processReady(OperationId id)
                 committed = lease.accept(&operation_, [](void *data) noexcept {
                     static_cast<OperationState *>(data)->decision = PublicationDecision::Accept;
                 }); // permission only; baseline and binding await the persisted receipt
+            } else if (operation_.kind == OperationKind::BuildDensity) {
+                committed = acceptDensityBuild(id, lease);
             } else if (operation_.kind == OperationKind::Open || operation_.kind == OperationKind::RecheckCache
                        || operation_.kind == OperationKind::RestoreRecovery) {
                 const auto *loadedPointer = outcome.restored ? &outcome.restored->project : outcome.loaded.get();
@@ -673,13 +767,28 @@ void ProjectController::processReady(OperationId id)
                     throw std::invalid_argument("expected loaded project metadata");
                 const auto &loaded = *loadedPointer;
                 std::unique_ptr<ProjectSession> candidate;
-                if (operation_.kind != OperationKind::RecheckCache) {
+                std::shared_ptr<const persistence::SavedProject> checkedBaseline;
+                if (operation_.kind == OperationKind::RecheckCache) {
+                    const auto *dataset = session_->state.dataset();
+                    if (!dataset || !dataset->location || dataset->location != loaded.saved->content.location)
+                        throw std::invalid_argument("recheck does not match the effective dataset binding");
+                    const auto &saved = session_->saved;
+                    if (saved == session_->datasetBinding) {
+                        if (saved) checkedBaseline = loaded.saved;
+                    } else if (saved && saved->content.location == dataset->location) {
+                        // Restore can have distinct current and explicit saved content on the same binding.
+                        auto baseline = std::make_shared<persistence::SavedProject>(*saved);
+                        baseline->datasetIdentity = loaded.saved->datasetIdentity;
+                        checkedBaseline = std::move(baseline);
+                    }
+                } else {
                     if (lastIdentity_ == std::numeric_limits<std::uint64_t>::max()
                         || contextEpoch_ == std::numeric_limits<std::uint64_t>::max())
                         throw std::overflow_error("project identity/context exhausted");
                     candidate = std::make_unique<ProjectSession>(ProjectState(lastIdentity_ + 1,
                         loaded.saved->snapshot.projectId, loaded.saved->content, loaded.saved->snapshot.cell));
                     candidate->saved = outcome.restored ? outcome.restored->baseline : loaded.saved;
+                    candidate->datasetBinding = loaded.saved;
                     candidate->availability = loaded.availability;
                     if (outcome.restored) {
                         candidate->recoveryId = outcome.restored->source->sessionId;
@@ -695,7 +804,8 @@ void ProjectController::processReady(OperationId id)
                         ProjectController &controller;
                         std::unique_ptr<ProjectSession> &candidate;
                         const persistence::LoadedProject &loaded;
-                    } commit{*this, candidate, loaded};
+                        std::shared_ptr<const persistence::SavedProject> &checkedBaseline;
+                    } commit{*this, candidate, loaded, checkedBaseline};
                     committed = lease.accept(&commit, [](void *data) noexcept {
                         auto &c = *static_cast<Commit *>(data);
                         if (c.candidate) {
@@ -706,7 +816,8 @@ void ProjectController::processReady(OperationId id)
                             ++c.controller.lastIdentity_;
                             ++c.controller.contextEpoch_;
                         } else {
-                            if (c.controller.session_->saved) c.controller.session_->saved = c.loaded.saved;
+                            if (c.checkedBaseline) c.controller.session_->saved = std::move(c.checkedBaseline);
+                            c.controller.session_->datasetBinding = c.loaded.saved;
                             c.controller.session_->availability = c.loaded.availability;
                         }
                         c.controller.operation_.decision = PublicationDecision::Accept;
@@ -774,18 +885,15 @@ void ProjectController::processReady(OperationId id)
                 }
             }
         } catch (const std::bad_alloc &) {
-            operation_.failure = OperationFailure::make(FailureReason::OutOfMemory, OperationPhase::Finalizing);
+            preparationFailure(FailureReason::OutOfMemory);
         } catch (const std::invalid_argument &error) {
-            operation_.failure = OperationFailure::make(operation_.kind == OperationKind::Import
-                ? FailureReason::InvalidProduct : FailureReason::PublicationFailed,
-                OperationPhase::Finalizing, error.what());
+            preparationFailure(preparesCandidate ? FailureReason::InvalidProduct : FailureReason::PublicationFailed,
+                               error.what());
         } catch (const std::exception &error) {
-            operation_.failure = OperationFailure::make(operation_.kind == OperationKind::Import
-                ? FailureReason::CandidatePreparationFailed : FailureReason::PublicationFailed,
-                                                        OperationPhase::Finalizing, error.what());
+            preparationFailure(preparesCandidate ? FailureReason::CandidatePreparationFailed : FailureReason::PublicationFailed,
+                               error.what());
         } catch (...) {
-            operation_.failure = OperationFailure::make(operation_.kind == OperationKind::Import
-                ? FailureReason::CandidatePreparationFailed : FailureReason::PublicationFailed, OperationPhase::Finalizing);
+            preparationFailure(preparesCandidate ? FailureReason::CandidatePreparationFailed : FailureReason::PublicationFailed);
         }
     }
     if (committed) {
@@ -813,6 +921,8 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
     operation_.workerStatus = status;
     if (status == WorkerStatus::Failed && !operation_.failure)
         operation_.failure = failure;
+    if (failure.hasDensityCleanupError())
+        operation_.cleanupFailure = std::move(failure);
     operation_.cleanupWarning = warning;
     operation_.active = false;
     if (operation_.decision == PublicationDecision::Pending)
@@ -824,6 +934,7 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
         : operation_.cancellationRequested || status == WorkerStatus::Cancelled ? OperationStatus::Cancelled
         : OperationStatus::Discarded;
     finalize_ = {};
+    densityBuildSnapshot_.reset();
     if (operation_.kind == OperationKind::CloseRecovery) recoveryClosing_ = false;
     else if (shutdown_ == ShutdownState::Closing) retireRecovery(shutdownDiscard_);
     const bool shutdownReady = shutdown_ == ShutdownState::Closing && retiredRecoveries_.empty();

@@ -19,6 +19,8 @@ namespace cadcontour {
 
 using OperationId = std::uint64_t;
 
+bool sameCacheMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b) noexcept;
+
 // Presence in the mailbox means a decision is pending. The token is unique even
 // across controller lifetimes, where OperationId starts over. One request per operation.
 struct NonZeroZRequest {
@@ -56,6 +58,7 @@ struct OperationFailure {
     std::optional<persistence::Error> densityPathError;
     std::optional<cache::FileCleanupError> densityCleanupError;
     std::optional<cache::FileCleanupError> densityDirectoryCleanupError;
+    bool hasDensityCleanupError() const noexcept;
     static OperationFailure make(FailureReason reason, OperationPhase phase,
                                  const char *detail = nullptr) noexcept;
 };
@@ -189,6 +192,7 @@ struct OperationState {
     bool publicationRevoked = false;
     bool cancellationRequested = false;
     bool cleanupWarning = false;
+    std::optional<OperationFailure> cleanupFailure; // Build release diagnostics, independent of status/failure
     std::optional<std::uint32_t> completionObservationError;
 };
 

@@ -18,13 +18,6 @@ bool sameBits(double a, double b) noexcept
     return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
 }
 
-bool sameCacheMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b) noexcept
-{
-    return a.id == b.id && a.pointCount == b.pointCount && a.hasNonZeroZ == b.hasNonZeroZ
-        && sameBits(a.bounds.minX, b.bounds.minX) && sameBits(a.bounds.minY, b.bounds.minY)
-        && sameBits(a.bounds.maxX, b.bounds.maxX) && sameBits(a.bounds.maxY, b.bounds.maxY);
-}
-
 bool validImportTransport(const WorkerImportProduct &p)
 {
     return p.directory && p.directory->isValid() && p.directory->autoRemove()
@@ -69,13 +62,6 @@ bool discardDensity(WorkerDensityProduct &product, OperationFailure &failure) no
     failure.densityDirectoryCleanupError = product.directory.discard();
     return warning || failure.densityCleanupError.has_value()
         || failure.densityDirectoryCleanupError.has_value();
-}
-
-bool densityCleanupWarning(const OperationFailure &failure) noexcept
-{
-    return failure.densityCleanupError || failure.densityDirectoryCleanupError
-        || (failure.densityError && (failure.densityError->cleanup || failure.densityError->secondaryCleanup
-            || (failure.densityError->tileError && failure.densityError->tileError->cleanup)));
 }
 
 static_assert(std::is_nothrow_copy_constructible_v<ImportReadyProduct>);
@@ -275,7 +261,7 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
     } catch (...) {
         reject(OperationFailure::make(FailureReason::UnknownException, phase));
     }
-    bool densityWarning = densityCleanupWarning(outcome.failure);
+    bool densityWarning = outcome.failure.hasDensityCleanupError();
     if (outcome.status != WorkerStatus::Succeeded && outcome.density) {
         densityWarning = discardDensity(*outcome.density, outcome.failure) || densityWarning;
         outcome.density.reset();

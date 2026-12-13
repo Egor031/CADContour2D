@@ -61,6 +61,11 @@ public:
     { return controller.startImport(std::move(request), std::move(handler)); }
     static void preparation(ProjectController &controller, std::function<void()> hook)
     { controller.prepareImportHook_ = std::move(hook); }
+    static void densityPreparation(ProjectController &controller, std::function<void(const DensityReadyProduct &)> hook)
+    { controller.prepareDensityHook_ = std::move(hook); }
+    static void densityWork(ProjectController &controller,
+        std::function<void(WorkerOutcome &, const OperationSnapshot &, const WorkerControl &)> hook)
+    { controller.densityWorkHook_ = std::move(hook); }
     static CommandResult importWork(ProjectController &controller, ImportRequest request,
                                    std::function<void(WorkerOutcome &)> transform)
     {

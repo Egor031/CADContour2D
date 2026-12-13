@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/project_state.h"
-#include "operation_runner.h"
+#include "density_build_operation.h"
 #include "import_operation.h"
 
 #include <QObject>
@@ -10,6 +10,7 @@
 #include <QPointer>
 
 #include <optional>
+#include <vector>
 
 namespace cadcontour {
 
@@ -54,6 +55,10 @@ public:
 
     CommandResult newProject();
     CommandResult importAscXyz(ImportRequest request);
+    CommandResult startDensityBuild(density::BuildLimits limits = applicationDensityBuildLimits());
+    // Owner-thread view of the current session. Build preparation can invalidate entry references.
+    // Replacing or closing the session invalidates the view itself.
+    const std::vector<DensityReadyProduct> &densityMaps() const noexcept;
     CommandResult saveProject(SaveRequest request = {});
     CommandResult saveProjectAs(SaveRequest request);
     CommandResult openProject(OpenRequest request);
@@ -107,6 +112,9 @@ private:
         QUndoStack history;
         std::shared_ptr<const persistence::SavedProject> saved;
         std::shared_ptr<const persistence::SavedProject> unconfirmed;
+        // Effective dataset observation from Open/Restore/Recheck or a persisted Save receipt.
+        std::shared_ptr<const persistence::SavedProject> datasetBinding;
+        std::vector<DensityReadyProduct> densityMaps;
         std::shared_ptr<const persistence::CacheAvailability> availability =
             std::make_shared<const persistence::CacheAvailability>();
         QUuid recoveryId = QUuid::createUuid();
@@ -120,11 +128,17 @@ private:
         std::uint64_t value = 0;
         std::unique_ptr<VerificationProduct> acceptedProduct;
     };
+    struct DensityBuildSnapshot {
+        std::shared_ptr<const DatasetLocation> location;
+        cache::CacheMetadata source;
+        density::BuildLimits limits;
+    };
     CommandResult checkEntry() const noexcept;
     CommandResult moveHistory(bool undo);
     CommandResult startOperation(OperationWork work,
                                 std::function<void(VerificationState &)> finalize = {});
-    CommandResult startWork(OperationWork work, OperationKind kind, bool replacementConfirmed = false);
+    CommandResult startWork(OperationWork work, OperationKind kind, bool replacementConfirmed = false,
+                            std::optional<DensityBuildSnapshot> densitySnapshot = {});
     CommandResult startImport(ImportRequest request, io::ZHandler handler);
     CommandResult startSave(SaveRequest request, bool saveAs);
     bool cacheAvailable() const noexcept;
@@ -133,6 +147,7 @@ private:
     std::unique_ptr<ProjectSession> prepareImport(const ImportReadyProduct &product);
     void invalidateOperation();
     bool applicable(OperationId id) const noexcept;
+    bool acceptDensityBuild(OperationId id, ReadyProductLease &lease);
     void processReady(OperationId id);
     void finishOperation(OperationId id, WorkerStatus status, OperationFailure failure, bool warning);
     void finishCommand();
@@ -162,10 +177,13 @@ private:
         persistence::RecoveryLimits, std::function<bool()>)> recoveryPrepare_;
     QString importSourcePath_;
     OperationSnapshot snapshot_;
+    std::optional<DensityBuildSnapshot> densityBuildSnapshot_;
     std::uint64_t contextEpoch_ = 0;
     // Internal fault seam; tests can cancel/invalidate or fail during preparation.
     std::function<void()> prepareImportHook_;
     std::function<void()> prepareOpenHook_;
+    std::function<void(const DensityReadyProduct &)> prepareDensityHook_;
+    std::function<void(WorkerOutcome &, const OperationSnapshot &, const WorkerControl &)> densityWorkHook_;
     std::function<persistence::SaveResult<std::unique_ptr<persistence::SaveTransaction>>(
         persistence::SaveInput, persistence::SaveCallbacks)> savePrepare_;
     std::uint64_t lastIdentity_ = 0;

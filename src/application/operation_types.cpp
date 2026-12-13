@@ -1,9 +1,25 @@
 #include "operation_types.h"
 
+#include <bit>
 #include <cstring>
 #include <utility>
 
 namespace cadcontour {
+
+bool sameCacheMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b) noexcept
+{
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    return a.id == b.id && a.pointCount == b.pointCount && a.hasNonZeroZ == b.hasNonZeroZ
+        && bits(a.bounds.minX) == bits(b.bounds.minX) && bits(a.bounds.minY) == bits(b.bounds.minY)
+        && bits(a.bounds.maxX) == bits(b.bounds.maxX) && bits(a.bounds.maxY) == bits(b.bounds.maxY);
+}
+
+bool OperationFailure::hasDensityCleanupError() const noexcept
+{
+    return densityCleanupError || densityDirectoryCleanupError
+        || (densityError && (densityError->cleanup || densityError->secondaryCleanup
+            || (densityError->tileError && densityError->tileError->cleanup)));
+}
 
 OperationFailure OperationFailure::make(FailureReason reason, OperationPhase phase,
                                        const char *detail) noexcept

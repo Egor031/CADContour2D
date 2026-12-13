@@ -245,6 +245,13 @@ ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
 включая UNC, Cache, persistence и импорт.
 [Команды, параметры и замеры](docs/reports/task-06/density-build-benchmark.md).
 
+Для C++-команды Build (06.3.2) в `windows-debug` и `windows-release` проверены
+`cmake --build --preset <preset> --target density_controller_tests --parallel 4`
+и `ctest --preset <preset> -R "^DensityController" --output-on-failure --no-tests=error`.
+В каждом пресете 21/21 адресно. Сборка `all all_qmllint` прошла, production
+дал 915 PASS, 0 FAIL, 2 SKIP, а оба пропуска Open и Save As прошли отдельно
+при `TEMP`/`TMP` на другом томе. [Проверки и измерения](docs/reports/task-06/density-controller-build.md).
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -540,8 +547,7 @@ scanAll с bounded events и обработкой только occupied groups. 
 
 **Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1), headless
 хранилище counts D (06.2), построение из Point Cache через C1 (06.3.1) и
-worker-адаптер с передачей результата через `OperationRunner` (06.3.2-T1).
-Команда и атомарное принятие результата в сеанс относятся к 06.3.2-T2.
+явная команда Build с атомарным принятием через `OperationRunner` (06.3.2).
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
@@ -570,19 +576,13 @@ cleanup guard и типизированные метаданные сетки. �
 [Контракт и ограничения](docs/architecture.md#152-построение-c1-и-ресурсы),
 [Release-замеры](docs/reports/task-06/density-build-benchmark.md).
 
-**06.3.2-T1 — worker Build готов к ревью.** `densityBuildWork` проверяет
-Point Cache, передаёт прогресс и отмену и отдаёт `OperationRunner` типизированный
-Ready. Файл D и каталог остаются под защитой worker до решения и освобождения
-lease. Accept передаёт их владельцу, Discard удаляет принадлежащие попытке
-объекты. Адресные headless-тесты прошли по 11/11 в Debug и Release.
-Команды выполняются в x64 Developer Command Prompt с runtime соответствующего пресета.
-
-```bat
-cmake --build --preset windows-debug --target operation_tests CADContour2D --parallel 4
-ctest --preset windows-debug -R "^DensityBuildOperation[.]" --output-on-failure
-cmake --build --preset windows-release --target operation_tests CADContour2D --parallel 4
-ctest --preset windows-release -R "^DensityBuildOperation[.]" --output-on-failure
-```
+**06.3.2 — C++ Build и принятие в сеанс.** `ProjectController::startDensityBuild`
+строит карту из действующего Point Cache, включая привязку после Open, Restore,
+Recheck и Save As. `densityMaps()` предоставляет записи сеанса с проверенной
+сеткой, точным `cell` и метаданными Build. Каждый Accept добавляет свой D.
+Файлы переживают закрытие сеанса. Версионный выбор и запись ссылок на D в
+проект относятся к 06.4–06.5.
+[Проверки и ограничения 06.3](docs/reports/task-06/density-controller-build.md).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

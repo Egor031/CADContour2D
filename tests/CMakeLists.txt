@@ -120,6 +120,13 @@ target_link_libraries(operation_tests PRIVATE cadcontour_application GTest::gtes
 target_compile_options(operation_tests PRIVATE /W4 /permissive- /utf-8)
 gtest_discover_tests(operation_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 30 LABELS production)
 
+add_executable(density_controller_tests operation_test_main.cpp density_controller_binding_tests.cpp
+    density_controller_lifecycle_tests.cpp)
+set_target_properties(density_controller_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(density_controller_tests PRIVATE cadcontour_application GTest::gtest)
+target_compile_options(density_controller_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
+gtest_discover_tests(density_controller_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 30 LABELS production)
+
 add_executable(import_application_tests operation_test_main.cpp import_application_tests.cpp)
 set_target_properties(import_application_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(import_application_tests PRIVATE cadcontour_application cadcontour_persistence GTest::gtest)
