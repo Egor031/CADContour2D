@@ -306,6 +306,8 @@ protected:
         EXPECT_EQ(outside.readAll(), "outside");
     }
 
+    void expectSecondResolverFailures(const QString &sourceRoot);
+
     QTemporaryDir area_;
     cache::CacheMetadata metadata_;
     QByteArray sourceDigest_;
@@ -439,15 +441,31 @@ private:
     decltype(&GetFileAttributesW) original_;
 };
 
-TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAndAllowRetry)
+void DensityBuildOperation::expectSecondResolverFailures(const QString &sourceRoot)
 {
-    const auto retained = acceptFixture(build());
+    const auto sourcePath = QDir(sourceRoot).filePath(relativePath());
+    const auto nativePath = QDir::toNativeSeparators(sourcePath).toStdWString();
+    const auto observeIdentity = [&]() -> std::optional<persistence::DatasetFileIdentity> {
+        const auto handle = CreateFileW(nativePath.c_str(), GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) return {};
+        const auto close = qScopeGuard([handle] { CloseHandle(handle); });
+        const auto observed = persistence::observeDatasetFileIdentity(handle);
+        if (!observed) return {};
+        return observed.value();
+    };
+    const auto identity = observeIdentity();
+    ASSERT_TRUE(identity);
+    ASSERT_EQ(digest(sourcePath), sourceDigest_);
+    const auto location = std::make_shared<const DatasetLocation>(DatasetLocation{
+        "density-operation-test", sourceRoot.toStdWString(), relativePath().toStdWString()});
+    const auto work = [&] {
+        return densityBuildWork(location, metadata_, identity, root(), applicationDensityBuildLimits());
+    };
+    const auto retained = acceptFixture(work());
     ASSERT_FALSE(retained.isEmpty());
     const auto retainedDigest = digest(retained);
     ASSERT_EQ(retainedDigest.size(), 32);
-    const auto storageRoot = QFileInfo(project()).canonicalFilePath();
-    ASSERT_FALSE(storageRoot.isEmpty());
-    const auto sourcePath = QDir(storageRoot).filePath(relativePath());
 
     using Mode = RepeatedResolverFault::Mode;
     using PathError = persistence::ErrorCode;
@@ -460,20 +478,20 @@ TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAnd
     };
     const Scenario scenarios[]{
         {Mode::ReparsePoint, FailureCategory::InvalidInput, BuildErrorCode::CacheIo,
-            PathError::InvalidReference, QStringLiteral("reparse point")},
+            PathError::InvalidReference, QStringLiteral("Dataset path crosses a reparse point")},
         {Mode::AccessDenied, FailureCategory::ResourceUnavailable, BuildErrorCode::CacheIo,
-            PathError::FileIO, QStringLiteral("Win32 5")},
+            PathError::FileIO, QStringLiteral("Cannot inspect dataset path (Win32 5)")},
         {Mode::MissingLeaf, FailureCategory::ResourceUnavailable, BuildErrorCode::MissingCache,
-            {}, QStringLiteral("missing")}
+            {}, QStringLiteral("Point Cache is missing")}
     };
     QStringList retainedAttempts{attemptName(retained)};
     for (const auto &scenario : scenarios) {
         SCOPED_TRACE(scenario.cause.toStdString());
         const auto checkDetail = [&](const QString &detail) {
-            const auto normalized = QDir::fromNativeSeparators(detail);
-            EXPECT_TRUE(normalized.contains(storageRoot, Qt::CaseInsensitive)
-                && normalized.contains(relativePath(), Qt::CaseInsensitive)) << detail.toStdString();
-            EXPECT_TRUE(detail.contains(scenario.cause, Qt::CaseInsensitive)) << detail.toStdString();
+            auto reason = QDir::fromNativeSeparators(detail);
+            EXPECT_TRUE(reason.contains(sourcePath, Qt::CaseInsensitive)) << detail.toStdString();
+            reason.remove(sourcePath, Qt::CaseInsensitive);
+            EXPECT_TRUE(reason.contains(scenario.cause, Qt::CaseInsensitive)) << detail.toStdString();
         };
         const auto checkDiagnostics = [&](const OperationFailure &failure) {
             EXPECT_EQ(failure.reason, FailureReason::DensityBuildFailed);
@@ -494,6 +512,8 @@ TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAnd
             EXPECT_EQ(readerError.code, cache::ErrorCode::OpenFailed);
             EXPECT_EQ(readerError.phase, cache::Phase::CacheRead);
             EXPECT_EQ(readerError.operation, cache::Operation::Open);
+            EXPECT_EQ(readerError.deviceCode, QFileDevice::NoError);
+            EXPECT_FALSE(readerError.offset);
             {
                 SCOPED_TRACE("Reader detail");
                 checkDetail(readerError.detail);
@@ -508,7 +528,7 @@ TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAnd
 
         {
             RepeatedResolverFault fault(runner_, sourcePath, scenario.mode);
-            ASSERT_TRUE(begin(build()));
+            ASSERT_TRUE(begin(work()));
             ASSERT_TRUE(awaitReady());
             {
                 SCOPED_TRACE("Ready");
@@ -535,13 +555,38 @@ TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAnd
         }
         expectPreserved(retainedAttempts);
         EXPECT_EQ(digest(retained), retainedDigest);
-        const auto retried = acceptFixture(build());
+        EXPECT_EQ(observeIdentity(), identity);
+        EXPECT_EQ(digest(sourcePath), sourceDigest_);
+        const auto retried = acceptFixture(work());
         ASSERT_FALSE(retried.isEmpty());
+        EXPECT_FALSE(retainedAttempts.contains(attemptName(retried)));
         expectFixtureCounts(retried);
         retainedAttempts.append(attemptName(retried));
         expectPreserved(retainedAttempts);
     }
     expectFixtureCounts(retained);
+}
+
+TEST_F(DensityBuildOperation, SecondResolverFailuresIdentifyDatasetBeforeScanAndAllowRetry)
+{
+    const auto sourceRoot = QFileInfo(project()).canonicalFilePath();
+    ASSERT_FALSE(sourceRoot.isEmpty());
+    expectSecondResolverFailures(sourceRoot);
+}
+
+TEST_F(DensityBuildOperation, SecondResolverFailuresPreserveFullLongPathAndCause)
+{
+    constexpr qsizetype bindingLength = 244;
+    const auto areaRoot = QFileInfo(area_.path()).canonicalFilePath();
+    ASSERT_FALSE(areaRoot.isEmpty());
+    const auto padding = bindingLength - areaRoot.size() - relativePath().size() - 2;
+    ASSERT_GT(padding, 0);
+    const auto sourceRoot = QDir(areaRoot).filePath(QString(padding, QLatin1Char('r')));
+    const auto sourcePath = QDir(sourceRoot).filePath(relativePath());
+    ASSERT_EQ(sourcePath.size(), bindingLength);
+    ASSERT_TRUE(QDir().mkpath(QFileInfo(sourcePath).absolutePath()));
+    ASSERT_TRUE(QFile::copy(cachePath(), sourcePath));
+    expectSecondResolverFailures(sourceRoot);
 }
 
 TEST_F(DensityBuildOperation, RetargetedProjectRootReportsMissingCacheAfterLease)

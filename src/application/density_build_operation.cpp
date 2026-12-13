@@ -243,10 +243,17 @@ OperationWork densityBuildWork(std::shared_ptr<const DatasetLocation> location,
         const auto output = QDir(directory.path()).filePath(QStringLiteral("density.d"));
 
         std::optional<OperationFailure> sourceFailure;
-        const auto rejectSource = [&sourceFailure](OperationFailure failure, cache::ErrorCode code) {
-            const auto detail = failure.densityError->detail;
+        const auto rejectSource = [&sourceFailure](OperationFailure failure, cache::ErrorCode code,
+                                      const QString &path = {}) {
+            auto error = cache::makeError(code, cache::Phase::CacheRead, cache::Operation::Open,
+                                          failure.densityError->detail);
+            if (!path.isEmpty()) {
+                // Add the path after makeError limits the reason.
+                error.detail = QStringLiteral("Cannot resolve Point Cache at %1: %2").arg(path, error.detail);
+                failure.densityError->detail = error.detail;
+            }
             sourceFailure = std::move(failure);
-            return cache::makeError(code, cache::Phase::CacheRead, cache::Operation::Open, detail);
+            return error;
         };
         auto result = density::buildDensityMap({leased.path, expected, snapshot.cell, directory.path(), output, limits},
             {
@@ -259,15 +266,11 @@ OperationWork densityBuildWork(std::shared_ptr<const DatasetLocation> location,
                     // The resolver is a path observation. Verify the actual reader
                     // object before reading its header, while the lease denies writes/deletes.
                     auto repeated = persistence::resolveDatasetPath(leased.root, leased.relative);
-                    if (!repeated) {
-                        auto failure = pathFailure(repeated.error());
-                        failure.densityError->detail = QStringLiteral("Cannot resolve Point Cache at %1: %2")
-                            .arg(leased.path, failure.densityError->detail);
-                        return rejectSource(std::move(failure), cache::ErrorCode::OpenFailed);
-                    }
+                    if (!repeated)
+                        return rejectSource(pathFailure(repeated.error()), cache::ErrorCode::OpenFailed, leased.path);
                     if (!repeated.value().exists)
                         return rejectSource(prepareFailure(BuildErrorCode::MissingCache,
-                            QStringLiteral("Point Cache is missing at %1").arg(leased.path)), cache::ErrorCode::OpenFailed);
+                            QStringLiteral("Point Cache is missing")), cache::ErrorCode::OpenFailed, leased.path);
                     std::uint32_t systemCode = 0;
                     const auto actual = persistence::observeDatasetFileIdentity(opened, &systemCode);
                     if (!actual)
