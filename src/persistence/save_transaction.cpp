@@ -1,12 +1,11 @@
 #include "save_transaction.h"
 #include "cache/cache_file.h"
+#include "save_file_protocol.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QLockFile>
-#include <QSaveFile>
 #include <QStorageInfo>
 #include <QTemporaryFile>
 
@@ -234,9 +233,8 @@ struct SaveTransaction::Impl {
         if (root.isEmpty()) fail(SaveErrorCode::InvalidTarget, "Cannot resolve project directory");
         retainDirectory(root);
         target = QDir(root).filePath(requested.fileName());
-        lock = std::make_unique<QLockFile>(QDir(root).filePath(QStringLiteral(".pc2d-save.lock")));
-        lock->setStaleLockTime(0); // no age-based stealing; Qt still recognizes dead local owners
-        if (!lock->tryLock(0)) fail(SaveErrorCode::Locked, "Project directory is locked by another save");
+        lock = detail::lockSaveDirectory(root);
+        if (!lock) fail(SaveErrorCode::Locked, "Project directory is locked by another save");
         if (input.previous) {
             const auto prior = QFileInfo(input.previous->manifestPath).absolutePath();
             const auto canonicalPrior = QFileInfo(prior).canonicalFilePath();
@@ -294,9 +292,8 @@ struct SaveTransaction::Impl {
         checkTarget();
         QFileDevice *device;
         if (reuse) {
-            manifest = std::make_unique<QSaveFile>(target);
-            manifest->setDirectWriteFallback(false);
-            if (!manifest->open(QIODevice::WriteOnly)) fail(SaveErrorCode::FileIO, "Cannot open atomic manifest staging file");
+            manifest = detail::stageManifestReplacement(target);
+            if (!manifest) fail(SaveErrorCode::FileIO, "Cannot open atomic manifest staging file");
             device = manifest.get();
         } else {
             newManifest = std::make_unique<QTemporaryFile>(root + QStringLiteral("/.save-manifest-XXXXXX"));

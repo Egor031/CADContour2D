@@ -5,6 +5,7 @@
 namespace cadcontour::persistence {
 
 QString pointCacheRelativePath(QUuid storageId, const cache::CacheId &cacheId);
+QString densityRelativePath(QUuid storageId, DensityMapId id);
 Status validateDatasetPath(const QString &relativePath);
 
 struct ResolvedDatasetPath {

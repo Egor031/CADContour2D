@@ -387,10 +387,6 @@ constexpr std::uint64_t densityHeaderBytesV1 = 80;
 constexpr std::uint64_t densityTileSideV1 = 256;
 constexpr std::uint64_t c1GroupSideV2 = 512;
 
-QString densityPath(QUuid storage, DensityMapId id)
-{
-    return QStringLiteral("data/%1/datasets/%2.pc2ddensity").arg(storage.toString(QUuid::WithoutBraces), uuidText(id));
-}
 DensityMapId densityId(const QJsonObject &o)
 {
     return idValue<DensityMapId>(uuid(string(o, "densityMapId"), QStringLiteral("densityMapId")));
@@ -466,7 +462,7 @@ void validate(const ProjectSnapshotV2 &s)
         if (!remaining.remove(key(d.id)))
             fail(ErrorCode::InvalidReference, QStringLiteral("densityMapId"), QStringLiteral("Foreign or duplicate density descriptor"));
         if (auto status = validateDatasetPath(d.relativePath); !status) throw status.error();
-        if (d.relativePath != densityPath(s.project.storageId, d.id))
+        if (d.relativePath != densityRelativePath(s.project.storageId, d.id))
             fail(ErrorCode::InvalidReference, QStringLiteral("path"), QStringLiteral("Dataset path does not match storage/map identities"));
         if (d.formatVersion != densityFormatV1)
             fail(ErrorCode::UnsupportedVersion, QStringLiteral("formatVersion"), QStringLiteral("Unsupported density dataset version"));
@@ -654,7 +650,7 @@ Result<ProjectSnapshotV2> captureDensityCatalog(const ProjectState &state, QUuid
             }
             s.densityMaps.push_back({d.id, source.cacheId, d.grid.cell(), {lo.x, lo.y, hi.x, hi.y},
                                      d.grid.width(), d.grid.height(), d.method, d.tileSide, d.constructionGroupSide});
-            s.densityDatasets.push_back({d.id, densityPath(storageId, d.id), d.formatVersion, std::move(fingerprint), {}});
+            s.densityDatasets.push_back({d.id, densityRelativePath(storageId, d.id), d.formatVersion, std::move(fingerprint), {}});
         }
         validate(s);
         return s;

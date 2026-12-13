@@ -55,6 +55,9 @@ add_library(cadcontour_persistence STATIC
     src/persistence/project_manifest.h src/persistence/project_manifest.cpp
     src/persistence/project_storage.h src/persistence/project_storage.cpp
     src/persistence/save_transaction.h src/persistence/save_transaction.cpp
+    src/persistence/save_transaction_v2.h src/persistence/save_transaction_v2.cpp
+    src/persistence/save_transaction_v2_test_access.h src/persistence/save_file_protocol.h
+    src/persistence/save_datasets_v2.h src/persistence/save_datasets_v2.cpp
     src/persistence/project_open.h src/persistence/project_open.cpp
     src/persistence/project_open_details.h
     src/persistence/project_open_v2.h src/persistence/project_open_v2.cpp

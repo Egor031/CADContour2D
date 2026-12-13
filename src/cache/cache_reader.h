@@ -13,6 +13,12 @@ struct ReadStatistics {
     std::uint32_t traversalFrames = 0;
     bool operator==(const ReadStatistics &) const = default;
 };
+struct ProtectedCacheProbe {
+    CacheMetadata metadata;
+    FileLayout layout;
+    ReadStatistics reads;
+    std::uint64_t workingBytes;
+};
 
 class CacheReaderTestAccess;
 
@@ -34,6 +40,9 @@ public:
     static Result<std::unique_ptr<CacheReader>> openProtected(
         std::unique_ptr<QFile> file, std::uint64_t pathLengthUtf16, ResourceLimits limits,
         CancelCheck cancel = nullptr, void *context = nullptr);
+    // Validate the envelope and root through an already protected, borrowed device.
+    static Result<ProtectedCacheProbe> probeProtected(QFile &file, std::uint64_t pathLengthUtf16,
+        ResourceLimits limits, CancelCheck cancel = nullptr, void *context = nullptr);
     ~CacheReader() = default;
     CacheReader(const CacheReader &) = delete;
     CacheReader &operator=(const CacheReader &) = delete;
@@ -60,7 +69,8 @@ private:
         std::array<IndexEntry, format::indexCapacity> entries;
         std::uint32_t count = 0, next = 0;
     };
-    explicit CacheReader(std::unique_ptr<QFile> file) : file_(std::move(file)) {}
+    explicit CacheReader(std::unique_ptr<QFile> file) : ownedFile_(std::move(file)), file_(ownedFile_.get()) {}
+    explicit CacheReader(QFile &file) : file_(&file) {}
     static Result<std::unique_ptr<CacheReader>> prepare(std::unique_ptr<QFile> file,
         std::uint64_t pathLengthUtf16, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check);
     Status initialize(std::uint64_t pathLengthUtf16, ResourceLimits limits, const OpenCheck &check);
@@ -77,7 +87,8 @@ private:
                                 const Sink &sink, CancelCheck cancel, void *context);
     void begin(Phase phase, CancelCheck cancel, void *context);
 
-    std::unique_ptr<QFile> file_;
+    std::unique_ptr<QFile> ownedFile_;
+    QFile *file_;
     CacheHeader header_;
     FileLayout layout_;
     // More than enough even for a binary hierarchy in the qint64 file range.

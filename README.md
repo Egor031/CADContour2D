@@ -625,6 +625,15 @@ Reader повторно проверяет привязку и читает то
 [Интерфейс, схема и бюджеты](docs/project-manifest-v2-format.md) ·
 [Release-замеры Open](docs/reports/task-06/density-build-benchmark.md#подготовка-open-v2-в-065-t2).
 
+**06.5-T3 — headless Save / Save As v2.** Транзакция сохраняет упорядоченный
+каталог и выбор версии. Обычный Save переиспользует сохранённые datasets, а
+Save As переносит C1 и D с полной проверкой содержимого. Частичная копия
+требует согласия на точный набор пропусков. Протокол worker публикует manifest
+атомарно после permission. В Debug и Release прошли сборка, QML-lint и по 997
+production-сценариев с учётом отдельных прогонов C:/F:.
+[Контракт Save v2](docs/project-manifest-v2-format.md#подготовка-save-v2) ·
+[Release-замеры Save](docs/reports/task-06/density-build-benchmark.md#save--save-as-v2-в-065-t3).
+
 Ниже — исторические итоги экспериментов и принятых задач.
 
 **06.0D/P1 — масштабирование C1: P1 CLOSED WITH LIMITATIONS** (2026-10-27).

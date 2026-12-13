@@ -115,7 +115,7 @@ Status validateProtectedFile(HANDLE handle, const QString &path, std::uint64_t e
     }
     const auto closeDescriptor = qScopeGuard([&] { _close(descriptor); });
     QFile device;
-    if (!device.open(descriptor, QIODevice::ReadOnly, QFileDevice::DontCloseHandle))
+    if (!device.open(descriptor, QIODevice::ReadOnly | QIODevice::Unbuffered, QFileDevice::DontCloseHandle))
         return ioError(device, ErrorCode::OpenFailed, Operation::Open);
     return validateStagedFile(device, expected, validator, context);
 }
@@ -312,7 +312,7 @@ PublishedFile::PublishedFile(std::unique_ptr<QFile> file, QString path, NativeHa
 PublishedFile::~PublishedFile()
 {
     pathGuard_.reset();
-    if (handle_)
+    if (owned_ && handle_)
         removePublishedFile(handle_.get());
 }
 
@@ -324,6 +324,7 @@ PublishedFile &PublishedFile::operator=(PublishedFile &&other) noexcept
         path_ = std::move(other.path_);
         handle_ = std::move(other.handle_);
         pathGuard_ = std::move(other.pathGuard_);
+        owned_ = other.owned_;
     }
     return *this;
 }
@@ -350,7 +351,7 @@ Status PublishedFile::verifyAndProtectPath()
     const auto failure = [this](DWORD code) {
         return makeError(ErrorCode::PublishFailed, Phase::Publication, Operation::Publish,
                          QStringLiteral("Cannot verify the published file (Windows error %1): %2")
-                             .arg(code).arg(path_));
+                             .arg(code).arg(path_), {}, static_cast<int>(code));
     };
     const auto named = CreateFileW(nativePath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
                                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
@@ -370,6 +371,23 @@ Status PublishedFile::verifyAndProtectPath()
     return success();
 }
 
+Status PublishedFile::renameProtectedTo(const QString &path)
+{
+    if (!owned_ || !handle_ || file_ || pathGuard_)
+        return stateError();
+    if (auto result = renameProtectedFile(handle_.get(), path); !result)
+        return result;
+    path_ = path;
+    return success();
+}
+
+void PublishedFile::retainPublished() noexcept
+{
+    owned_ = false;
+    if (pathGuard_)
+        handle_ = std::move(pathGuard_);
+}
+
 QString PublishedFile::releaseToOwner() noexcept
 {
     const auto name = path();
@@ -381,7 +399,7 @@ QString PublishedFile::releaseToOwner() noexcept
 
 std::optional<FileCleanupError> PublishedFile::discard()
 {
-    if (!handle_)
+    if (!owned_ || !handle_)
         return {};
     pathGuard_.reset();
     auto handle = std::move(handle_);
@@ -467,6 +485,16 @@ Status StagedFile::write(Bytes bytes)
     if (auto s = writableState(); !s) return s;
     return remember(file::writeExact(*file_, bytes));
 }
+Status StagedFile::write(Bytes bytes, const Write &write)
+{
+    if (!write) return this->write(bytes);
+    if (auto s = writableState(); !s) return s;
+    if (auto s = checkTransfer(*file_, bytes.size(), true); !s) return remember(std::move(s));
+    const auto size = static_cast<qint64>(bytes.size());
+    if (write(*file_, reinterpret_cast<const char *>(bytes.data()), size) != size)
+        return remember(ioError(*file_, ErrorCode::WriteFailed, Operation::Write, position(*file_)));
+    return success();
+}
 Status StagedFile::read(MutableBytes bytes)
 {
     if (auto s = writableState(); !s) return s;
@@ -519,6 +547,19 @@ Result<PublishedFile> StagedFile::publish(std::uint64_t expected, ContextValidat
 
 Result<PublishedFile> StagedFile::publishProtected(std::uint64_t expected, ContextValidator validator, void *context)
 {
+    auto file = sealProtected(expected, validator, context);
+    if (!file) return file;
+    // Keep ownership in this StagedFile on error. Existing callers can report
+    // an explicit cleanup failure via discard().
+    if (auto s = file.value().renameProtectedTo(finalPath_); !s) {
+        retained_.emplace(std::move(file.value()));
+        return failPublication(s.error());
+    }
+    return file;
+}
+
+Result<PublishedFile> StagedFile::sealProtected(std::uint64_t expected, ContextValidator validator, void *context)
+{
     if (auto s = beginPublication(expected, validator); !s) return s.error();
     const auto stagedPath = file_->fileName();
     auto identity = retainStagedFile(*file_);
@@ -534,9 +575,6 @@ Result<PublishedFile> StagedFile::publishProtected(std::uint64_t expected, Conte
     if (auto s = retained_->protectContents(); !s) return failPublication(s.error());
     if (auto s = validateProtectedFile(retained_->handle_.get(), stagedPath, expected, validator, context); !s)
         return failPublication(s.error());
-    if (auto s = renameProtectedFile(retained_->handle_.get(), finalPath_); !s)
-        return failPublication(s.error());
-    retained_->path_ = finalPath_;
     return std::move(*retained_);
 }
 

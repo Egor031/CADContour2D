@@ -508,8 +508,12 @@ Structured error различает снимок, отмену, ресурс, п
 - **Зависимости:** 06.4 и задача 05.
 - **Реализовано в 06.5-T1:** [headless codec manifest v2](project-manifest-v2-format.md)
   с упорядоченным каталогом, активным ID, логической provenance, ссылками и
-  отпечатками D. Метаданные проверяются без доступа к datasets. Рабочие
-  Save/Open/Autosave/Recovery используют v1 до согласованного подключения v2.
+  отпечатками D. Метаданные проверяются без доступа к datasets.
+- **Реализовано в 06.5-T2/T3:** headless Open проверяет Point Cache и D независимо.
+  [Save/Save As v2](project-manifest-v2-format.md#подготовка-save-v2) переносит
+  недостающие immutable datasets, проверяет их содержимое, согласует точный набор
+  пропусков и публикует manifest по worker-протоколу permission/receipt.
+  Рабочие Save/Open/Autosave/Recovery используют v1 до подключения в 06.5-T5.
 - **Завершение:** round-trip всех версий и active choice без rasterization;
   атомарная публикация и failure/cancel сохраняют прежний save, поздние правки
   и recovery. Missing Point Cache не блокирует готовые карты, ROI и обычный Save

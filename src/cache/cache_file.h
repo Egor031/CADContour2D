@@ -6,6 +6,7 @@
 #include <QIODevice>
 #include <QTemporaryFile>
 
+#include <functional>
 #include <memory>
 
 namespace cadcontour::cache {
@@ -63,6 +64,13 @@ public:
     // One successful call per owned file. Verify that the name still refers to this file
     // and deny new write and delete access while allowing reads until transfer or cleanup.
     Status verifyAndProtectPath();
+    // A validated staged object can be published later (for example after
+    // checking all datasets in a Save As). Renames without replacing a target.
+    Status renameProtectedTo(const QString &path);
+    // Relinquish cleanup after rename without dropping the read lease. Once the
+    // stronger final guard exists, it replaces the original read handle.
+    void retainPublished() noexcept;
+    void *readHandle() const noexcept { return pathGuard_ ? pathGuard_.get() : handle_.get(); }
     // Caller becomes responsible for the persistent file. No deletion on destruction.
     QString releaseToOwner() noexcept;
     // Remove the owned file by its native handle, even if it has been renamed.
@@ -80,6 +88,7 @@ private:
     QString path_;
     NativeHandle handle_;
     NativeHandle pathGuard_;
+    bool owned_ = true;
 };
 
 class StagedFile {
@@ -95,6 +104,8 @@ public:
     QString temporaryPath() const;
     void *nativeHandle() const;
     Status write(Bytes bytes);
+    using Write = std::function<qint64(QIODevice &, const char *, qint64)>;
+    Status write(Bytes bytes, const Write &write);
     Status read(MutableBytes bytes);
     Status seek(std::uint64_t offset);
     Result<std::uint64_t> size();
@@ -106,6 +117,9 @@ public:
     Result<PublishedFile> publish(std::uint64_t expectedSize, ContextValidator validator, void *context);
     // Validate the same file object with writes denied, then keep it protected across rename.
     Result<PublishedFile> publishProtected(std::uint64_t expectedSize, ContextValidator validator, void *context);
+    // End the write, protect and validate the temporary object, keeping its
+    // cleanup owner and read guard without publishing a final name.
+    Result<PublishedFile> sealProtected(std::uint64_t expectedSize, ContextValidator validator, void *context);
     const std::optional<Error> &firstError() const noexcept { return firstError_; }
     // Terminal explicit cleanup with the same ownership contract as PublishedFile.
     std::optional<FileCleanupError> discard();

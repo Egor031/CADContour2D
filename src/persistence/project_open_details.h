@@ -2,9 +2,16 @@
 
 #include "project_open.h"
 
+class QFile;
+
 namespace cadcontour::persistence::detail {
 
 ImportedDataset bindPointCache(const ProjectSnapshot &snapshot, const QString &directory);
 bool pointCacheMetadataMatches(const cache::CacheMetadata &a, const cache::CacheMetadata &b);
+Result<QString> finalPath(void *handle);
+Result<QString> canonicalDirectory(const QString &path);
+Result<std::unique_ptr<QFile>> openLeasedFile(const QString &path);
+Result<DatasetFileIdentity> verifyBinding(void *handle, const QString &root,
+    const QString &relative, const QString &expectedAbsolute, QString *canonicalPath = nullptr);
 
 } // namespace cadcontour::persistence::detail

@@ -47,6 +47,10 @@ Error missingPath()
     return filesystemError(QStringLiteral("Dataset is missing"), ERROR_FILE_NOT_FOUND, QStringLiteral("path"));
 }
 
+} // namespace
+
+namespace detail {
+
 Result<QString> finalPath(HANDLE handle)
 {
     constexpr DWORD flags = FILE_NAME_NORMALIZED | VOLUME_NAME_DOS;
@@ -112,7 +116,7 @@ Result<std::unique_ptr<QFile>> openLeasedFile(const QString &path)
 }
 
 Result<DatasetFileIdentity> verifyBinding(HANDLE handle, const QString &root,
-    const QString &relative, const QString &expectedAbsolute, QString *canonicalPath = nullptr)
+    const QString &relative, const QString &expectedAbsolute, QString *canonicalPath)
 {
     const auto identity = observeDatasetFileIdentity(handle);
     if (!identity) return identity.error();
@@ -149,6 +153,14 @@ Result<DatasetFileIdentity> verifyBinding(HANDLE handle, const QString &root,
     if (canonicalPath) *canonicalPath = std::move(path.value());
     return identity.value();
 }
+
+} // namespace detail
+
+namespace {
+
+using detail::canonicalDirectory;
+using detail::openLeasedFile;
+using detail::verifyBinding;
 
 DensityReaderOpen unavailable(DensityReaderOpen outcome, Error error)
 {

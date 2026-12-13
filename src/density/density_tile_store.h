@@ -130,6 +130,12 @@ public:
     static Result<std::unique_ptr<TileReader>> openProtected(
         std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel = {},
         IoMetrics *openMetrics = nullptr);
+    // Validate a caller-protected object without reopening its name. The
+    // aggregate budget covers index and codec buffers that overlap in time.
+    static Status validateContents(QIODevice &device, std::uint64_t size,
+        TileDimensions dimensions, const DensityFileFingerprint &fingerprint,
+        TileBudgets budgets, std::uint64_t workingBytes, bool readPayloads, const Cancel &cancel,
+        IoMetrics &metrics, std::uint64_t &decodedKeys);
     ~TileReader();
 
     TileDimensions dimensions() const noexcept;
@@ -143,6 +149,9 @@ public:
 private:
     static Result<std::unique_ptr<TileReader>> openFile(
         std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel, IoMetrics &metrics);
+    static Result<std::unique_ptr<TileReader>> openDevice(QIODevice &device, std::uint64_t size,
+        TileBudgets budgets, const Cancel &cancel, IoMetrics &metrics);
+    Result<TileCounts> read(TileKey key, std::optional<std::size_t> ordinal, const Cancel &cancel);
     struct Impl;
     explicit TileReader(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

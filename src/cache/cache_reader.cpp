@@ -79,6 +79,19 @@ Result<std::unique_ptr<CacheReader>> CacheReader::openProtected(
     return prepare(std::move(file), pathLengthUtf16, limits, cancel, context, {});
 }
 
+Result<ProtectedCacheProbe> CacheReader::probeProtected(QFile &file, std::uint64_t pathLengthUtf16,
+    ResourceLimits limits, CancelCheck cancel, void *context)
+try {
+    if (file.openMode() != (QIODevice::ReadOnly | QIODevice::Unbuffered))
+        return makeError(ErrorCode::InvalidInput, Phase::CacheRead, Operation::Open,
+                         QStringLiteral("Expected an open read-only unbuffered cache device"));
+    CacheReader reader(file);
+    reader.cancel_ = cancel;
+    reader.cancelContext_ = context;
+    if (auto result = reader.initialize(pathLengthUtf16, limits, {}); !result) return result.error();
+    return ProtectedCacheProbe{reader.metadata(), reader.layout(), reader.statistics(), reader.reserve_};
+} catch (const std::bad_alloc &) { return resource(Phase::CacheRead); }
+
 Result<std::unique_ptr<CacheReader>> CacheReader::prepare(std::unique_ptr<QFile> file,
     std::uint64_t pathLengthUtf16, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
 {

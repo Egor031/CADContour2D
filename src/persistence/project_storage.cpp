@@ -43,6 +43,13 @@ QString pointCacheRelativePath(QUuid storageId, const cache::CacheId &cacheId)
         + QStringLiteral("/datasets/") + cacheUuid(cacheId) + QStringLiteral(".pc2dcache");
 }
 
+QString densityRelativePath(QUuid storageId, DensityMapId id)
+{
+    const auto uuid = QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), id.bytes.size()));
+    return QStringLiteral("data/%1/datasets/%2.pc2ddensity")
+        .arg(storageId.toString(QUuid::WithoutBraces), uuid.toString(QUuid::WithoutBraces));
+}
+
 Status validateDatasetPath(const QString &path)
 {
     if (path.isEmpty() || path.startsWith(u'/') || path.contains(u'\\') || path.contains(u':'))

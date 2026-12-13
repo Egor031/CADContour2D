@@ -2,9 +2,11 @@
 #include "density/density_build.h"
 #include "persistence/project_open_v2.h"
 #include "persistence/project_storage.h"
+#include "persistence/save_transaction_v2.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
@@ -39,7 +41,6 @@ using Clock = std::chrono::steady_clock;
 using U64 = std::uint64_t;
 
 constexpr U64 MiB = 1024 * 1024;
-constexpr U64 pointCount = 262144;
 constexpr cache::ResourceLimits prepareLimits{64 * MiB, 96 * MiB, 8};
 constexpr BuildLimits limits{
     .memoryBytes = 48 * MiB,
@@ -59,6 +60,8 @@ constexpr TileBudgets tileBudgets{limits.writerIndexBytes, limits.writerCodecByt
 constexpr cache::ResourceLimits readLimits{limits.readerBytes, 0, 1};
 constexpr persistence::OpenV2Limits openLimits{{MiB, 4096, 32}, {limits.readerBytes, 0, 2},
     {limits.writerIndexBytes, 0, limits.outputBytes}, 0};
+constexpr persistence::SaveV2Limits saveLimits{
+    {{MiB, 4096, 32}, {limits.readerBytes, 0, 16}, tileBudgets, 0}, 16 * MiB, 96 * MiB, 32};
 
 void require(bool condition, const char *reason)
 {
@@ -106,10 +109,13 @@ struct Profile {
     }
 
     U64 storedTiles() const { return tilesPerAxis * tilesPerAxis; }
+    U64 pointCount() const { return storedTiles() * samplesPerTileAxis * samplesPerTileAxis; }
 };
 
 Profile profileFor(const QString &name)
 {
+    if (name == QStringLiteral("oracle"))
+        return {name, 513, 2, 1, 513};
     if (name == QStringLiteral("sparse-small"))
         return {name, 16383, 2, 256, 16383 - 255};
     if (name == QStringLiteral("sparse-large"))
@@ -135,7 +141,7 @@ cache::CacheMetadata expectedMetadata(const Profile &profile, const QDir &direct
     require(idFile.open(QIODevice::ReadOnly), "cannot open prepared cache identity");
     auto id = idFile.read(17);
     require(id.size() == 16, "invalid prepared cache identity");
-    cache::CacheMetadata metadata{{}, pointCount,
+    cache::CacheMetadata metadata{{}, profile.pointCount(),
         {0, 0, static_cast<double>(profile.extent), static_cast<double>(profile.extent)}, false};
     for (std::size_t i = 0; i < metadata.id.bytes.size(); ++i)
         metadata.id.bytes[i] = static_cast<std::byte>(id.at(static_cast<qsizetype>(i)));
@@ -166,7 +172,7 @@ QJsonObject prepare(const Profile &profile, const QDir &directory)
     const auto &metadata = pending.metadata();
     const auto &bounds = metadata.bounds;
     const auto expectedMaximum = static_cast<double>(profile.extent);
-    require(metadata.pointCount == pointCount && !metadata.hasNonZeroZ && bounds.minX == 0
+    require(metadata.pointCount == profile.pointCount() && !metadata.hasNonZeroZ && bounds.minX == 0
             && bounds.minY == 0 && bounds.maxX == expectedMaximum && bounds.maxY == expectedMaximum,
             "cache preparation wrote a different workload");
     QFile idFile(idPath(profile, directory));
@@ -230,7 +236,7 @@ void verify(const Profile &profile, const CountsTemplates &expected, const QStri
     }
     const TileKey missing{1, 1};
     const auto empty = take(reader->read(missing));
-    require(total == pointCount && empty.shape == profile.shape(missing)
+    require(total == profile.pointCount() && empty.shape == profile.shape(missing)
             && std::ranges::all_of(empty.counts, [](U64 count) { return count == 0; }),
             "wrong total count or missing tile");
 }
@@ -305,8 +311,8 @@ QJsonObject readOnly(const Profile &profile, const QDir &directory)
     const auto finished = Clock::now();
     QJsonObject report;
     addTiming(report, finished - start, cpu);
-    require(reader->metadata().pointCount == pointCount && measuredRecords == pointCount
-            && scan.returnedRecords == pointCount && scan.indexPages == 0
+    require(reader->metadata().pointCount == profile.pointCount() && measuredRecords == profile.pointCount()
+            && scan.returnedRecords == profile.pointCount() && scan.indexPages == 0
             && scan.pointPages == reader->layout().pointPages, "control scan differed from a full sequential scan");
     report["openMs"] = ms(opened - start);
     report["scanMs"] = ms(finished - opened);
@@ -362,6 +368,7 @@ QJsonObject build(const Profile &profile, const QDir &directory, const QString &
             + std::to_string(static_cast<int>(error.code)) + ": " + error.detail.toStdString());
     }
     const auto &m = product->metrics;
+    const auto pointCount = profile.pointCount();
     require(product->cacheId == request.expected.id && product->pointCount == pointCount
             && m.acceptedRecords == pointCount && m.replayedRecords == pointCount
             && m.scan.returnedRecords == pointCount && m.scan.indexPages == 0
@@ -454,7 +461,7 @@ QJsonObject openProjects(const Profile &profile, const QDir &directory, const QD
     base.projectId = domainId<cadcontour::ProjectId>(QUuid::createUuid());
     base.storageId = QUuid::createUuid();
     base.snapshotId = QUuid::createUuid();
-    base.source = {project.filePath(QStringLiteral("source.xyz")), pointCount * 8, pointCount};
+    base.source = {project.filePath(QStringLiteral("source.xyz")), profile.pointCount() * 8, profile.pointCount()};
     base.pointCacheId = metadata.id;
     const auto cacheSlot = persistence::pointCacheRelativePath(base.storageId, metadata.id);
     base.datasets.push_back({cacheSlot, metadata});
@@ -511,6 +518,214 @@ QJsonObject openProjects(const Profile &profile, const QDir &directory, const QD
     return report;
 }
 
+using persistence::SaveTransactionV2;
+using persistence::SaveInputV2;
+using persistence::SavedProjectV2;
+
+QJsonObject saveIo(const persistence::SaveV2DatasetMetrics &metrics)
+{
+    return {{"probeReadBytes", static_cast<qint64>(metrics.probeReadBytes)},
+        {"copyReadBytes", static_cast<qint64>(metrics.copyReadBytes)},
+        {"copyWriteBytes", static_cast<qint64>(metrics.copyWriteBytes)},
+        {"verifyReadBytes", static_cast<qint64>(metrics.verifyReadBytes)},
+        {"pointPages", static_cast<qint64>(metrics.pointPages)},
+        {"decodedKeys", static_cast<qint64>(metrics.decodedKeys)},
+        {"copies", static_cast<qint64>(metrics.copies)}};
+}
+
+struct MeasuredSave {
+    std::shared_ptr<const SavedProjectV2> saved;
+    QJsonObject report;
+};
+
+MeasuredSave measureSave(SaveInputV2 input, U64 cacheCopies, U64 densityCopies, U64 tilesPerMap)
+{
+    const auto cpu = processCpu();
+    const auto start = Clock::now();
+    auto ready = SaveTransactionV2::prepare(std::move(input));
+    const auto preparedAt = Clock::now();
+    if (const auto *error = std::get_if<persistence::SaveErrorV2>(&ready))
+        throw std::runtime_error(std::string("Save v2 prepare: ") + error->error.detail.data());
+    auto *transaction = std::get_if<std::unique_ptr<SaveTransactionV2>>(&ready);
+    require(transaction && *transaction, "Save v2 unexpectedly asked for partial transfer consent");
+    const auto receipt = (*transaction)->commit(true);
+    transaction->reset();
+    const auto finished = Clock::now();
+    if (receipt.error)
+        throw std::runtime_error(std::string("Save v2 commit: ") + receipt.error->error.detail.data());
+    require(receipt.publication == persistence::SavePublication::Persisted && receipt.evidence
+        && !receipt.cleanupWarning, "Save v2 did not publish the benchmark snapshot");
+    const auto &m = receipt.metrics;
+    require(m.pointCache.copies == cacheCopies && m.density.copies == densityCopies
+        && m.density.decodedKeys == densityCopies * tilesPerMap, "Save v2 copied or decoded the wrong datasets");
+    require((cacheCopies != 0 || (m.pointCache.copyWriteBytes == 0 && m.pointCache.pointPages == 0))
+        && (densityCopies != 0 || (m.density.copyWriteBytes == 0 && m.density.verifyReadBytes == 0)),
+        "Metadata Save unexpectedly wrote datasets or validated payloads");
+    require(m.pointCache.copyReadBytes == m.pointCache.copyWriteBytes
+        && m.density.copyReadBytes == m.density.copyWriteBytes, "Save v2 copy read/write bytes differ");
+    QJsonObject report{{"prepareMs", ms(preparedAt - start)}, {"commitMs", ms(finished - preparedAt)},
+        {"pointCache", saveIo(m.pointCache)}, {"density", saveIo(m.density)},
+        {"manifestReadBytes", static_cast<qint64>(m.manifestReadBytes)},
+        {"manifestWriteBytes", static_cast<qint64>(m.manifestWriteBytes)},
+        {"manifestSha256", QString::fromLatin1(receipt.evidence->manifestDigest.toHex())},
+        {"peakWorkingBytes", static_cast<qint64>(m.peakWorkingBytes)},
+        {"peakOpenFiles", static_cast<qint64>(m.peakOpenFiles)},
+        {"boundaryComparisons", static_cast<qint64>(m.boundaryComparisons)}};
+    addTiming(report, finished - start, cpu);
+    return {receipt.evidence, report};
+}
+
+QJsonObject measureLegacy(const QString &path, const SaveInputV2 &input)
+{
+    persistence::SaveInput legacy{input.snapshot.project, input.pointCache, path, {}, false, openLimits.manifest};
+    legacy.snapshot.storageId = QUuid::createUuid();
+    legacy.snapshot.snapshotId = QUuid::createUuid();
+    QJsonObject series;
+    for (const auto *phase : {"first", "repeat"}) {
+        U64 copyBytes = 0;
+        const auto cpu = processCpu();
+        const auto start = Clock::now();
+        auto ready = persistence::SaveTransaction::prepare(legacy, {{}, [&](U64 bytes, U64) { copyBytes = bytes; }});
+        if (!ready) {
+            const auto &error = ready.error();
+            throw std::runtime_error("Save v1 prepare phase " + std::to_string(static_cast<int>(error.phase))
+                + ": " + error.detail.data());
+        }
+        const auto receipt = ready.value()->commit();
+        auto saved = ready.value()->prepared();
+        ready.value().reset();
+        const auto finished = Clock::now();
+        require(receipt.publication == persistence::SavePublication::Persisted && saved
+            && !receipt.cleanupWarning, "Save v1 did not publish the benchmark snapshot");
+        require((copyBytes == 0) == static_cast<bool>(legacy.previous), "Save v1 copied the unexpected dataset set");
+        QJsonObject measure{{"copyBytes", static_cast<qint64>(copyBytes)},
+            {"manifestWriteBytes", QFileInfo(path).size()},
+            {"manifestSha256", QString::fromLatin1(saved->manifestDigest.toHex())}};
+        addTiming(measure, finished - start, cpu);
+        series[QString::fromLatin1(phase)] = measure;
+        legacy.previous = std::move(saved);
+        legacy.dataset = legacy.previous->content;
+        legacy.snapshot.projectId = legacy.previous->snapshot.projectId;
+        legacy.snapshot.snapshotId = QUuid::createUuid();
+        legacy.snapshot.cell = 0.875;
+    }
+    return series;
+}
+
+QByteArray fileHash(const QString &path)
+{
+    QFile file(path);
+    QCryptographicHash sha(QCryptographicHash::Sha256);
+    require(file.open(QIODevice::ReadOnly) && sha.addData(&file), "cannot hash benchmark dataset");
+    return sha.result().toHex();
+}
+
+SaveInputV2 saveFixture(const Profile &profile, const QDir &directory, const QDir &sources)
+{
+    const auto metadata = expectedMetadata(profile, directory);
+    SaveInputV2 input;
+    input.contextId = QUuid::createUuid();
+    input.limits = saveLimits;
+    auto &project = input.snapshot.project;
+    project.projectId = domainId<cadcontour::ProjectId>(QUuid::createUuid());
+    project.storageId = QUuid::createUuid();
+    project.snapshotId = QUuid::createUuid();
+    project.cell = 0.625;
+    project.source = {sources.filePath(QStringLiteral("absent-source.xyz")), profile.pointCount() * 8,
+        profile.pointCount()};
+    project.pointCacheId = metadata.id;
+    project.datasets.push_back({persistence::pointCacheRelativePath(project.storageId, metadata.id), metadata});
+    const auto physicalCache = cachePath(profile, directory);
+    input.pointCache = {metadata.id,
+        std::make_shared<const cadcontour::DatasetLocation>(cadcontour::DatasetLocation{
+            "benchmark", directory.absolutePath().toStdWString(), QFileInfo(physicalCache).fileName().toStdWString()}),
+        project.source.path.toStdWString(), project.source.bytes, project.source.lines, metadata.pointCount,
+        {metadata.bounds.minX, metadata.bounds.minY}, {metadata.bounds.maxX, metadata.bounds.maxY}, metadata.hasNonZeroZ};
+    for (int ordinal = 0; ordinal < 3; ++ordinal) {
+        const auto uuid = QUuid::createUuid();
+        const auto id = domainId<cadcontour::DensityMapId>(uuid);
+        const auto name = uuid.toString(QUuid::WithoutBraces) + QStringLiteral(".pc2ddensity");
+        auto result = buildDensityMap({physicalCache, metadata, 1, sources.absolutePath(), sources.filePath(name), limits});
+        if (const auto *failure = std::get_if<BuildError>(&result))
+            throw std::runtime_error(failure->detail.toStdString());
+        auto &built = std::get<BuildProduct>(result);
+        const auto &fingerprint = built.fingerprint;
+        const QByteArray hash(reinterpret_cast<const char *>(fingerprint.envelopeSha256.data()),
+            static_cast<qsizetype>(fingerprint.envelopeSha256.size()));
+        input.snapshot.densityMaps.push_back({id, metadata.id, 1, metadata.bounds, built.grid.width(),
+            built.grid.height(), cadcontour::DensityBuildMethod::C1, tileSide, constructionGroupSide});
+        input.snapshot.densityDatasets.push_back({id, QFileInfo(project.datasets.front().relativePath).path() + u'/' + name,
+            tileFormatVersion, {fingerprint.fileSize, hash}, {}});
+        input.density.push_back({id, {sources.absolutePath(), name, tileFormatVersion, tileSide,
+            {built.grid.width(), built.grid.height()}, fingerprint}, {}});
+        built.file.releaseToOwner();
+    }
+    input.snapshot.activeDensityMapId = input.snapshot.densityMaps.at(1).id;
+    return input;
+}
+
+QJsonObject saveProjects(const Profile &profile, const QDir &directory, const QDir &work)
+{
+    const auto all = saveFixture(profile, directory, work);
+    QJsonArray trials;
+    for (int index = 0; index < 4; ++index) {
+        QTemporaryDir trial(work.filePath(QStringLiteral("trial-XXXXXX")));
+        require(trial.isValid(), "cannot create unique Save trial directory");
+        auto input = all;
+        input.targetPath = trial.filePath(QStringLiteral("v2/project.pc2dproj"));
+        input.density.pop_back();
+        input.snapshot.densityMaps.pop_back();
+        input.snapshot.densityDatasets.pop_back();
+        const auto legacy = measureLegacy(trial.filePath(QStringLiteral("v1/project.pc2dproj")), input);
+        const auto first = measureSave(input, 1, 2, profile.storedTiles());
+        const auto useSavedBindings = [&](const MeasuredSave &measured) {
+            input.previous = measured.saved;
+            input.pointCache = measured.saved->pointCache;
+            input.pointCacheIdentity = measured.saved->pointCacheIdentity;
+            input.density = measured.saved->density;
+            input.snapshot = measured.saved->snapshot;
+        };
+        useSavedBindings(first);
+        input.snapshot.project.cell = 0.875;
+        const auto repeat = measureSave(input, 0, 0, profile.storedTiles());
+        useSavedBindings(repeat);
+        input.density.push_back(all.density.back());
+        input.snapshot.densityMaps.push_back(all.snapshot.densityMaps.back());
+        auto descriptor = all.snapshot.densityDatasets.back();
+        descriptor.relativePath = QFileInfo(input.snapshot.project.datasets.front().relativePath).path()
+            + u'/' + QFileInfo(descriptor.relativePath).fileName();
+        input.snapshot.densityDatasets.push_back(std::move(descriptor));
+        const auto append = measureSave(input, 0, 1, profile.storedTiles());
+        useSavedBindings(append);
+        input.saveAs = true;
+        input.targetPath = trial.filePath(QStringLiteral("copy/project.pc2dproj"));
+        const auto copied = measureSave(input, 1, 3, profile.storedTiles());
+
+        const auto loaded = take(persistence::loadProjectV2(copied.saved->manifestPath, openLimits));
+        require(loaded.snapshot.project.cell == 0.875 && loaded.snapshot.project.projectId == all.snapshot.project.projectId
+            && loaded.snapshot.activeDensityMapId == all.snapshot.activeDensityMapId && loaded.densityMaps.size() == 3,
+            "Save As lost benchmark catalog metadata or selection");
+        const auto cacheDigest = fileHash(cachePath(profile, directory));
+        require(cacheDigest == fileHash(QString::fromStdWString(loaded.pointCache.cachePath().wstring())),
+            "Save As changed raw Point Cache bytes");
+        QJsonArray densityDigests;
+        for (std::size_t map = 0; map < loaded.densityMaps.size(); ++map) {
+            const auto &entry = loaded.densityMaps[map];
+            require(entry.id == all.density[map].id, "Save As changed the order of Density Map IDs");
+            const auto path = QDir(entry.binding.root).filePath(entry.binding.relativePath);
+            const auto digest = fileHash(path);
+            require(digest == fileHash(work.filePath(all.density[map].binding.relativePath)),
+                "Save As changed raw D bytes");
+            verify(profile, prepareCounts(profile), path);
+            densityDigests.append(QString::fromLatin1(digest));
+        }
+        trials.append(QJsonObject{{"legacy", legacy}, {"first", first.report}, {"repeat", repeat.report},
+            {"append", append.report}, {"saveAs", copied.report},
+            {"cacheSha256", QString::fromLatin1(cacheDigest)}, {"densitySha256", densityDigests}});
+    }
+    return {{"trials", trials}};
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -518,8 +733,8 @@ int main(int argc, char **argv)
     const QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     if (args.size() != 4 || !QFileInfo(args[3]).isDir()) {
-        std::cerr << "Usage: density_build_benchmark <prepare|build|read|write|open> "
-                     "<sparse-small|sparse-large|many> <existing-work-directory>\n";
+        std::cerr << "Usage: density_build_benchmark <prepare|build|read|write|open|save> "
+                     "<oracle|sparse-small|sparse-large|many> <existing-work-directory>\n";
         return 2;
     }
     try {
@@ -540,6 +755,8 @@ int main(int argc, char **argv)
                 report = writeOnly(profile, run.filePath(QStringLiteral("counts.dct")));
             } else if (mode == QStringLiteral("open")) {
                 report = openProjects(profile, directory, QDir(run.path()));
+            } else if (mode == QStringLiteral("save")) {
+                report = saveProjects(profile, directory, QDir(run.path()));
             } else {
                 throw std::runtime_error("unknown benchmark mode");
             }
@@ -547,7 +764,7 @@ int main(int argc, char **argv)
         report["mode"] = mode;
         report["profile"] = profile.name;
         report["extent"] = static_cast<qint64>(profile.extent);
-        report["points"] = static_cast<qint64>(pointCount);
+        report["points"] = static_cast<qint64>(profile.pointCount());
         report["msvcFullVersion"] = _MSC_FULL_VER;
         report["qtVersion"] = QString::fromLatin1(qVersion());
         std::cout << QJsonDocument(report).toJson(QJsonDocument::Compact).constData();
