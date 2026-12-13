@@ -69,6 +69,11 @@ QByteArray digest(const QString &path)
     return hash.result();
 }
 
+QString mapPath(const DensityMapEntry &entry)
+{
+    return QString::fromStdWString(entry.description->path.native());
+}
+
 void expectFixtureCounts(const QString &path)
 {
     auto opened = TileReader::open(path, readBudgets);
@@ -100,6 +105,7 @@ protected:
     QString manifest = area.filePath(QStringLiteral("saved/project.pc2dproj"));
     ProjectController controller{root};
     QByteArray cacheHash;
+    std::shared_ptr<const DensityMapDescription> firstDescription;
     QString firstMap;
     QByteArray firstMapHash;
 
@@ -135,7 +141,10 @@ protected:
     {
         ASSERT_NO_FATAL_FAILURE(importInitial());
         ASSERT_NO_FATAL_FAILURE(accept());
-        firstMap = controller.densityMaps().front().path;
+        const auto &entry = controller.densityMaps().front();
+        firstDescription = entry.description;
+        firstMap = mapPath(entry);
+        ASSERT_FALSE(firstDescription->id.isNull());
         firstMapHash = digest(firstMap);
         ASSERT_EQ(firstMapHash.size(), 32);
         expectFixtureCounts(firstMap);
@@ -149,15 +158,21 @@ protected:
         EXPECT_EQ(controller.operation().kind, OperationKind::BuildDensity);
         EXPECT_EQ(controller.operation().status, OperationStatus::Succeeded);
         EXPECT_EQ(controller.operation().decision, PublicationDecision::Accept);
+        EXPECT_FALSE(runner().busy());
         ASSERT_EQ(controller.densityMaps().size(), count + 1);
-        EXPECT_NE(controller.densityMaps().back().path, firstMap);
+        const auto &entry = controller.densityMaps().back();
+        ASSERT_TRUE(entry.description);
+        EXPECT_NE(mapPath(entry), firstMap);
+        if (firstDescription) EXPECT_NE(entry.description->id, firstDescription->id);
     }
 
     void preserved() const
     {
         EXPECT_EQ(digest(cachePath()), cacheHash);
         ASSERT_EQ(controller.densityMaps().size(), 1u);
-        EXPECT_EQ(controller.densityMaps().front().path, firstMap);
+        const auto &entry = controller.densityMaps().front();
+        ASSERT_EQ(entry.description, firstDescription);
+        EXPECT_EQ(mapPath(entry), firstMap);
         EXPECT_EQ(digest(firstMap), firstMapHash);
         EXPECT_EQ(attempts(), QStringList{QFileInfo(firstMap).dir().dirName()});
         expectFixtureCounts(firstMap);
@@ -179,6 +194,7 @@ protected:
     void discarded(const DensityReadyProduct &product, OperationStatus status)
     {
         ASSERT_TRUE(finish(controller));
+        EXPECT_FALSE(runner().busy());
         EXPECT_EQ(controller.operation().status, status);
         EXPECT_EQ(controller.operation().decision, PublicationDecision::Discard);
         EXPECT_FALSE(QFileInfo::exists(product.path));
@@ -237,7 +253,7 @@ TEST_F(DensityControllerLifecycle, UserBuildPreemptsPendingAutosaveAndRetriesAft
     EXPECT_FALSE(controller.recoveryRecord());
     EXPECT_TRUE(attempts().isEmpty());
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, ResourceAndSourceSharingFailuresPreservePriorMapAndHistory)
@@ -281,7 +297,7 @@ TEST_F(DensityControllerLifecycle, ResourceAndSourceSharingFailuresPreservePrior
     EXPECT_EQ(controller.project()->cell(), 1);
     EXPECT_TRUE(controller.canRedo());
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
     EXPECT_TRUE(controller.canRedo());
 }
 
@@ -324,7 +340,7 @@ TEST_F(DensityControllerLifecycle, ReaderScanErrorKeepsStructuredCauseAndAllowsE
     ASSERT_TRUE(changeByte(original));
     preserved();
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, InternallyValidForeignCacheAndBuildProfileCannotPassOwnerGate)
@@ -370,7 +386,7 @@ TEST_F(DensityControllerLifecycle, InternallyValidForeignCacheAndBuildProfileCan
         preserved();
     }
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, RunnerRejectsMixedProductAndControllerRejectsFalliblePreparation)
@@ -405,12 +421,19 @@ TEST_F(DensityControllerLifecycle, RunnerRejectsMixedProductAndControllerRejects
     EXPECT_TRUE(controller.canRedo());
     preserved();
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, DirectoryCleanupDiagnosticsPreserveGateFailureCancelledAndDiscarded)
 {
     ASSERT_NO_FATAL_FAILURE(buildFirst());
+    ASSERT_EQ(controller.setCell(2).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+    const auto stamp = controller.project()->operationStamp();
+    int observations = 0;
+    QObject observer;
+    QObject::connect(&controller, &ProjectController::stateChanged, &observer,
+                     [&] { ++observations; });
     for (const auto status : {OperationStatus::Failed, OperationStatus::Cancelled, OperationStatus::Discarded}) {
         SCOPED_TRACE(static_cast<int>(status));
         std::optional<DensityReadyProduct> ready;
@@ -427,8 +450,14 @@ TEST_F(DensityControllerLifecycle, DirectoryCleanupDiagnosticsPreserveGateFailur
             RecoveryTestAccess::epoch(controller);
         }
         ASSERT_TRUE(finish(controller));
+        EXPECT_FALSE(runner().busy());
         EXPECT_EQ(controller.operation().status, status);
         EXPECT_EQ(controller.operation().decision, PublicationDecision::Discard);
+        EXPECT_EQ(observations, 0);
+        EXPECT_EQ(controller.project()->operationStamp(), stamp);
+        EXPECT_EQ(controller.project()->cell(), 1);
+        EXPECT_FALSE(controller.canUndo());
+        EXPECT_TRUE(controller.canRedo());
         if (status == OperationStatus::Failed) {
             ASSERT_TRUE(controller.operation().failure);
             EXPECT_EQ(controller.operation().failure->reason, FailureReason::OutOfMemory);
@@ -455,7 +484,10 @@ TEST_F(DensityControllerLifecycle, DirectoryCleanupDiagnosticsPreserveGateFailur
         preserved();
     }
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    EXPECT_EQ(observations, 1);
+    EXPECT_EQ(controller.project()->operationStamp(), stamp);
+    EXPECT_TRUE(controller.canRedo());
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, ScanCancellationReportsPhaseAndAllowsExactRetry)
@@ -481,7 +513,7 @@ TEST_F(DensityControllerLifecycle, ScanCancellationReportsPhaseAndAllowsExactRet
     EXPECT_FALSE(controller.operation().cleanupWarning);
     preserved();
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, InputAbaAndContextChangesRevokeAlreadyReadyResult)
@@ -519,7 +551,7 @@ TEST_F(DensityControllerLifecycle, InputAbaAndContextChangesRevokeAlreadyReadyRe
     preserved();
     OperationTestAccess::densityPreparation(controller, {});
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, CancelInPreparationKeepsBorrowedProductAliveAndDiscards)
@@ -533,7 +565,8 @@ TEST_F(DensityControllerLifecycle, CancelInPreparationKeepsBorrowedProductAliveA
     OperationTestAccess::densityPreparation(controller, [&](const auto &borrowed) {
         seen = true;
         EXPECT_EQ(controller.cancelOperation().outcome, CommandOutcome::Applied);
-        EXPECT_EQ(controller.densityMaps().size(), 1u);
+        ASSERT_EQ(controller.densityMaps().size(), 1u);
+        EXPECT_EQ(controller.densityMaps().front().description, firstDescription);
         EXPECT_EQ(borrowed.path, ready->path);
         EXPECT_EQ(borrowed.source.id, ready->source.id);
         EXPECT_EQ(borrowed.grid.width(), 3u);
@@ -593,7 +626,7 @@ TEST_F(DensityControllerLifecycle, CloseWhilePendingDiscardsThenReplacementStart
     ASSERT_NO_FATAL_FAILURE(importInitial());
     EXPECT_TRUE(controller.densityMaps().empty());
     ASSERT_NO_FATAL_FAILURE(accept());
-    expectFixtureCounts(controller.densityMaps().back().path);
+    expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
 TEST_F(DensityControllerLifecycle, AcceptedFileSurvivesCloseAndShutdownBeforeWorkerFinalization)
@@ -612,7 +645,9 @@ TEST_F(DensityControllerLifecycle, AcceptedFileSurvivesCloseAndShutdownBeforeWor
     OperationTestAccess::ready(controller, controller.operation().id);
     barrier->reached.wait();
     ASSERT_EQ(controller.densityMaps().size(), 1u);
-    EXPECT_EQ(controller.densityMaps().front().path, ready->path);
+    const auto description = controller.densityMaps().front().description;
+    ASSERT_TRUE(description);
+    EXPECT_EQ(mapPath(controller.densityMaps().front()), ready->path);
     EXPECT_EQ(controller.operation().decision, PublicationDecision::Accept);
     EXPECT_EQ(controller.closeProject().outcome, CommandOutcome::Applied);
     EXPECT_TRUE(controller.densityMaps().empty());
@@ -626,7 +661,9 @@ TEST_F(DensityControllerLifecycle, AcceptedFileSurvivesCloseAndShutdownBeforeWor
     EXPECT_EQ(controller.shutdownState(), ShutdownState::Ready);
     EXPECT_EQ(controller.operation().status, OperationStatus::Succeeded);
     EXPECT_EQ(controller.operation().decision, PublicationDecision::Accept);
-    expectFixtureCounts(ready->path);
+    EXPECT_EQ(QString::fromStdWString(description->path.native()), ready->path);
+    EXPECT_FALSE(description->id.isNull());
+    expectFixtureCounts(QString::fromStdWString(description->path.native()));
 }
 
 TEST_F(DensityControllerLifecycle, ObserversSeeSingleAtomicAcceptAndBusyUntilNativeExit)
@@ -642,17 +679,27 @@ TEST_F(DensityControllerLifecycle, ObserversSeeSingleAtomicAcceptAndBusyUntilNat
     const auto revision = controller.project()->inputRevision();
     int observations = 0;
     int terminal = 0;
-    QObject::connect(&controller, &ProjectController::stateChanged, [&] {
+    QObject observer;
+    QObject::connect(&controller, &ProjectController::stateChanged, &observer, [&] {
         ++observations;
-        EXPECT_EQ(controller.densityMaps().size(), static_cast<std::size_t>(observations));
+        ASSERT_EQ(controller.densityMaps().size(), static_cast<std::size_t>(observations));
         EXPECT_EQ(controller.operation().decision, PublicationDecision::Accept);
+        const auto &entry = controller.densityMaps().back();
+        ASSERT_TRUE(entry.description);
+        EXPECT_FALSE(entry.description->id.isNull());
+        EXPECT_EQ(entry.description->grid.width(), 3u);
+        EXPECT_EQ(entry.description->grid.height(), 2u);
+        EXPECT_EQ(entry.description->source.location, controller.project()->dataset()->location);
+        EXPECT_EQ(entry.rough.outerContour, ResultStatus::Missing);
+        EXPECT_EQ(entry.rough.holes, ResultStatus::Missing);
+        EXPECT_EQ(entry.rough.holeGroups, ResultStatus::Missing);
         EXPECT_EQ(controller.project()->inputRevision(), revision);
         EXPECT_FALSE(controller.canUndo());
         EXPECT_FALSE(controller.canRedo());
         expectRejected(controller.startDensityBuild(), CommandError::UnsafeState, ErrorDetail::ReentrantCommand);
         expectRejected(controller.closeProject(), CommandError::UnsafeState, ErrorDetail::ReentrantCommand);
     });
-    QObject::connect(&controller, &ProjectController::operationChanged, [&] {
+    QObject::connect(&controller, &ProjectController::operationChanged, &observer, [&] {
         if (controller.operation().kind == OperationKind::BuildDensity && !controller.operation().active) {
             ++terminal;
             expectRejected(controller.startDensityBuild(), CommandError::UnsafeState, ErrorDetail::ReentrantCommand);
@@ -674,6 +721,9 @@ TEST_F(DensityControllerLifecycle, ObserversSeeSingleAtomicAcceptAndBusyUntilNat
     OperationTestAccess::ready(controller, firstId);
     OperationTestAccess::ready(controller, firstId);
     ASSERT_EQ(observations, 1);
+    const auto accepted = controller.densityMaps().front().description;
+    ASSERT_TRUE(accepted);
+    EXPECT_EQ(mapPath(controller.densityMaps().front()), ready->path);
     exit->reached.wait();
     const auto context = OperationRunnerTestAccess::context(runner());
     ASSERT_TRUE(context);
@@ -707,7 +757,9 @@ TEST_F(DensityControllerLifecycle, ObserversSeeSingleAtomicAcceptAndBusyUntilNat
     EXPECT_EQ(observations, 2);
     EXPECT_EQ(terminal, 2);
     ASSERT_EQ(controller.densityMaps().size(), 2u);
-    EXPECT_NE(controller.densityMaps()[0].path, controller.densityMaps()[1].path);
+    EXPECT_EQ(controller.densityMaps().front().description, accepted);
+    EXPECT_NE(controller.densityMaps().back().description->id, accepted->id);
+    EXPECT_NE(mapPath(controller.densityMaps()[0]), mapPath(controller.densityMaps()[1]));
     expectFixtureCounts(next->path);
 }
 

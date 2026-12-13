@@ -63,6 +63,8 @@ public:
     { controller.prepareImportHook_ = std::move(hook); }
     static void densityPreparation(ProjectController &controller, std::function<void(const DensityReadyProduct &)> hook)
     { controller.prepareDensityHook_ = std::move(hook); }
+    static DensityRoughState *densityRoughState(ProjectController &controller, DensityMapId id)
+    { return controller.session_ ? controller.session_->state.densityRoughState(id) : nullptr; }
     static void densityWork(ProjectController &controller,
         std::function<void(WorkerOutcome &, const OperationSnapshot &, const WorkerControl &)> hook)
     { controller.densityWorkHook_ = std::move(hook); }

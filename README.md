@@ -252,6 +252,12 @@ ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
 дал 915 PASS, 0 FAIL, 2 SKIP, а оба пропуска Open и Save As прошли отдельно
 при `TEMP`/`TMP` на другом томе. [Проверки и измерения](docs/reports/task-06/density-controller-build.md).
 
+Для каталога 06.4-T1 адресные проверки в обоих пресетах прошли 21/21.
+`all all_qmllint` прошли, production дал 915 PASS, 0 FAIL, 2 SKIP
+в каждом пресете. Оба cross-volume сценария Open и Save As прошли при
+`TEMP`/`TMP` на F:. Отдельный `cache_reader_integration` прошёл 1/1
+в каждом пресете.
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -546,8 +552,9 @@ scanAll с bounded events и обработкой только occupied groups. 
 отдельно. Отчёты/evidence сохраняют исходные рекомендации и ограничения.
 
 **Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1), headless
-хранилище counts D (06.2), построение из Point Cache через C1 (06.3.1) и
-явная команда Build с атомарным принятием через `OperationRunner` (06.3.2).
+хранилище counts D (06.2), построение из Point Cache через C1 (06.3.1),
+явная команда Build с атомарным принятием через `OperationRunner` (06.3.2)
+и доменный каталог версий (06.4-T1).
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
@@ -576,13 +583,17 @@ cleanup guard и типизированные метаданные сетки. �
 [Контракт и ограничения](docs/architecture.md#152-построение-c1-и-ресурсы),
 [Release-замеры](docs/reports/task-06/density-build-benchmark.md).
 
-**06.3.2 — C++ Build и принятие в сеанс.** `ProjectController::startDensityBuild`
+**06.3.2 — C++ Build и принятие в сеанс, ревью пройдено.** `ProjectController::startDensityBuild`
 строит карту из действующего Point Cache, включая привязку после Open, Restore,
-Recheck и Save As. `densityMaps()` предоставляет записи сеанса с проверенной
-сеткой, точным `cell` и метаданными Build. Каждый Accept добавляет свой D.
-Файлы переживают закрытие сеанса. Версионный выбор и запись ссылок на D в
-проект относятся к 06.4–06.5.
+Recheck и Save As. Каждый Accept добавляет свой D. Файлы переживают закрытие
+сеанса.
 [Проверки и ограничения 06.3](docs/reports/task-06/density-controller-build.md).
+
+**06.4-T1 — каталог версий Density Map готовится к ревью.** `densityMaps()`
+предоставляет записи `ProjectState` с постоянными ID, неизменяемыми описаниями D
+и исходной привязки Point Cache, точной сеткой и отдельными Rough-состояниями.
+Рабочий выбор относится к 06.4-T2, запись каталога в проект — к 06.5.
+[Контракт каталога](docs/architecture.md#153-версии-и-рабочий-выбор).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

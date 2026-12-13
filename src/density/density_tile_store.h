@@ -26,6 +26,7 @@ struct TileDimensions {
 };
 
 inline constexpr std::uint64_t tileSide = 256;
+inline constexpr std::uint32_t tileFormatVersion = 1;
 
 struct TileCounts {
     TileDimensions shape;

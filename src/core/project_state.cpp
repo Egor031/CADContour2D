@@ -1,5 +1,6 @@
 #include "project_state.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -38,6 +39,14 @@ ProjectState::ProjectState(std::uint64_t runtimeIdentity, ProjectId projectId,
 void ProjectState::bindDataset(std::shared_ptr<const DatasetLocation> location) noexcept
 {
     if (dataset_) dataset_->location = std::move(location);
+}
+
+DensityRoughState *ProjectState::densityRoughState(DensityMapId id) noexcept
+{
+    const auto entry = std::ranges::find_if(densityMaps_, [id](const DensityMapEntry &map) {
+        return map.description->id == id;
+    });
+    return entry == densityMaps_.end() ? nullptr : &entry->rough;
 }
 
 CommandResult ProjectState::checkCellChange(double value) const noexcept

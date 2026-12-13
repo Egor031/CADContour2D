@@ -14,7 +14,6 @@ inline constexpr std::array magic{
 };
 inline constexpr std::size_t headerBytes = 80;
 inline constexpr std::size_t entryBytes = 32;
-inline constexpr std::uint32_t version = 1;
 inline constexpr std::uint32_t completed = 1;
 
 using HeaderBytes = std::array<std::byte, headerBytes>;

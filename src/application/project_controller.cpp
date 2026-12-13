@@ -135,10 +135,10 @@ const ProjectState *ProjectController::project() const noexcept
     return session_ ? &session_->state : nullptr;
 }
 
-const std::vector<DensityReadyProduct> &ProjectController::densityMaps() const noexcept
+const std::vector<DensityMapEntry> &ProjectController::densityMaps() const noexcept
 {
-    static const std::vector<DensityReadyProduct> empty;
-    return session_ ? session_->densityMaps : empty;
+    static const std::vector<DensityMapEntry> empty;
+    return session_ ? session_->state.densityMaps() : empty;
 }
 
 bool ProjectController::isDirty() const noexcept
@@ -413,13 +413,13 @@ CommandResult ProjectController::startDensityBuild(density::BuildLimits limits)
     if (!cacheAvailable() || !dataset || !dataset->location)
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
 
-    const DensityBuildSnapshot input{dataset->location, {dataset->cacheId, dataset->pointCount,
-        {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ}, limits};
     const auto &binding = session_->datasetBinding;
-    const auto identity = binding && binding->content.location == input.location
+    const auto identity = binding && binding->content.location == dataset->location
         ? binding->datasetIdentity : std::nullopt;
     try {
-        auto work = densityBuildWork(input.location, input.source, identity, storageRoot_, input.limits);
+        DensityBuildSnapshot input{*dataset, {dataset->cacheId, dataset->pointCount,
+            {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ}, limits};
+        auto work = densityBuildWork(input.dataset.location, input.source, identity, storageRoot_, input.limits);
         if (densityWorkHook_) {
             work = [work = std::move(work), hook = densityWorkHook_]
                 (const OperationSnapshot &snapshot, const WorkerControl &control) {
@@ -428,7 +428,7 @@ CommandResult ProjectController::startDensityBuild(density::BuildLimits limits)
                 return result;
             };
         }
-        return startWork(std::move(work), OperationKind::BuildDensity, false, input);
+        return startWork(std::move(work), OperationKind::BuildDensity, false, std::move(input));
     } catch (const std::bad_alloc &) {
         return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
     }
@@ -620,7 +620,7 @@ bool ProjectController::applicable(OperationId id) const noexcept
         && snapshot_.contextEpoch == contextEpoch_ && sameContext
         && (snapshot_.kind != OperationKind::BuildDensity
             || (densityBuildSnapshot_ && cacheAvailable() && session_->state.dataset()
-                && session_->state.dataset()->location == densityBuildSnapshot_->location))
+                && session_->state.dataset()->location == densityBuildSnapshot_->dataset.location))
         && ((snapshot_.kind != OperationKind::Import && snapshot_.kind != OperationKind::Open
              && snapshot_.kind != OperationKind::RestoreRecovery) || !snapshot_.projectContext
             || snapshot_.replacementConfirmed);
@@ -682,8 +682,17 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
         || !product->grid.width() || !product->grid.height())
         throw std::invalid_argument("density map does not match the build snapshot");
 
-    auto candidate = *product;
-    auto &maps = session_->densityMaps;
+    auto &state = session_->state;
+    DensityMapId version;
+    const auto uuid = QUuid::createUuid().toRfc4122();
+    std::memcpy(version.bytes.data(), uuid.constData(), version.bytes.size());
+    if (version.isNull() || state.densityRoughState(version))
+        throw std::runtime_error("density map version identity unavailable");
+
+    DensityMapEntry candidate{std::make_shared<const DensityMapDescription>(DensityMapDescription{
+        version, product->path.toStdWString(), product->grid, input.dataset, DensityBuildMethod::C1,
+        density::tileFormatVersion, density::tileSide, density::constructionGroupSide}), {}};
+    auto &maps = state.densityMaps_;
     if (maps.size() == maps.capacity()) {
         if (maps.size() == maps.max_size()) throw std::length_error("density map capacity exhausted");
         maps.reserve(maps.size() + std::min(std::max(std::size_t{1}, maps.size()), maps.max_size() - maps.size()));
@@ -691,15 +700,19 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
     if (prepareDensityHook_) prepareDensityHook_(*product);
     if (!applicable(id)) return false;
 
-    static_assert(std::is_nothrow_move_constructible_v<DensityReadyProduct>);
+    static_assert(std::is_nothrow_move_constructible_v<DensityMapEntry>);
+    static_assert(std::is_nothrow_assignable_v<std::optional<density::BuildMetrics> &, const density::BuildMetrics &>);
     struct Commit {
-        ProjectController &controller;
-        DensityReadyProduct &candidate;
-    } commit{*this, candidate};
+        std::vector<DensityMapEntry> &maps;
+        DensityMapEntry &candidate;
+        OperationState &operation;
+        const density::BuildMetrics &metrics;
+    } commit{maps, candidate, operation_, product->metrics};
     return lease.accept(&commit, [](void *data) noexcept {
         auto &c = *static_cast<Commit *>(data);
-        c.controller.session_->densityMaps.push_back(std::move(c.candidate));
-        c.controller.operation_.decision = PublicationDecision::Accept;
+        c.maps.push_back(std::move(c.candidate));
+        c.operation.densityBuildMetrics = c.metrics;
+        c.operation.decision = PublicationDecision::Accept;
     });
 }
 

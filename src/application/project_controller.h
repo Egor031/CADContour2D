@@ -58,7 +58,7 @@ public:
     CommandResult startDensityBuild(density::BuildLimits limits = applicationDensityBuildLimits());
     // Owner-thread view of the current session. Build preparation can invalidate entry references.
     // Replacing or closing the session invalidates the view itself.
-    const std::vector<DensityReadyProduct> &densityMaps() const noexcept;
+    const std::vector<DensityMapEntry> &densityMaps() const noexcept;
     CommandResult saveProject(SaveRequest request = {});
     CommandResult saveProjectAs(SaveRequest request);
     CommandResult openProject(OpenRequest request);
@@ -114,7 +114,6 @@ private:
         std::shared_ptr<const persistence::SavedProject> unconfirmed;
         // Effective dataset observation from Open/Restore/Recheck or a persisted Save receipt.
         std::shared_ptr<const persistence::SavedProject> datasetBinding;
-        std::vector<DensityReadyProduct> densityMaps;
         std::shared_ptr<const persistence::CacheAvailability> availability =
             std::make_shared<const persistence::CacheAvailability>();
         QUuid recoveryId = QUuid::createUuid();
@@ -129,7 +128,7 @@ private:
         std::unique_ptr<VerificationProduct> acceptedProduct;
     };
     struct DensityBuildSnapshot {
-        std::shared_ptr<const DatasetLocation> location;
+        ImportedDataset dataset;
         cache::CacheMetadata source;
         density::BuildLimits limits;
     };

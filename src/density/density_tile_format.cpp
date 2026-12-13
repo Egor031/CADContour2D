@@ -25,7 +25,7 @@ Result<Header> decodeHeader(const HeaderBytes &bytes, std::uint64_t fileSize)
         return Error{ErrorCode::Corrupt, Phase::Header, QStringLiteral("Wrong density dataset magic"), {}, 0};
     if (crc32(cache::Bytes{bytes}.first(headerCrcOffset)) != *getU32(bytes, headerCrcOffset))
         return Error{ErrorCode::Corrupt, Phase::Header, QStringLiteral("Header CRC mismatch"), {}, headerCrcOffset};
-    if (*getU32(bytes, 8) != version)
+    if (*getU32(bytes, 8) != tileFormatVersion)
         return Error{ErrorCode::UnsupportedVersion, Phase::Header,
                      QStringLiteral("Unsupported density dataset version"), {}, 8};
     if (*getU32(bytes, 68) == 0)
@@ -121,7 +121,7 @@ HeaderBytes encodeHeader(const Header &header) noexcept
 {
     HeaderBytes bytes{};
     std::copy(magic.begin(), magic.end(), bytes.begin());
-    putU32(bytes, 8, version);
+    putU32(bytes, 8, tileFormatVersion);
     putU32(bytes, 12, headerBytes);
     putU64(bytes, 16, header.dimensions.width);
     putU64(bytes, 24, header.dimensions.height);

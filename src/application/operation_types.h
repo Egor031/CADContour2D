@@ -193,6 +193,7 @@ struct OperationState {
     bool cancellationRequested = false;
     bool cleanupWarning = false;
     std::optional<OperationFailure> cleanupFailure; // Build release diagnostics, independent of status/failure
+    std::optional<density::BuildMetrics> densityBuildMetrics; // accepted Build of this operation
     std::optional<std::uint32_t> completionObservationError;
 };
 
