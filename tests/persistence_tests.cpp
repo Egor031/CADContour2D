@@ -1,7 +1,9 @@
 #include "persistence/project_manifest.h"
 #include "persistence/project_storage.h"
+#include "project_state_test_access.h"
 
 #include <QBuffer>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QJsonArray>
@@ -11,6 +13,8 @@
 #include <QTemporaryDir>
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
 #include <cstring>
@@ -69,6 +73,94 @@ void write(const QString &path)
     ASSERT_EQ(f.write("deliberately not a cache"), 24);
 }
 auto bits(double value) { return std::bit_cast<std::uint64_t>(value); }
+
+QByteArray manifestFixture(const char *fileName)
+{
+    QFile file(QDir(QStringLiteral(MANIFEST_TEST_FIXTURES)).filePath(QString::fromLatin1(fileName)));
+    if (!file.open(QIODevice::ReadOnly)) {
+        ADD_FAILURE() << "Cannot open fixture " << fileName << ": " << file.errorString().toStdString();
+        return {};
+    }
+    return file.readAll();
+}
+
+QJsonObject v2CatalogFixture()
+{
+    const auto json = QJsonDocument::fromJson(manifestFixture("manifest-v2-catalog.pc2dproj"));
+    EXPECT_TRUE(json.isObject());
+    return json.object();
+}
+
+template<class Id> Id manifestId(const char *text)
+{
+    const auto uuid = QUuid(QString::fromLatin1(text)).toRfc4122();
+    Id id;
+    std::memcpy(id.bytes.data(), uuid.constData(), id.bytes.size());
+    return id;
+}
+
+template<class Edit> QJsonObject editMap(QJsonObject root, Edit edit)
+{
+    auto state = root["state"].toObject();
+    auto maps = state["densityMaps"].toArray();
+    auto map = maps[0].toObject();
+    edit(map);
+    maps[0] = map;
+    state["densityMaps"] = maps;
+    root["state"] = state;
+    return root;
+}
+
+template<class Edit> QJsonObject editDescriptor(QJsonObject root, qsizetype index, Edit edit)
+{
+    auto datasets = root["datasets"].toArray();
+    auto descriptor = datasets[index].toObject();
+    edit(descriptor);
+    datasets[index] = descriptor;
+    root["datasets"] = datasets;
+    return root;
+}
+
+void expectV2Error(const QByteArray &raw, ErrorCode code)
+{
+    const auto result = decodeManifestV2(raw, limits);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, code) << result.error().field.toStdString()
+                                        << ": " << result.error().detail.toStdString();
+    EXPECT_FALSE(result.error().field.isEmpty());
+}
+
+void expectV2Error(const QJsonObject &root, ErrorCode code)
+{
+    expectV2Error(QJsonDocument(root).toJson(QJsonDocument::Compact), code);
+}
+
+struct JsonCost {
+    std::uint64_t tokens = 1;
+    std::uint32_t depth = 0;
+};
+
+JsonCost jsonCost(const QJsonValue &value)
+{
+    JsonCost result;
+    auto add = [&](const QJsonValue &child) {
+        const auto cost = jsonCost(child);
+        result.tokens += cost.tokens;
+        result.depth = std::max(result.depth, cost.depth + 1);
+    };
+    if (value.isArray()) {
+        result.depth = 1;
+        for (const auto &child : value.toArray()) add(child);
+    } else if (value.isObject()) {
+        result.depth = 1;
+        const auto object = value.toObject();
+        for (auto item = object.begin(); item != object.end(); ++item) {
+            ++result.tokens; // property name
+            add(item.value());
+        }
+    }
+    return result;
+}
 
 // Inject raw JSON after serialization so Qt cannot repair malformed test input.
 QByteArray sourceTokenManifest(const QByteArray &token)
@@ -240,6 +332,459 @@ TEST(Manifest, FullRoundTripAndExactFields)
     const auto again = encodeManifest(s, limits);
     ASSERT_TRUE(again);
     EXPECT_EQ(again.value(), encoded.value());
+}
+
+TEST(Manifest, HandwrittenV1FixtureRetainsStrictSchemaAndExactReadDigest)
+{
+    const auto raw = manifestFixture("manifest-v1-golden.pc2dproj");
+    ASSERT_FALSE(raw.isEmpty());
+    QBuffer device;
+    device.setData(raw);
+    ASSERT_TRUE(device.open(QIODevice::ReadOnly));
+    QByteArray digest;
+    const auto decoded = readManifest(device, limits, &digest);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(digest, QCryptographicHash::hash(raw, QCryptographicHash::Sha256));
+    const auto &s = decoded.value();
+    EXPECT_EQ(s.projectId, projectId());
+    EXPECT_EQ(s.storageId, QUuid("bd1422a6-a982-471b-800d-b466154a2637"));
+    EXPECT_EQ(s.snapshotId, QUuid("a5b3c605-a6c7-40af-94d3-4096eb536293"));
+    EXPECT_EQ(bits(s.cell), bits(std::nextafter(0.1, 1.0)));
+    EXPECT_EQ(s.source.path, QStringLiteral("D:/Измерения/Деталь.xyz"));
+    EXPECT_EQ(s.source.bytes, 9007199254740993ULL);
+    EXPECT_EQ(s.source.lines, 20);
+    ASSERT_EQ(s.datasets.size(), 1);
+    const auto &cache = s.datasets.front();
+    EXPECT_EQ(cache.metadata.id, s.pointCacheId);
+    EXPECT_EQ(cache.metadata.pointCount, 3);
+    EXPECT_FALSE(cache.metadata.hasNonZeroZ);
+    EXPECT_EQ(bits(cache.metadata.bounds.minX), bits(-0.0));
+    EXPECT_EQ(bits(cache.metadata.bounds.minY), bits(-std::numeric_limits<double>::denorm_min()));
+    EXPECT_EQ(bits(cache.metadata.bounds.maxX), bits(1.0));
+    EXPECT_EQ(bits(cache.metadata.bounds.maxY), bits(std::numeric_limits<double>::denorm_min()));
+    const auto encoded = encodeManifest(s, limits);
+    ASSERT_TRUE(encoded);
+    EXPECT_EQ(QJsonDocument::fromJson(encoded.value()), QJsonDocument::fromJson(raw));
+    EXPECT_NE(digest, QCryptographicHash::hash(encoded.value(), QCryptographicHash::Sha256));
+}
+
+TEST(ManifestV2, HandwrittenCatalogPreservesIdentityChoiceProvenanceAndFingerprint)
+{
+    const auto raw = manifestFixture("manifest-v2-catalog.pc2dproj");
+    QTemporaryDir root;
+    ASSERT_TRUE(root.isValid());
+    QFile file(root.filePath("detached.pc2dproj"));
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly));
+    ASSERT_EQ(file.write(raw), raw.size());
+    file.close();
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    QByteArray digest;
+    const auto decoded = readManifestV2(file, limits, &digest);
+    ASSERT_TRUE(decoded);
+    EXPECT_EQ(digest, QCryptographicHash::hash(raw, QCryptographicHash::Sha256));
+
+    const auto &s = decoded.value();
+    const auto first = manifestId<DensityMapId>("f65bf009-9aaa-4944-a1ea-c94d2261a474");
+    const auto last = manifestId<DensityMapId>("178709b6-a428-4503-bf31-ba98e32fc8cc");
+    const auto cacheId = manifestId<cache::CacheId>("e7f25d97-cb8e-44d3-8760-682ad575c958");
+    EXPECT_EQ(s.project.projectId, projectId());
+    EXPECT_EQ(s.project.storageId, QUuid("bd1422a6-a982-471b-800d-b466154a2637"));
+    EXPECT_EQ(s.project.snapshotId, QUuid("a5b3c605-a6c7-40af-94d3-4096eb536293"));
+    EXPECT_EQ(s.project.pointCacheId, cacheId);
+    EXPECT_EQ(bits(s.project.cell), bits(std::nextafter(0.1, 1.0)));
+    EXPECT_EQ(s.project.source.path, QStringLiteral("D:/Измерения/Деталь.xyz"));
+    EXPECT_EQ(s.project.source.bytes, 9007199254740993ULL);
+    EXPECT_EQ(s.project.source.lines, 20);
+    ASSERT_EQ(s.project.datasets.size(), 1);
+    EXPECT_EQ(s.project.datasets[0].metadata.pointCount, 3);
+    EXPECT_FALSE(s.pointCacheOmission);
+    EXPECT_EQ(s.activeDensityMapId, first);
+    ASSERT_EQ(s.densityMaps.size(), 2);
+    EXPECT_EQ(s.densityMaps[0].id, first);
+    EXPECT_EQ(s.densityMaps[1].id, last);
+    const double denorm = std::numeric_limits<double>::denorm_min();
+    for (const auto &map : s.densityMaps) {
+        EXPECT_EQ(map.cacheId, cacheId);
+        EXPECT_EQ(bits(map.cell), bits(0.5));
+        EXPECT_EQ(bits(map.bounds.minX), bits(-0.0));
+        EXPECT_EQ(bits(map.bounds.minY), bits(-denorm));
+        EXPECT_EQ(bits(map.bounds.maxX), bits(1.0));
+        EXPECT_EQ(bits(map.bounds.maxY), bits(denorm));
+        EXPECT_EQ(map.width, 2);
+        EXPECT_EQ(map.height, 1);
+        EXPECT_EQ(map.method, DensityBuildMethod::C1);
+        EXPECT_EQ(map.tileSide, 256);
+        EXPECT_EQ(map.constructionGroupSide, 512);
+    }
+    const auto digestD = QByteArray::fromHex("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef");
+    ASSERT_EQ(s.densityDatasets.size(), 2);
+    for (const auto &descriptor : s.densityDatasets) {
+        EXPECT_TRUE(descriptor.id == first || descriptor.id == last);
+        EXPECT_EQ(descriptor.formatVersion, 1);
+        EXPECT_EQ(descriptor.fingerprint.fileSize, 150);
+        EXPECT_EQ(descriptor.fingerprint.envelopeSha256, digestD);
+        if (descriptor.id == last) EXPECT_EQ(descriptor.omission, DatasetOmission::Missing);
+        else EXPECT_FALSE(descriptor.omission);
+        EXPECT_FALSE(QFileInfo::exists(root.filePath(descriptor.relativePath)));
+    }
+    EXPECT_FALSE(QFileInfo::exists(root.filePath(s.project.datasets[0].relativePath)));
+    const auto reencoded = encodeManifestV2(s, limits);
+    ASSERT_TRUE(reencoded);
+    EXPECT_NE(digest, QCryptographicHash::hash(reencoded.value(), QCryptographicHash::Sha256));
+    const auto emitted = QJsonDocument::fromJson(reencoded.value()).object();
+    const auto expected = QJsonDocument::fromJson(raw).object();
+    for (const auto &key : expected.keys()) {
+        if (key != u"datasets") EXPECT_EQ(emitted[key], expected[key]) << key.toStdString();
+    }
+    const auto emittedDatasets = emitted["datasets"].toArray();
+    const auto expectedDatasets = expected["datasets"].toArray();
+    EXPECT_EQ(emittedDatasets.size(), expectedDatasets.size());
+    for (const auto &value : expectedDatasets) EXPECT_TRUE(emittedDatasets.contains(value));
+    const auto retested = decodeManifestV2(reencoded.value(), limits);
+    ASSERT_TRUE(retested);
+    const auto stable = encodeManifestV2(retested.value(), limits);
+    ASSERT_TRUE(stable);
+    EXPECT_EQ(stable.value(), reencoded.value());
+}
+
+TEST(ManifestV2, EmptyCatalogAndStrictVersionEntryPoints)
+{
+    const auto v2 = manifestFixture("manifest-v2-empty.pc2dproj");
+    const auto result = decodeManifestV2(v2, limits);
+    ASSERT_TRUE(result);
+    EXPECT_TRUE(result.value().densityMaps.empty());
+    EXPECT_TRUE(result.value().densityDatasets.empty());
+    EXPECT_FALSE(result.value().activeDensityMapId);
+    EXPECT_EQ(result.value().pointCacheOmission, DatasetOmission::Inaccessible);
+    EXPECT_EQ(bits(result.value().project.cell), bits(std::numeric_limits<double>::denorm_min()));
+    const auto encoded = encodeManifestV2(result.value(), limits);
+    ASSERT_TRUE(encoded);
+    EXPECT_EQ(QJsonDocument::fromJson(encoded.value()), QJsonDocument::fromJson(v2));
+
+    const auto legacy = decodeManifest(v2, limits);
+    ASSERT_FALSE(legacy);
+    EXPECT_EQ(legacy.error().code, ErrorCode::UnsupportedVersion);
+    expectV2Error(manifestFixture("manifest-v1-golden.pc2dproj"), ErrorCode::UnsupportedVersion);
+    auto dishonestVersion = QJsonDocument::fromJson(v2).object();
+    dishonestVersion["version"] = 1;
+    expectError(dishonestVersion, ErrorCode::UnsupportedFormat);
+}
+
+TEST(ManifestV2, RejectsMissingDuplicateForeignAndUnreferencedIds)
+{
+    const auto base = v2CatalogFixture();
+    const auto state = base["state"].toObject();
+    const auto maps = state["densityMaps"].toArray();
+    constexpr auto foreign = "a0f35e45-4f4d-40c1-b01e-f7cb72711d44";
+
+    expectV2Error(editMap(base, [](auto &map) { map.remove("densityMapId"); }), ErrorCode::MissingField);
+    expectV2Error(editMap(base, [&](auto &map) { map["densityMapId"] = maps[1].toObject()["densityMapId"]; }),
+                  ErrorCode::InvalidReference);
+    expectV2Error(editMap(base, [&](auto &map) { map["cacheId"] = foreign; }), ErrorCode::InvalidReference);
+    auto invalid = base;
+    auto changedState = state;
+    changedState["activeDensityMapId"] = foreign;
+    invalid["state"] = changedState;
+    expectV2Error(invalid, ErrorCode::InvalidReference);
+    changedState.remove("activeDensityMapId");
+    invalid["state"] = changedState;
+    expectV2Error(invalid, ErrorCode::MissingField);
+
+    auto datasets = base["datasets"].toArray();
+    datasets.removeAt(1);
+    invalid = base;
+    invalid["datasets"] = datasets;
+    expectV2Error(invalid, ErrorCode::InvalidReference);
+    datasets = base["datasets"].toArray();
+    datasets[1] = datasets.at(2);
+    invalid["datasets"] = datasets;
+    expectV2Error(invalid, ErrorCode::InvalidReference);
+    datasets = base["datasets"].toArray();
+    auto extra = datasets[1].toObject();
+    const auto oldId = extra["densityMapId"].toString();
+    const auto oldPath = extra["path"].toString();
+    extra["densityMapId"] = foreign;
+    extra["path"] = QString(oldPath).replace(oldId, QString::fromLatin1(foreign));
+    datasets.append(extra);
+    invalid["datasets"] = datasets;
+    expectV2Error(invalid, ErrorCode::InvalidReference);
+
+    changedState = state;
+    changedState["activeDensityMapId"] = QJsonValue::Null;
+    invalid = base;
+    invalid["state"] = changedState;
+    const auto noActive = decodeManifestV2(QJsonDocument(invalid).toJson(), limits);
+    ASSERT_TRUE(noActive);
+    EXPECT_EQ(noActive.value().densityMaps.size(), 2);
+    EXPECT_FALSE(noActive.value().activeDensityMapId);
+}
+
+TEST(ManifestV2, ValidatesMappingBuildProfileReferencesAndRoughContent)
+{
+    const auto base = v2CatalogFixture();
+    for (const auto *field : {"mapping", "method"}) {
+        SCOPED_TRACE(field);
+        expectV2Error(editMap(base, [&](auto &map) { map[field] = "unknown"; }), ErrorCode::UnsupportedFormat);
+    }
+    for (const auto *field : {"tileSide", "constructionGroupSide"}) {
+        SCOPED_TRACE(field);
+        expectV2Error(editMap(base, [&](auto &map) { map[field] = "1024"; }), ErrorCode::UnsupportedFormat);
+    }
+    expectV2Error(editMap(base, [](auto &map) { map["rough"] = QJsonObject{{"roi", QJsonArray{}}}; }),
+                  ErrorCode::UnsupportedFormat);
+    expectV2Error(editMap(base, [](auto &map) { map["rough"] = QJsonArray{}; }), ErrorCode::InvalidType);
+    expectV2Error(editMap(base, [](auto &map) { map["buildRevision"] = "1"; }), ErrorCode::UnsupportedFormat);
+    const auto mismatchedBounds = editMap(base, [](auto &map) {
+        auto bounds = map["bounds"].toObject();
+        bounds["minX"] = "0"; // Numerically equal, different provenance bits.
+        map["bounds"] = bounds;
+    });
+    const auto result = decodeManifestV2(QJsonDocument(mismatchedBounds).toJson(), limits);
+    ASSERT_FALSE(result);
+    EXPECT_EQ(result.error().code, ErrorCode::InvalidReference);
+    EXPECT_EQ(result.error().field, "bounds");
+    expectV2Error(editDescriptor(base, 1, [](auto &d) { d["formatVersion"] = 2; }), ErrorCode::UnsupportedVersion);
+    expectV2Error(editDescriptor(base, 1, [](auto &d) { d["kind"] = "png"; }), ErrorCode::UnsupportedFormat);
+    expectV2Error(editDescriptor(base, 1, [](auto &d) { d["omission"] = true; }), ErrorCode::InvalidType);
+    expectV2Error(editDescriptor(base, 1, [](auto &d) { d.remove("omission"); }), ErrorCode::MissingField);
+    expectV2Error(editDescriptor(base, 1, [](auto &d) { d["relativeOutsideRoot"] = "D:/old/project"; }),
+                  ErrorCode::UnsupportedFormat);
+    for (const auto *path : {"data/id/../outside.pc2ddensity", "data/id/counts.pc2ddensity:payload",
+                             "data/id/NUL.pc2ddensity", "data/id/counts.pc2ddensity.",
+                             "data/id/DATASE~1/foreign.pc2ddensity", "C:/outside.pc2ddensity",
+                             "data/bd1422a6-a982-471b-800d-b466154a2637/datasets/f65bf009-9aaa-4944-a1ea-c94d2261a474.pc2ddensity"}) {
+        SCOPED_TRACE(path);
+        expectV2Error(editDescriptor(base, 1, [&](auto &d) { d["path"] = path; }), ErrorCode::InvalidReference);
+    }
+    for (const auto *digest : {"", "0123456789abcdef", "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF",
+                               "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeg"}) {
+        expectV2Error(editDescriptor(base, 1, [&](auto &d) {
+            auto fingerprint = d["fingerprint"].toObject();
+            fingerprint["envelopeSha256"] = digest;
+            d["fingerprint"] = fingerprint;
+        }), ErrorCode::InvalidValue);
+    }
+}
+
+TEST(ManifestV2, ChecksRawVersionTokensAndEscapedDuplicateKeysBeforeQtDom)
+{
+    const QByteArray raw = QJsonDocument(v2CatalogFixture()).toJson(QJsonDocument::Compact);
+    ASSERT_TRUE(raw.contains(R"("version":2)"));
+    struct VersionCase { const char *token; ErrorCode code; };
+    for (const auto &[token, code] : {VersionCase{"2.00000000000000000001", ErrorCode::NumericRange},
+            VersionCase{"2e0", ErrorCode::NumericRange}, VersionCase{"4294967296", ErrorCode::NumericRange},
+            VersionCase{"3", ErrorCode::UnsupportedVersion}, VersionCase{"0", ErrorCode::UnsupportedVersion},
+            VersionCase{"02", ErrorCode::InvalidJson}}) {
+        SCOPED_TRACE(token);
+        auto invalid = raw;
+        invalid.replace(R"("version":2)", QByteArray(R"("version":)") + token);
+        expectV2Error(invalid, code);
+    }
+    auto invalid = raw;
+    ASSERT_TRUE(invalid.contains(R"("formatVersion":1,"kind":"densityCount")"));
+    invalid.replace(R"("formatVersion":1,"kind":"densityCount")",
+                    R"("formatVersion":1.00000000000000000001,"kind":"densityCount")");
+    expectV2Error(invalid, ErrorCode::NumericRange);
+    invalid = raw;
+    ASSERT_TRUE(invalid.contains(R"("width":"2")"));
+    invalid.replace(R"("width":"2")", R"("width":"2","wid\u0074h":"3")");
+    expectV2Error(invalid, ErrorCode::InvalidJson);
+}
+
+TEST(ManifestV2, Binary64AndGridAdmissionAtPhysicalAndNumericEdges)
+{
+    const auto base = v2CatalogFixture();
+    for (const auto *width : {"0", "9007199254740993", "18446744073709551616"}) {
+        SCOPED_TRACE(width);
+        expectV2Error(editMap(base, [&](auto &map) { map["width"] = width; }), ErrorCode::NumericRange);
+    }
+    expectV2Error(editMap(base, [](auto &map) { map["width"] = 2; }), ErrorCode::InvalidType);
+    expectV2Error(editMap(base, [](auto &map) { map["width"] = "02"; }), ErrorCode::InvalidValue);
+    expectV2Error(editMap(base, [](auto &map) { map["width"] = "3"; }), ErrorCode::InconsistentState);
+    expectV2Error(editMap(base, [](auto &map) { map["cell"] = "1e-9999"; }), ErrorCode::NumericRange);
+    expectV2Error(editMap(base, [](auto &map) { map["cell"] = "-0"; }), ErrorCode::InvalidValue);
+    for (const auto *fileSize : {"0", "79", "9223372036854775808", "18446744073709551616"}) {
+        SCOPED_TRACE(fileSize);
+        expectV2Error(editDescriptor(base, 1, [&](auto &d) {
+            auto fingerprint = d["fingerprint"].toObject();
+            fingerprint["fileSize"] = fileSize;
+            d["fingerprint"] = fingerprint;
+        }), ErrorCode::NumericRange);
+    }
+
+    auto result = decodeManifestV2(QJsonDocument(base).toJson(), limits);
+    ASSERT_TRUE(result);
+    auto &project = result.value().project;
+    auto &maps = result.value().densityMaps;
+    constexpr std::uint64_t lastIndex = std::uint64_t{1} << 53;
+    project.datasets[0].metadata.bounds.maxX = static_cast<double>(lastIndex);
+    for (auto &map : maps) {
+        map.cell = 1;
+        map.bounds = project.datasets[0].metadata.bounds;
+        map.width = lastIndex;
+    }
+    auto encoded = encodeManifestV2(result.value(), limits);
+    ASSERT_TRUE(encoded);
+    const auto huge = decodeManifestV2(encoded.value(), limits);
+    ASSERT_TRUE(huge);
+    EXPECT_EQ(huge.value().densityMaps.front().width, lastIndex);
+
+    const double denorm = std::numeric_limits<double>::denorm_min();
+    project.datasets[0].metadata.bounds = {-0.0, -0.0, 0.0, 0.0};
+    for (auto &map : maps) {
+        map.cell = denorm;
+        map.bounds = project.datasets[0].metadata.bounds;
+        map.width = map.height = 1;
+    }
+    encoded = encodeManifestV2(result.value(), limits);
+    ASSERT_TRUE(encoded);
+    const auto tiny = decodeManifestV2(encoded.value(), limits);
+    ASSERT_TRUE(tiny);
+    EXPECT_EQ(bits(tiny.value().densityMaps.front().cell), bits(denorm));
+    EXPECT_EQ(bits(tiny.value().densityMaps.front().bounds.minX), bits(-0.0));
+    EXPECT_EQ(bits(tiny.value().densityMaps.front().bounds.maxX), bits(0.0));
+}
+
+TEST(ManifestV2, WholeCatalogAdmissionAndBoundedMetadataRead)
+{
+    auto parsed = decodeManifestV2(manifestFixture("manifest-v2-catalog.pc2dproj"), limits);
+    ASSERT_TRUE(parsed);
+    auto &snapshot = parsed.value();
+    auto map = snapshot.densityMaps.front();
+    auto descriptor = snapshot.densityDatasets.front();
+    const auto storage = snapshot.project.storageId.toString(QUuid::WithoutBraces);
+    for (std::uint32_t suffix = 0; suffix < 128; ++suffix) {
+        const QUuid id(0x9fe0c8ffU + suffix, 0x9e32, 0x48a7, 0x99, 0x13, 0x85, 0x40, 0x99, 0x94, 0x68, 0x23);
+        const auto idBytes = id.toRfc4122();
+        std::memcpy(map.id.bytes.data(), idBytes.constData(), map.id.bytes.size());
+        descriptor.id = map.id;
+        descriptor.relativePath = QStringLiteral("data/%1/datasets/%2.pc2ddensity")
+            .arg(storage, id.toString(QUuid::WithoutBraces));
+        snapshot.densityMaps.push_back(map);
+        snapshot.densityDatasets.push_back(descriptor);
+    }
+    constexpr ManifestLimits largeBudget{1024 * 1024, 16384, 32};
+    const auto encoded = encodeManifestV2(snapshot, largeBudget);
+    ASSERT_TRUE(encoded);
+    const auto &raw = encoded.value();
+    const auto actual = jsonCost(QJsonDocument::fromJson(raw).object());
+    const ManifestLimits exact{static_cast<std::uint64_t>(raw.size()), actual.tokens, actual.depth};
+    ASSERT_GT(exact.maxTokens, limits.maxTokens);
+    const auto admitted = decodeManifestV2(raw, exact);
+    ASSERT_TRUE(admitted);
+    EXPECT_EQ(admitted.value().densityMaps.size(), 130);
+    EXPECT_TRUE(encodeManifestV2(snapshot, exact));
+    for (const auto &budget : {ManifestLimits{exact.maxBytes - 1, exact.maxTokens, exact.maxDepth},
+                               ManifestLimits{exact.maxBytes, exact.maxTokens - 1, exact.maxDepth},
+                               ManifestLimits{exact.maxBytes, exact.maxTokens, exact.maxDepth - 1},
+                               ManifestLimits{0, exact.maxTokens, exact.maxDepth},
+                               ManifestLimits{exact.maxBytes, 0, exact.maxDepth},
+                               ManifestLimits{exact.maxBytes, exact.maxTokens, 0}}) {
+        const auto rejectedInput = decodeManifestV2(raw, budget);
+        ASSERT_FALSE(rejectedInput);
+        EXPECT_EQ(rejectedInput.error().code, ErrorCode::ResourceExhausted);
+        const auto rejectedOutput = encodeManifestV2(snapshot, budget);
+        ASSERT_FALSE(rejectedOutput);
+        EXPECT_EQ(rejectedOutput.error().code, ErrorCode::ResourceExhausted);
+    }
+
+    class ReadRecorder : public QBuffer {
+    public:
+        qint64 maxRequest = 0;
+    protected:
+        qint64 readData(char *data, qint64 size) override
+        {
+            maxRequest = std::max(maxRequest, size);
+            return QBuffer::readData(data, size);
+        }
+    } device;
+    device.setData(raw);
+    ASSERT_TRUE(device.open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+    QByteArray digest("existing-digest");
+    const auto bounded = readManifestV2(device, {exact.maxBytes - 1, exact.maxTokens, exact.maxDepth}, &digest);
+    ASSERT_FALSE(bounded);
+    EXPECT_EQ(bounded.error().code, ErrorCode::ResourceExhausted);
+    EXPECT_EQ(device.pos(), 0);
+    EXPECT_EQ(device.maxRequest, 0);
+    EXPECT_EQ(digest, "existing-digest");
+    const auto read = readManifestV2(device, exact, &digest);
+    ASSERT_TRUE(read);
+    EXPECT_GT(device.maxRequest, 0);
+    EXPECT_LE(device.maxRequest, 16384);
+    EXPECT_EQ(digest, QCryptographicHash::hash(raw, QCryptographicHash::Sha256));
+
+    ReadRecorder invalidVersion;
+    invalidVersion.setData(manifestFixture("manifest-v1-golden.pc2dproj"));
+    ASSERT_TRUE(invalidVersion.open(QIODevice::ReadOnly));
+    const auto oldDigest = digest;
+    const auto rejected = readManifestV2(invalidVersion, largeBudget, &digest);
+    ASSERT_FALSE(rejected);
+    EXPECT_EQ(rejected.error().code, ErrorCode::UnsupportedVersion);
+    EXPECT_EQ(digest, oldDigest);
+}
+
+TEST(ManifestV2, ProjectionUsesPortableIdsAndRejectsUnsupportedRoughState)
+{
+    const auto fixture = decodeManifestV2(manifestFixture("manifest-v2-catalog.pc2dproj"), limits);
+    ASSERT_TRUE(fixture);
+    const auto &golden = fixture.value();
+    const auto &project = golden.project;
+    const auto &cache = project.datasets.front().metadata;
+    ImportedDataset original;
+    original.cacheId = cache.id;
+    original.sourcePath = project.source.path.toStdWString();
+    original.sourceBytes = project.source.bytes;
+    original.sourceLines = project.source.lines;
+    original.pointCount = cache.pointCount;
+    original.minimum = {cache.bounds.minX, cache.bounds.minY};
+    original.maximum = {cache.bounds.maxX, cache.bounds.maxY};
+    original.hasNonZeroZ = cache.hasNonZeroZ;
+    original.location = std::make_shared<const DatasetLocation>(
+        DatasetLocation{"before-relocation", L"Z:/absent-before-relocation", L"missing.cache"});
+
+    auto rebound = original;
+    rebound.location = std::make_shared<const DatasetLocation>(
+        DatasetLocation{"after-relocation", L"Z:/absent-after-relocation", L"replacement.cache"});
+    ProjectState state(123, project.projectId, rebound, project.cell);
+    const auto &map = golden.densityMaps.front();
+    const auto grid = RasterGrid::create(original.minimum, original.maximum, map.cell, {8, {}});
+    ASSERT_TRUE(std::holds_alternative<RasterGrid>(grid));
+    const auto firstMap = std::make_shared<const DensityMapDescription>(DensityMapDescription{
+        map.id, L"Z:/absent-density/old-name.pc2ddensity", std::get<RasterGrid>(grid), original,
+        DensityBuildMethod::C1, 1, 256, 512});
+    ProjectStateTestAccess::setDensityMaps(state, {{firstMap, {}}});
+    const DensityFingerprint fingerprint{150, QByteArray(32, '\x56')};
+    auto fingerprints = std::array{DensityMapFingerprint{map.id, fingerprint}};
+    const QUuid destination("6404aef4-d41a-4909-a11a-28c1f2d72ce0");
+    const auto captured = captureSnapshotV2(state, destination, project.snapshotId, fingerprints, limits);
+    ASSERT_TRUE(captured);
+    const auto &s = captured.value();
+    ASSERT_EQ(s.densityMaps.size(), 1);
+    ASSERT_EQ(s.densityDatasets.size(), 1);
+    EXPECT_FALSE(s.activeDensityMapId);
+    EXPECT_EQ(s.densityMaps[0].id, map.id);
+    EXPECT_EQ(s.densityMaps[0].cacheId, cache.id);
+    EXPECT_EQ(s.densityDatasets[0].fingerprint.envelopeSha256, fingerprint.envelopeSha256);
+    EXPECT_EQ(s.densityDatasets[0].relativePath,
+              "data/6404aef4-d41a-4909-a11a-28c1f2d72ce0/datasets/f65bf009-9aaa-4944-a1ea-c94d2261a474.pc2ddensity");
+    const auto encoded = encodeManifestV2(s, limits);
+    ASSERT_TRUE(encoded);
+    EXPECT_FALSE(encoded.value().contains("Z:/"));
+    EXPECT_FALSE(encoded.value().contains("old-name"));
+    EXPECT_FALSE(encoded.value().contains("relocation"));
+    EXPECT_FALSE(encoded.value().contains("runtimeIdentity"));
+
+    fingerprints[0].id = golden.densityMaps.back().id;
+    EXPECT_FALSE(captureSnapshotV2(state, destination, project.snapshotId, fingerprints, limits));
+    EXPECT_FALSE(captureSnapshotV2(state, destination, project.snapshotId, {}, limits));
+    fingerprints[0].id = map.id;
+    auto *rough = state.densityRoughState(map.id);
+    ASSERT_NE(rough, nullptr);
+    rough->holes = ResultStatus::Current;
+    const auto unsupported = captureSnapshotV2(state, destination, project.snapshotId, fingerprints, limits);
+    ASSERT_FALSE(unsupported);
+    EXPECT_EQ(unsupported.error().code, ErrorCode::UnsupportedFormat);
+    EXPECT_EQ(unsupported.error().field, "rough");
 }
 
 TEST(Manifest, Binary64ExtremesAndSignedZerosAreBitExact)

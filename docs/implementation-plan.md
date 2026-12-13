@@ -506,6 +506,10 @@ Structured error различает снимок, отмену, ресурс, п
   Recovery для нескольких D и состояния версий; v1 и принятая задача 05 сохраняют
   историческую область действия.
 - **Зависимости:** 06.4 и задача 05.
+- **Реализовано в 06.5-T1:** [headless codec manifest v2](project-manifest-v2-format.md)
+  с упорядоченным каталогом, активным ID, логической provenance, ссылками и
+  отпечатками D. Метаданные проверяются без доступа к datasets. Рабочие
+  Save/Open/Autosave/Recovery используют v1 до согласованного подключения v2.
 - **Завершение:** round-trip всех версий и active choice без rasterization;
   атомарная публикация и failure/cancel сохраняют прежний save, поздние правки
   и recovery. Missing Point Cache не блокирует готовые карты, ROI и обычный Save

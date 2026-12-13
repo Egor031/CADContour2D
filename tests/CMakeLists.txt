@@ -49,6 +49,10 @@ add_executable(persistence_tests persistence_tests.cpp)
 set_target_properties(persistence_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(persistence_tests PRIVATE cadcontour_persistence GTest::gtest_main)
 target_compile_options(persistence_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
+foreach(manifest_test_target IN ITEMS persistence_tests open_tests recovery_tests)
+    target_compile_definitions(${manifest_test_target} PRIVATE
+        MANIFEST_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/persistence")
+endforeach()
 gtest_discover_tests(persistence_tests DISCOVERY_MODE PRE_TEST TEST_PREFIX Persistence.
     PROPERTIES LABELS production TIMEOUT 30)
 

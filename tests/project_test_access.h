@@ -1,19 +1,11 @@
 #pragma once
 
 #include "application/project_controller.h"
+#include "project_state_test_access.h"
 
 #include <limits>
 
 namespace cadcontour {
-
-class ProjectStateTestAccess {
-public:
-    static void setDataset(ProjectState &state, ImportedDataset data) { state.dataset_ = std::move(data); }
-    static void setRevision(ProjectState &state, std::uint64_t value) { state.inputRevision_ = value; }
-    static void setWorkingRevision(ProjectState &state, std::uint64_t value) { state.workingRevision_ = value; }
-    static void setBuildRevision(ProjectState &state, std::uint64_t value) { state.buildRevision_ = value; }
-    static void changeRoughInputs(ProjectState &state) { ++state.workingRevision_; }
-};
 
 class ProjectControllerTestAccess {
 public:

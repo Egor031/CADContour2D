@@ -4,12 +4,15 @@
 
 #include <QCryptographicHash>
 #include <QDirIterator>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QProcess>
 #include <QSaveFile>
 #include <gtest/gtest.h>
 
 #include <bit>
 #include <cmath>
+#include <tuple>
 
 #define NOMINMAX
 #include <Windows.h>
@@ -275,6 +278,77 @@ TEST_P(RecoveryLegacy, ReadsVersionOneAndUpgradesWithoutLosingBaseline)
     EXPECT_EQ(bool(controller->savedProject()), GetParam() == 1);
 }
 INSTANTIATE_TEST_SUITE_P(UnsavedModifiedConflict, RecoveryLegacy, testing::Range(0, 3));
+
+class RecoveryDensityManifest : public Recovery, public testing::WithParamInterface<std::tuple<bool, bool>> {};
+TEST_P(RecoveryDensityManifest, RejectsDensityManifestV2BeforeRestore)
+{
+    const auto [legacyEnvelope, baselineSlot] = GetParam();
+    save();
+    ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
+    autosave();
+    const auto path = recordPath();
+    restart();
+    auto parts = bytes(path).split('\n');
+    ASSERT_EQ(parts.size(), 12);
+    ASSERT_EQ(parts[0], "PC2D-RECOVERY 2");
+    parts.removeLast();
+    parts.removeLast();
+    if (legacyEnvelope) {
+        parts[0] = "PC2D-RECOVERY 1";
+        parts.removeAt(9);
+    }
+    const auto envelope = [](const QList<QByteArray> &lines) {
+        const auto payload = lines.join('\n') + '\n';
+        return payload + QCryptographicHash::hash(payload, QCryptographicHash::Sha256).toHex() + '\n';
+    };
+    const auto legacy = envelope(parts);
+    write(path, legacy);
+    const auto previous = candidate();
+    ASSERT_EQ(previous.session, RecoverySessionState::Closed);
+    ASSERT_EQ(previous.relation, RecoveryRelation::Modified);
+    ASSERT_TRUE(previous.record);
+
+    const auto document = QJsonDocument::fromJson(
+        bytes(QStringLiteral(MANIFEST_TEST_FIXTURES "/manifest-v2-catalog.pc2dproj")));
+    ASSERT_TRUE(document.isObject());
+    auto object = document.object();
+    const auto slot = baselineSlot ? 7 : 5;
+    const auto replaced = QJsonDocument::fromJson(QByteArray::fromBase64(parts[slot])).object();
+    object["projectId"] = replaced["projectId"];
+    const auto density = QJsonDocument(object).toJson(QJsonDocument::Compact);
+    const auto decoded = decodeManifestV2(density, RecoveryLimits{}.manifest);
+    ASSERT_TRUE(decoded) << decoded.error().detail.toStdString();
+    parts[slot] = density.toBase64();
+    if (baselineSlot) parts[8] = QCryptographicHash::hash(density, QCryptographicHash::Sha256).toHex();
+    const auto unsupported = envelope(parts);
+    write(path, unsupported);
+
+    const auto found = candidate();
+    EXPECT_EQ(found.session, RecoverySessionState::Invalid);
+    ASSERT_TRUE(found.error);
+    EXPECT_EQ(found.error->code, ErrorCode::UnsupportedVersion);
+    EXPECT_EQ(found.error->field, QStringLiteral("version"));
+    EXPECT_FALSE(found.record);
+    // The previously valid candidate still reaches the worker, which must reread the envelope.
+    ASSERT_EQ(controller->restoreRecovery({previous}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Failed);
+    ASSERT_TRUE(controller->operation().failure);
+    ASSERT_TRUE(controller->operation().failure->recoveryError);
+    EXPECT_EQ(controller->operation().failure->recoveryError->code, ErrorCode::UnsupportedVersion);
+    EXPECT_FALSE(controller->project());
+    EXPECT_EQ(bytes(path), unsupported);
+
+    write(path, legacy);
+    restore(candidate());
+    ASSERT_TRUE(controller->project());
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), .5);
+    ASSERT_TRUE(controller->savedProject());
+    EXPECT_EQ(controller->savedProject()->manifestPath, savedPath);
+}
+INSTANTIATE_TEST_SUITE_P(EnvelopeVersionsAndSlots, RecoveryDensityManifest,
+    testing::Combine(testing::Bool(), testing::Bool()));
+
 TEST_F(Recovery, RejectIsDurableAndRetainsUnprovenDatasetOwnership)
 {
     autosave(); const auto cachePath = QString::fromStdWString(controller->project()->dataset()->cachePath().wstring());

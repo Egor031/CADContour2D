@@ -36,6 +36,12 @@ struct RasterGridValidation {
 
 class RasterGrid {
 public:
+    static constexpr std::uint64_t maxAxisSize = std::uint64_t{1} << 53;
+
+    // Checks a stored axis size in constant time. create() also validates that all
+    // rounded boundaries are strictly increasing, potentially using the exact fallback.
+    static bool matchesAxisSize(double minimum, double maximum, double cell, std::uint64_t size) noexcept;
+
     // Uses binary64 round-to-nearest, ties-to-even, with subnormals enabled.
     static std::variant<RasterGrid, RasterGridError> create(
         ModelPoint minimum, ModelPoint maximum, double cell, const RasterGridValidation &validation);

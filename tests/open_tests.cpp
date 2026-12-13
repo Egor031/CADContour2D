@@ -527,6 +527,47 @@ TEST_P(BadManifest, FailurePreservesPreviousSessionBaselineHistoryAndBinding)
 }
 INSTANTIATE_TEST_SUITE_P(InvalidInputs, BadManifest, testing::Range(0, 15));
 
+TEST_F(Open, RejectsDensityManifestV2WithoutReplacingCurrentProject)
+{
+    const auto legacy = bytes(target);
+    const auto density = bytes(QStringLiteral(MANIFEST_TEST_FIXTURES "/manifest-v2-catalog.pc2dproj"));
+    const auto decoded = decodeManifestV2(density, manifestLimits);
+    ASSERT_TRUE(decoded) << decoded.error().detail.toStdString();
+    ASSERT_EQ(controller.setCell(.5).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.setCell(.75).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+    const auto stamp = controller.project()->operationStamp();
+    const auto binding = controller.project()->dataset()->location;
+    const auto saved = controller.savedProject();
+    write(target, density);
+
+    OpenRequest request{target};
+    request.replacementConfirmed = true;
+    ASSERT_EQ(controller.openProject(request).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(controller));
+    ASSERT_EQ(controller.operation().status, OperationStatus::Failed);
+    ASSERT_TRUE(controller.operation().failure);
+    ASSERT_TRUE(controller.operation().failure->openError);
+    EXPECT_EQ(controller.operation().failure->openError->code, ErrorCode::UnsupportedVersion);
+    EXPECT_EQ(controller.operation().failure->openError->field, QStringLiteral("version"));
+    ASSERT_TRUE(controller.project());
+    EXPECT_EQ(controller.project()->operationStamp(), stamp);
+    EXPECT_EQ(controller.project()->dataset()->location, binding);
+    EXPECT_EQ(controller.savedProject(), saved);
+    EXPECT_TRUE(controller.isDirty());
+    EXPECT_TRUE(controller.canUndo());
+    EXPECT_TRUE(controller.canRedo());
+    EXPECT_EQ(bytes(target), density);
+
+    write(target, legacy);
+    open();
+    ASSERT_TRUE(controller.project());
+    ASSERT_TRUE(controller.savedProject());
+    EXPECT_EQ(controller.project()->projectId(), original.projectId);
+    EXPECT_EQ(controller.savedProject()->manifestDigest, QCryptographicHash::hash(legacy, QCryptographicHash::Sha256));
+    EXPECT_FALSE(controller.isDirty());
+}
+
 TEST_F(Open, ManifestReadSharingFailureLeavesPreviousProject)
 {
     const auto state = controller.project();

@@ -7,7 +7,9 @@
 #include <QJsonObject>
 #include <QSet>
 
+#include <algorithm>
 #include <array>
+#include <bit>
 #include <charconv>
 #include <cmath>
 #include <cstring>
@@ -128,12 +130,14 @@ void fields(const QJsonObject &o, std::initializer_list<const char *> names)
         if (!known) fail(ErrorCode::UnsupportedFormat, i.key(), QStringLiteral("Unknown semantic field"));
     }
 }
-void version(const QJsonObject &o, const char *name)
+void version(const QJsonObject &o, const char *name, std::uint32_t expected)
 {
     const auto v = required(o, name, QJsonValue::Double).toDouble();
     if (!std::isfinite(v) || v < 0 || std::floor(v) != v || v > std::numeric_limits<std::uint32_t>::max())
         fail(ErrorCode::NumericRange, QString::fromLatin1(name), QStringLiteral("Expected uint32 version"));
-    if (v != 1) fail(ErrorCode::UnsupportedVersion, QString::fromLatin1(name), QStringLiteral("Only version 1 is supported"));
+    if (v != expected)
+        fail(ErrorCode::UnsupportedVersion, QString::fromLatin1(name),
+             QStringLiteral("Only version %1 is supported").arg(expected));
 }
 
 unsigned unicodeEscape(const QByteArray &bytes, qsizetype &position)
@@ -287,24 +291,264 @@ void validate(const ProjectSnapshot &s)
     if (d.relativePath != pointCacheRelativePath(s.storageId, d.metadata.id))
         fail(ErrorCode::InvalidReference, QStringLiteral("path"), QStringLiteral("Dataset path does not match storage/cache identities"));
 }
-QJsonObject json(const ProjectSnapshot &s)
+cache::CacheMetadata cacheMetadata(const ImportedDataset &d)
 {
-    QJsonArray datasets;
-    for (const auto &d : s.datasets) {
-        const auto &m = d.metadata;
-        datasets.append(QJsonObject{
-            {"kind", "pointCache"}, {"formatVersion", 1}, {"cacheId", uuidText(m.id)}, {"path", d.relativePath},
-            {"pointCount", QString::number(m.pointCount)}, {"hasNonZeroZ", m.hasNonZeroZ},
-            {"bounds", QJsonObject{{"minX", decimal(m.bounds.minX)}, {"minY", decimal(m.bounds.minY)},
-                                   {"maxX", decimal(m.bounds.maxX)}, {"maxY", decimal(m.bounds.maxY)}}}});
-    }
-    return {{"format", "CADContour2D"}, {"version", 1}, {"projectId", uuidText(s.projectId)},
+    return {d.cacheId, d.pointCount, {d.minimum.x, d.minimum.y, d.maximum.x, d.maximum.y}, d.hasNonZeroZ};
+}
+QJsonObject boundsJson(const cache::BoundingBox &b)
+{
+    return {{"minX", decimal(b.minX)}, {"minY", decimal(b.minY)},
+            {"maxX", decimal(b.maxX)}, {"maxY", decimal(b.maxY)}};
+}
+cache::BoundingBox readBounds(const QJsonObject &o)
+{
+    const auto b = object(o, "bounds");
+    fields(b, {"minX", "minY", "maxX", "maxY"});
+    return {number<double>(string(b, "minX"), QStringLiteral("minX")),
+            number<double>(string(b, "minY"), QStringLiteral("minY")),
+            number<double>(string(b, "maxX"), QStringLiteral("maxX")),
+            number<double>(string(b, "maxY"), QStringLiteral("maxY"))};
+}
+QJsonObject cacheJson(const DatasetDescriptor &d)
+{
+    const auto &m = d.metadata;
+    return {{"kind", "pointCache"}, {"formatVersion", 1}, {"cacheId", uuidText(m.id)}, {"path", d.relativePath},
+            {"pointCount", QString::number(m.pointCount)}, {"hasNonZeroZ", m.hasNonZeroZ}, {"bounds", boundsJson(m.bounds)}};
+}
+DatasetDescriptor readCache(const QJsonObject &d)
+{
+    if (string(d, "kind") != u"pointCache")
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("kind"), QStringLiteral("Unknown dataset kind"));
+    version(d, "formatVersion", 1);
+    return {string(d, "path"),
+            {idValue<cache::CacheId>(uuid(string(d, "cacheId"), QStringLiteral("cacheId"))),
+             number<std::uint64_t>(string(d, "pointCount"), QStringLiteral("pointCount")), readBounds(d),
+             required(d, "hasNonZeroZ", QJsonValue::Bool).toBool()}};
+}
+QJsonObject manifestJson(const ProjectSnapshot &s, int schemaVersion, const QJsonObject &state,
+                         const QJsonArray &datasets)
+{
+    return {{"format", "CADContour2D"}, {"version", schemaVersion}, {"projectId", uuidText(s.projectId)},
         {"storageId", s.storageId.toString(QUuid::WithoutBraces)},
         {"snapshotId", s.snapshotId.toString(QUuid::WithoutBraces)}, {"units", "mm"},
         {"parameters", QJsonObject{{"cell", decimal(s.cell)}}},
         {"source", QJsonObject{{"path", s.source.path}, {"bytes", QString::number(s.source.bytes)},
                                 {"lines", QString::number(s.source.lines)}}},
-        {"state", QJsonObject{{"pointCacheId", uuidText(s.pointCacheId)}}}, {"datasets", datasets}};
+        {"state", state}, {"datasets", datasets}};
+}
+
+QJsonObject manifestRoot(const QByteArray &utf8, ManifestLimits limits, std::uint32_t expectedVersion)
+{
+    preflight(utf8, limits);
+    QJsonParseError parse;
+    const auto document = QJsonDocument::fromJson(utf8, &parse);
+    if (parse.error != QJsonParseError::NoError) fail(ErrorCode::InvalidJson, {}, parse.errorString());
+    if (!document.isObject()) fail(ErrorCode::InvalidType, {}, QStringLiteral("Expected manifest object"));
+    const auto root = document.object();
+    if (string(root, "format") != u"CADContour2D")
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("format"), QStringLiteral("Invalid format signature"));
+    version(root, "version", expectedVersion);
+    fields(root, {"format", "version", "projectId", "storageId", "snapshotId", "units", "parameters", "source", "state", "datasets"});
+    if (string(root, "units") != u"mm")
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("units"), QStringLiteral("Only millimetres are supported"));
+    return root;
+}
+ProjectSnapshot readProject(const QJsonObject &root, const QJsonObject &state)
+{
+    ProjectSnapshot s;
+    s.projectId = idValue<ProjectId>(uuid(string(root, "projectId"), QStringLiteral("projectId")));
+    s.storageId = uuid(string(root, "storageId"), QStringLiteral("storageId"));
+    s.snapshotId = uuid(string(root, "snapshotId"), QStringLiteral("snapshotId"));
+    const auto parameters = object(root, "parameters");
+    fields(parameters, {"cell"});
+    s.cell = number<double>(string(parameters, "cell"), QStringLiteral("cell"));
+    const auto source = object(root, "source");
+    fields(source, {"path", "bytes", "lines"});
+    s.source = {string(source, "path"), number<std::uint64_t>(string(source, "bytes"), QStringLiteral("bytes")),
+                number<std::uint64_t>(string(source, "lines"), QStringLiteral("lines"))};
+    s.pointCacheId = idValue<cache::CacheId>(uuid(string(state, "pointCacheId"), QStringLiteral("pointCacheId")));
+    return s;
+}
+
+QJsonObject arrayObject(const QJsonValue &value, const QString &field)
+{
+    if (!value.isObject()) fail(ErrorCode::InvalidType, field, QStringLiteral("Expected object in array"));
+    return value.toObject();
+}
+
+// The v2 wire profile is independent of defaults used by later builders and writers.
+constexpr auto mapping = QLatin1StringView("rasterGrid06.1");
+constexpr std::uint32_t densityFormatV1 = 1;
+constexpr std::uint64_t densityHeaderBytesV1 = 80;
+constexpr std::uint64_t densityTileSideV1 = 256;
+constexpr std::uint64_t c1GroupSideV2 = 512;
+
+QString densityPath(QUuid storage, DensityMapId id)
+{
+    return QStringLiteral("data/%1/datasets/%2.pc2ddensity").arg(storage.toString(QUuid::WithoutBraces), uuidText(id));
+}
+DensityMapId densityId(const QJsonObject &o)
+{
+    return idValue<DensityMapId>(uuid(string(o, "densityMapId"), QStringLiteral("densityMapId")));
+}
+QJsonValue omissionJson(std::optional<DatasetOmission> reason)
+{
+    if (!reason) return QJsonValue::Null;
+    switch (*reason) {
+    case DatasetOmission::Missing: return QStringLiteral("missing");
+    case DatasetOmission::Corrupt: return QStringLiteral("corrupt");
+    case DatasetOmission::Inaccessible: return QStringLiteral("inaccessible");
+    case DatasetOmission::UnsupportedVersion: return QStringLiteral("unsupportedVersion");
+    }
+    fail(ErrorCode::InvalidValue, QStringLiteral("omission"), QStringLiteral("Unknown publication omission"));
+}
+std::optional<DatasetOmission> readOmission(const QJsonObject &o)
+{
+    if (o.value("omission").isNull()) return std::nullopt;
+    const auto reason = string(o, "omission");
+    if (reason == u"missing") return DatasetOmission::Missing;
+    if (reason == u"corrupt") return DatasetOmission::Corrupt;
+    if (reason == u"inaccessible") return DatasetOmission::Inaccessible;
+    if (reason == u"unsupportedVersion") return DatasetOmission::UnsupportedVersion;
+    fail(ErrorCode::InvalidValue, QStringLiteral("omission"), QStringLiteral("Unknown publication omission"));
+}
+bool sameBounds(const cache::BoundingBox &a, const cache::BoundingBox &b)
+{
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    return bits(a.minX) == bits(b.minX) && bits(a.minY) == bits(b.minY)
+        && bits(a.maxX) == bits(b.maxX) && bits(a.maxY) == bits(b.maxY);
+}
+void validateAxis(double lo, double hi, double cell, std::uint64_t n, const QString &field)
+{
+    if (!n || n > RasterGrid::maxAxisSize)
+        fail(ErrorCode::NumericRange, field, QStringLiteral("Expected a grid axis size in [1, 2^53]"));
+    if (!RasterGrid::matchesAxisSize(lo, hi, cell, n))
+        fail(ErrorCode::InconsistentState, field, QStringLiteral("Axis size does not match the saved bounds and cell"));
+}
+void validate(const ProjectSnapshotV2 &s)
+{
+    validate(s.project);
+    const auto &cache = s.project.datasets.front().metadata;
+    if (s.densityMaps.size() != s.densityDatasets.size())
+        fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected one descriptor per map"));
+
+    QSet<QByteArrayView> remaining;
+    const auto key = [](const DensityMapId &id) {
+        return QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), id.bytes.size());
+    };
+    for (const auto &map : s.densityMaps) {
+        if (map.id.isNull() || remaining.contains(key(map.id)))
+            fail(ErrorCode::InvalidReference, QStringLiteral("densityMapId"), QStringLiteral("Null or duplicate map identity"));
+        remaining.insert(key(map.id));
+        if (map.cacheId != cache.id)
+            fail(ErrorCode::InvalidReference, QStringLiteral("cacheId"), QStringLiteral("Map refers to a different point cache"));
+        if (!sameBounds(map.bounds, cache.bounds))
+            fail(ErrorCode::InvalidReference, QStringLiteral("bounds"), QStringLiteral("Grid bounds differ from the point cache"));
+        if (!ProjectState::isValidCell(map.cell))
+            fail(ErrorCode::InvalidValue, QStringLiteral("cell"), QStringLiteral("Cell must be finite and positive"));
+        validateAxis(map.bounds.minX, map.bounds.maxX, map.cell, map.width, QStringLiteral("width"));
+        validateAxis(map.bounds.minY, map.bounds.maxY, map.cell, map.height, QStringLiteral("height"));
+        if (map.method != DensityBuildMethod::C1)
+            fail(ErrorCode::UnsupportedFormat, QStringLiteral("method"), QStringLiteral("Unknown density construction method"));
+        if (map.tileSide != densityTileSideV1)
+            fail(ErrorCode::UnsupportedFormat, QStringLiteral("tileSide"), QStringLiteral("Unsupported density tile side"));
+        if (map.constructionGroupSide != c1GroupSideV2)
+            fail(ErrorCode::UnsupportedFormat, QStringLiteral("constructionGroupSide"), QStringLiteral("Unsupported C1 group side"));
+    }
+    if (s.activeDensityMapId && !remaining.contains(key(*s.activeDensityMapId)))
+        fail(ErrorCode::InvalidReference, QStringLiteral("activeDensityMapId"), QStringLiteral("Selected map is absent"));
+
+    for (const auto &d : s.densityDatasets) {
+        if (!remaining.remove(key(d.id)))
+            fail(ErrorCode::InvalidReference, QStringLiteral("densityMapId"), QStringLiteral("Foreign or duplicate density descriptor"));
+        if (auto status = validateDatasetPath(d.relativePath); !status) throw status.error();
+        if (d.relativePath != densityPath(s.project.storageId, d.id))
+            fail(ErrorCode::InvalidReference, QStringLiteral("path"), QStringLiteral("Dataset path does not match storage/map identities"));
+        if (d.formatVersion != densityFormatV1)
+            fail(ErrorCode::UnsupportedVersion, QStringLiteral("formatVersion"), QStringLiteral("Unsupported density dataset version"));
+        if (d.fingerprint.fileSize < densityHeaderBytesV1
+            || d.fingerprint.fileSize > static_cast<std::uint64_t>(std::numeric_limits<qint64>::max()))
+            fail(ErrorCode::NumericRange, QStringLiteral("fileSize"), QStringLiteral("Density size outside the supported file range"));
+        if (d.fingerprint.envelopeSha256.size() != 32)
+            fail(ErrorCode::InvalidValue, QStringLiteral("envelopeSha256"), QStringLiteral("Expected a 32-byte SHA-256"));
+    }
+}
+
+// Exact token/depth costs of the fixed schema plus a lower bound on UTF-8 bytes.
+// The emitted text is checked again for its exact byte size and to cover escaping.
+std::uint64_t admitV2Shape(std::size_t mapCount, std::size_t descriptorCount, ManifestLimits limits)
+{
+    constexpr std::uint64_t baseTokens = 60, mapTokens = 31, descriptorTokens = 17;
+    const auto budget = std::min(limits.maxBytes, limits.maxTokens);
+    if (limits.maxDepth < (mapCount ? 5u : 4u) || budget < baseTokens
+        || mapCount > (budget - baseTokens) / mapTokens)
+        throw resource();
+    const auto mapCost = mapCount * mapTokens;
+    if (descriptorCount > (budget - baseTokens - mapCost) / descriptorTokens) throw resource();
+    return limits.maxBytes - baseTokens - mapCost - descriptorCount * descriptorTokens;
+}
+void admitText(std::uint64_t &remaining, std::uint64_t length)
+{
+    if (length > remaining) throw resource();
+    remaining -= length;
+}
+
+QJsonObject json(const ProjectSnapshotV2 &s)
+{
+    auto cache = cacheJson(s.project.datasets.front());
+    cache.insert("omission", omissionJson(s.pointCacheOmission));
+    QJsonArray datasets{cache};
+    for (const auto &d : s.densityDatasets) {
+        datasets.append(QJsonObject{
+            {"kind", "densityCount"}, {"formatVersion", static_cast<int>(d.formatVersion)},
+            {"densityMapId", uuidText(d.id)}, {"path", d.relativePath}, {"omission", omissionJson(d.omission)},
+            {"fingerprint", QJsonObject{{"fileSize", QString::number(d.fingerprint.fileSize)},
+                {"envelopeSha256", QString::fromLatin1(d.fingerprint.envelopeSha256.toHex())}}}});
+    }
+    QJsonArray maps;
+    for (const auto &m : s.densityMaps) {
+        maps.append(QJsonObject{
+            {"densityMapId", uuidText(m.id)}, {"cacheId", uuidText(m.cacheId)}, {"cell", decimal(m.cell)},
+            {"bounds", boundsJson(m.bounds)}, {"width", QString::number(m.width)}, {"height", QString::number(m.height)},
+            {"mapping", mapping.toString()}, {"method", "C1"}, {"tileSide", QString::number(m.tileSide)},
+            {"constructionGroupSide", QString::number(m.constructionGroupSide)}, {"rough", QJsonObject{}}});
+    }
+    return manifestJson(s.project, 2,
+        {{"pointCacheId", uuidText(s.project.pointCacheId)},
+         {"activeDensityMapId", s.activeDensityMapId ? QJsonValue(uuidText(*s.activeDensityMapId)) : QJsonValue::Null},
+         {"densityMaps", maps}}, datasets);
+}
+DensityMapMetadata readDensityMap(const QJsonObject &o)
+{
+    fields(o, {"densityMapId", "cacheId", "cell", "bounds", "width", "height", "mapping", "method",
+               "tileSide", "constructionGroupSide", "rough"});
+    if (string(o, "mapping") != mapping)
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("mapping"), QStringLiteral("Unknown density grid mapping"));
+    if (string(o, "method") != u"C1")
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("method"), QStringLiteral("Unknown density construction method"));
+    if (!object(o, "rough").isEmpty())
+        fail(ErrorCode::UnsupportedFormat, QStringLiteral("rough"), QStringLiteral("Only empty Rough state is supported"));
+    return {densityId(o), idValue<cache::CacheId>(uuid(string(o, "cacheId"), QStringLiteral("cacheId"))),
+            number<double>(string(o, "cell"), QStringLiteral("cell")), readBounds(o),
+            number<std::uint64_t>(string(o, "width"), QStringLiteral("width")),
+            number<std::uint64_t>(string(o, "height"), QStringLiteral("height")),
+            DensityBuildMethod::C1, number<std::uint64_t>(string(o, "tileSide"), QStringLiteral("tileSide")),
+            number<std::uint64_t>(string(o, "constructionGroupSide"), QStringLiteral("constructionGroupSide"))};
+}
+DensityDatasetDescriptor readDensityDataset(const QJsonObject &d)
+{
+    fields(d, {"kind", "formatVersion", "densityMapId", "path", "fingerprint", "omission"});
+    version(d, "formatVersion", densityFormatV1);
+    const auto f = object(d, "fingerprint");
+    fields(f, {"fileSize", "envelopeSha256"});
+    const auto hex = string(f, "envelopeSha256").toLatin1();
+    if (hex.size() != 64 || !std::all_of(hex.begin(), hex.end(), [](char c) {
+            return digit(c) || (c >= 'a' && c <= 'f');
+        }))
+        fail(ErrorCode::InvalidValue, QStringLiteral("envelopeSha256"), QStringLiteral("Expected 64 lowercase hex characters"));
+    return {densityId(d), string(d, "path"), densityFormatV1,
+            {number<std::uint64_t>(string(f, "fileSize"), QStringLiteral("fileSize")), QByteArray::fromHex(hex)},
+            readOmission(d)};
 }
 } // namespace
 
@@ -315,8 +559,7 @@ Result<ProjectSnapshot> captureSnapshot(const ProjectState &state, QUuid storage
         const auto &d = *state.dataset();
         ProjectSnapshot s{state.projectId(), storageId, snapshotId, state.cell(),
             {QString::fromStdWString(d.sourcePath.wstring()), d.sourceBytes, d.sourceLines}, d.cacheId,
-            {{pointCacheRelativePath(storageId, d.cacheId),
-              {d.cacheId, d.pointCount, {d.minimum.x, d.minimum.y, d.maximum.x, d.maximum.y}, d.hasNonZeroZ}}}};
+            {{pointCacheRelativePath(storageId, d.cacheId), cacheMetadata(d)}}};
         validate(s);
         return s;
     } catch (const Error &error) { return error; }
@@ -330,7 +573,8 @@ Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimit
         // v1 contains a fixed number of fields. Bound its only unbounded informational
         // string before converting to UTF-8/building a DOM; final admission uses actual bytes.
         if (static_cast<std::uint64_t>(snapshot.source.path.size()) > limits.maxBytes) throw resource();
-        auto bytes = QJsonDocument(json(snapshot)).toJson(QJsonDocument::Indented);
+        auto bytes = QJsonDocument(manifestJson(snapshot, 1, {{"pointCacheId", uuidText(snapshot.pointCacheId)}},
+            {cacheJson(snapshot.datasets.front())})).toJson(QJsonDocument::Indented);
         preflight(bytes, limits);
         return bytes;
     } catch (const Error &error) { return error; }
@@ -340,50 +584,60 @@ Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimit
 Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits limits)
 {
     try {
-        preflight(utf8, limits);
-        QJsonParseError parse;
-        const auto document = QJsonDocument::fromJson(utf8, &parse);
-        if (parse.error != QJsonParseError::NoError) fail(ErrorCode::InvalidJson, {}, parse.errorString());
-        if (!document.isObject()) fail(ErrorCode::InvalidType, {}, QStringLiteral("Expected manifest object"));
-        const auto root = document.object();
-        if (string(root, "format") != u"CADContour2D")
-            fail(ErrorCode::UnsupportedFormat, QStringLiteral("format"), QStringLiteral("Invalid format signature"));
-        version(root, "version");
-        fields(root, {"format", "version", "projectId", "storageId", "snapshotId", "units", "parameters", "source", "state", "datasets"});
-        if (string(root, "units") != u"mm")
-            fail(ErrorCode::UnsupportedFormat, QStringLiteral("units"), QStringLiteral("Only millimetres are supported"));
-        ProjectSnapshot s;
-        s.projectId = idValue<ProjectId>(uuid(string(root, "projectId"), QStringLiteral("projectId")));
-        s.storageId = uuid(string(root, "storageId"), QStringLiteral("storageId"));
-        s.snapshotId = uuid(string(root, "snapshotId"), QStringLiteral("snapshotId"));
-        const auto parameters = object(root, "parameters");
-        fields(parameters, {"cell"});
-        s.cell = number<double>(string(parameters, "cell"), QStringLiteral("cell"));
-        const auto source = object(root, "source");
-        fields(source, {"path", "bytes", "lines"});
-        s.source = {string(source, "path"), number<std::uint64_t>(string(source, "bytes"), QStringLiteral("bytes")),
-                    number<std::uint64_t>(string(source, "lines"), QStringLiteral("lines"))};
+        const auto root = manifestRoot(utf8, limits, 1);
         const auto state = object(root, "state");
         fields(state, {"pointCacheId"});
-        s.pointCacheId = idValue<cache::CacheId>(uuid(string(state, "pointCacheId"), QStringLiteral("pointCacheId")));
+        auto s = readProject(root, state);
         const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
         if (datasets.size() != 1)
             fail(ErrorCode::InconsistentState, QStringLiteral("datasets"), QStringLiteral("Expected exactly one point cache"));
-        for (const auto &value : datasets) {
-            if (!value.isObject()) fail(ErrorCode::InvalidType, QStringLiteral("datasets"), QStringLiteral("Expected descriptor object"));
-            const auto d = value.toObject();
-            fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds"});
-            if (string(d, "kind") != u"pointCache")
-                fail(ErrorCode::UnsupportedFormat, QStringLiteral("kind"), QStringLiteral("Unknown dataset kind"));
-            version(d, "formatVersion");
-            const auto b = object(d, "bounds");
-            fields(b, {"minX", "minY", "maxX", "maxY"});
-            s.datasets.push_back({string(d, "path"),
-                {idValue<cache::CacheId>(uuid(string(d, "cacheId"), QStringLiteral("cacheId"))),
-                 number<std::uint64_t>(string(d, "pointCount"), QStringLiteral("pointCount")),
-                 {number<double>(string(b, "minX"), QStringLiteral("minX")), number<double>(string(b, "minY"), QStringLiteral("minY")),
-                  number<double>(string(b, "maxX"), QStringLiteral("maxX")), number<double>(string(b, "maxY"), QStringLiteral("maxY"))},
-                 required(d, "hasNonZeroZ", QJsonValue::Bool).toBool()}});
+        const auto d = arrayObject(datasets.at(0), QStringLiteral("datasets"));
+        fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds"});
+        s.datasets.push_back(readCache(d));
+        validate(s);
+        return s;
+    } catch (const Error &error) { return error; }
+      catch (const std::bad_alloc &) { return resource(); }
+}
+
+Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    std::span<const DensityMapFingerprint> fingerprints, ManifestLimits limits)
+{
+    try {
+        const auto &catalog = state.densityMaps();
+        if (catalog.size() != fingerprints.size())
+            fail(ErrorCode::InvalidReference, QStringLiteral("fingerprint"), QStringLiteral("Expected a fingerprint for every map"));
+        auto remaining = admitV2Shape(catalog.size(), catalog.size(), limits);
+        if (state.dataset()) admitText(remaining, state.dataset()->sourcePath.native().size());
+        auto project = captureSnapshot(state, storageId, snapshotId);
+        if (!project) return project.error();
+        ProjectSnapshotV2 s;
+        s.project = std::move(project.value());
+        s.activeDensityMapId = state.activeDensityMapId();
+        if (catalog.size() > s.densityMaps.max_size() || catalog.size() > s.densityDatasets.max_size()) throw resource();
+        s.densityMaps.reserve(catalog.size());
+        s.densityDatasets.reserve(catalog.size());
+        for (std::size_t i = 0; i < catalog.size(); ++i) {
+            const auto &[description, rough] = catalog[i];
+            if (!description || description->id != fingerprints[i].id)
+                fail(ErrorCode::InvalidReference, QStringLiteral("fingerprint"), QStringLiteral("Fingerprint does not identify this map"));
+            if (rough.outerContour != ResultStatus::Missing || rough.holes != ResultStatus::Missing
+                || rough.holeGroups != ResultStatus::Missing)
+                fail(ErrorCode::UnsupportedFormat, QStringLiteral("rough"), QStringLiteral("Only empty Rough state is supported"));
+
+            const auto &d = *description;
+            const auto &current = *state.dataset();
+            const auto &source = d.source;
+            if (source.sourcePath.native() != current.sourcePath.native()
+                || source.sourceBytes != current.sourceBytes || source.sourceLines != current.sourceLines
+                || source.cacheId != current.cacheId || source.pointCount != current.pointCount
+                || source.hasNonZeroZ != current.hasNonZeroZ || !sameBounds(cacheMetadata(source).bounds, cacheMetadata(current).bounds))
+                fail(ErrorCode::InvalidReference, QStringLiteral("cacheId"), QStringLiteral("Map provenance differs from the imported source"));
+            const auto lo = d.grid.minimum();
+            const auto hi = d.grid.maximum();
+            s.densityMaps.push_back({d.id, source.cacheId, d.grid.cell(), {lo.x, lo.y, hi.x, hi.y},
+                                     d.grid.width(), d.grid.height(), d.method, d.tileSide, d.constructionGroupSide});
+            s.densityDatasets.push_back({d.id, densityPath(storageId, d.id), d.formatVersion, fingerprints[i].fingerprint, {}});
         }
         validate(s);
         return s;
@@ -391,12 +645,73 @@ Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits li
       catch (const std::bad_alloc &) { return resource(); }
 }
 
-Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits)
+Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestLimits limits)
 {
-    return readManifest(device, limits, nullptr);
+    try {
+        auto remaining = admitV2Shape(snapshot.densityMaps.size(), snapshot.densityDatasets.size(), limits);
+        admitText(remaining, snapshot.project.source.path.size());
+        if (snapshot.project.datasets.size() == 1) admitText(remaining, snapshot.project.datasets.front().relativePath.size());
+        for (const auto &descriptor : snapshot.densityDatasets) {
+            admitText(remaining, descriptor.relativePath.size());
+            admitText(remaining, 64); // digest hex
+        }
+        validate(snapshot);
+        auto bytes = QJsonDocument(json(snapshot)).toJson(QJsonDocument::Indented);
+        preflight(bytes, limits);
+        return bytes;
+    } catch (const Error &error) { return error; }
+      catch (const std::bad_alloc &) { return resource(); }
 }
 
-Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, QByteArray *digest)
+Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimits limits)
+{
+    try {
+        const auto root = manifestRoot(utf8, limits, 2);
+        const auto state = object(root, "state");
+        fields(state, {"pointCacheId", "activeDensityMapId", "densityMaps"});
+        ProjectSnapshotV2 s;
+        s.project = readProject(root, state);
+        if (!state.value("activeDensityMapId").isNull())
+            s.activeDensityMapId = idValue<DensityMapId>(
+                uuid(string(state, "activeDensityMapId"), QStringLiteral("activeDensityMapId")));
+
+        const auto maps = required(state, "densityMaps", QJsonValue::Array).toArray();
+        const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
+        if (!datasets.size() || datasets.size() - 1 != maps.size())
+            fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a cache and one descriptor per map"));
+        if (static_cast<std::size_t>(maps.size()) > s.densityMaps.max_size()
+            || static_cast<std::size_t>(maps.size()) > s.densityDatasets.max_size()) throw resource();
+        s.densityMaps.reserve(static_cast<std::size_t>(maps.size()));
+        s.densityDatasets.reserve(static_cast<std::size_t>(maps.size()));
+        for (const auto &value : maps)
+            s.densityMaps.push_back(readDensityMap(arrayObject(value, QStringLiteral("densityMaps"))));
+        for (const auto &value : datasets) {
+            const auto d = arrayObject(value, QStringLiteral("datasets"));
+            const auto kind = string(d, "kind");
+            if (kind == u"pointCache") {
+                if (!s.project.datasets.empty())
+                    fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Duplicate point cache descriptor"));
+                fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds", "omission"});
+                s.project.datasets.push_back(readCache(d));
+                s.pointCacheOmission = readOmission(d);
+            } else if (kind == u"densityCount") {
+                if (s.densityDatasets.size() == static_cast<std::size_t>(maps.size()))
+                    fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a point cache descriptor"));
+                s.densityDatasets.push_back(readDensityDataset(d));
+            } else {
+                fail(ErrorCode::UnsupportedFormat, QStringLiteral("kind"), QStringLiteral("Unknown dataset kind"));
+            }
+        }
+        validate(s);
+        return s;
+    } catch (const Error &error) { return error; }
+      catch (const std::bad_alloc &) { return resource(); }
+}
+
+namespace {
+template<class T>
+Result<T> readManifestAs(QIODevice &device, ManifestLimits limits, QByteArray *digest,
+                        Result<T> (*decode)(const QByteArray &, ManifestLimits))
 {
     try {
         if (!limits.maxBytes || !limits.maxTokens || !limits.maxDepth) return resource();
@@ -420,10 +735,24 @@ Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, Q
         }
         if (bytes.size() != size || device.size() != size)
             return Error{ErrorCode::FileIO, {}, QStringLiteral("Manifest changed while reading")};
-        auto result = decodeManifest(bytes, limits);
+        auto result = decode(bytes, limits);
         if (result && digest) *digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
         return result;
     } catch (const std::bad_alloc &) { return resource(); }
+}
+} // namespace
+
+Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits)
+{
+    return readManifest(device, limits, nullptr);
+}
+Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, QByteArray *digest)
+{
+    return readManifestAs(device, limits, digest, decodeManifest);
+}
+Result<ProjectSnapshotV2> readManifestV2(QIODevice &device, ManifestLimits limits, QByteArray *digest)
+{
+    return readManifestAs(device, limits, digest, decodeManifestV2);
 }
 
 } // namespace cadcontour::persistence

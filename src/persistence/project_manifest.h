@@ -7,6 +7,8 @@
 #include <QIODevice>
 #include <QUuid>
 
+#include <optional>
+#include <span>
 #include <variant>
 #include <vector>
 
@@ -60,8 +62,46 @@ struct ProjectSnapshot {
     std::vector<DatasetDescriptor> datasets;
 };
 
+// A publication omission is historical metadata. Dataset availability is probed separately.
+enum class DatasetOmission { Missing, Corrupt, Inaccessible, UnsupportedVersion };
+
+struct DensityFingerprint {
+    std::uint64_t fileSize = 0;
+    QByteArray envelopeSha256; // SHA-256 of raw D header followed by raw index, 32 bytes
+};
+struct DensityMapFingerprint {
+    DensityMapId id;
+    DensityFingerprint fingerprint;
+};
+struct DensityMapMetadata {
+    DensityMapId id;
+    cache::CacheId cacheId; // the cache descriptor and root source are the logical provenance
+    double cell = 0;
+    cache::BoundingBox bounds; // minimum is the grid origin
+    std::uint64_t width = 0;
+    std::uint64_t height = 0;
+    DensityBuildMethod method = DensityBuildMethod::C1;
+    std::uint64_t tileSide = 0;
+    std::uint64_t constructionGroupSide = 0;
+};
+struct DensityDatasetDescriptor {
+    DensityMapId id;
+    QString relativePath;
+    std::uint32_t formatVersion = 0;
+    DensityFingerprint fingerprint;
+    std::optional<DatasetOmission> omission;
+};
+struct ProjectSnapshotV2 {
+    ProjectSnapshot project;
+    std::optional<DatasetOmission> pointCacheOmission;
+    std::optional<DensityMapId> activeDensityMapId;
+    std::vector<DensityMapMetadata> densityMaps;
+    std::vector<DensityDatasetDescriptor> densityDatasets;
+};
+
 // Metadata-only projection for a prospective destination. Does not save, copy, read a
 // dataset, establish a save baseline or assert the destination files are available.
+// These entry points are strictly v1, including all current Save/Open/Recovery callers.
 Result<ProjectSnapshot> captureSnapshot(const ProjectState &state, QUuid storageId, QUuid snapshotId);
 Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimits limits);
 Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits limits);
@@ -69,5 +109,13 @@ Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits li
 Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits);
 // Digest of the exact bytes decoded, assigned only on success (no second file read).
 Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, QByteArray *digest);
+
+// v2 projection uses caller-supplied fingerprints in catalog order; IDs must match.
+// This does not inspect the files or certify a fingerprint or dataset as available.
+Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    std::span<const DensityMapFingerprint> fingerprints, ManifestLimits limits);
+Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestLimits limits);
+Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimits limits);
+Result<ProjectSnapshotV2> readManifestV2(QIODevice &device, ManifestLimits limits, QByteArray *digest = nullptr);
 
 } // namespace cadcontour::persistence

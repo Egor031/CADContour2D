@@ -1549,10 +1549,10 @@ Native Windows GUI-приёмка и независимые проверки з�
 
 ### 28.4. Будущее расширение Density persistence (06.5)
 
-Этот подраздел задаёт требования к будущему расширению, а не реализованное поведение
-05.1–05.5B. Manifest v1 и Recovery задачи 05 остаются действующими в своей области.
-Новые dataset kinds и семантические поля требуют versioned manifest/codec extension;
-экспериментальный D layout не становится production schema автоматически.
+В 06.5-T1 реализован [headless codec manifest v2](project-manifest-v2-format.md).
+Он принимает метаданные каталога Density Map, включая ожидаемый отпечаток каждого D.
+Чтение datasets и получение отпечатков при Build относятся к 06.5-T2. Подключение
+v2 к рабочим Save/Open/Autosave/Recovery выполняется согласованно в 06.5-T5.
 
 Save/Open/Autosave/Recovery должны согласованно сохранять несколько immutable D,
 постоянные identities, `cell`, origin/mapping, source/build metadata, active version

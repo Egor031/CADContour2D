@@ -1,0 +1,22 @@
+{
+  "format": "CADContour2D",
+  "version": 1,
+  "projectId": "e3fa43cb-04a2-42be-ae60-91263ea74616",
+  "storageId": "bd1422a6-a982-471b-800d-b466154a2637",
+  "snapshotId": "a5b3c605-a6c7-40af-94d3-4096eb536293",
+  "units": "mm",
+  "parameters": {"cell": "0.10000000000000002"},
+  "source": {"path": "D:/Измерения/Деталь.xyz", "bytes": "9007199254740993", "lines": "20"},
+  "state": {"pointCacheId": "e7f25d97-cb8e-44d3-8760-682ad575c958"},
+  "datasets": [
+    {
+      "kind": "pointCache",
+      "formatVersion": 1,
+      "cacheId": "e7f25d97-cb8e-44d3-8760-682ad575c958",
+      "path": "data/bd1422a6-a982-471b-800d-b466154a2637/datasets/e7f25d97-cb8e-44d3-8760-682ad575c958.pc2dcache",
+      "pointCount": "3",
+      "hasNonZeroZ": false,
+      "bounds": {"minX": "-0", "minY": "-4.9406564584124654e-324", "maxX": "1", "maxY": "4.9406564584124654e-324"}
+    }
+  ]
+}

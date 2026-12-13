@@ -11,7 +11,6 @@ namespace {
 static_assert(std::numeric_limits<double>::is_iec559
               && std::numeric_limits<double>::digits == 53
               && std::numeric_limits<double>::max_exponent == 1024);
-constexpr std::uint64_t maxAxisSize = std::uint64_t{1} << 53;
 constexpr std::uint64_t cancellationInterval = 1024;
 constexpr double infinity = std::numeric_limits<double>::infinity();
 
@@ -37,7 +36,7 @@ std::optional<AxisValidation> planAxisValidation(double minimum, double maximum,
     double last = boundary(minimum, cell, upper);
     if (minimum < maximum) {
         while (last < maximum) {
-            if (upper == maxAxisSize)
+            if (upper == RasterGrid::maxAxisSize)
                 return std::nullopt;
             lower = upper;
             upper *= 2;
@@ -118,6 +117,18 @@ RasterGrid::RasterGrid(ModelPoint minimum, ModelPoint maximum, double cell,
                        std::uint64_t width, std::uint64_t height) noexcept
     : minimum_(minimum), maximum_(maximum), cell_(cell), width_(width), height_(height)
 {
+}
+
+bool RasterGrid::matchesAxisSize(double minimum, double maximum, double cell, std::uint64_t size) noexcept
+{
+    if (!validRange(minimum, maximum) || !std::isfinite(cell) || cell <= 0.0 || !size || size > maxAxisSize)
+        return false;
+    const auto last = boundary(minimum, cell, size);
+    if (!std::isfinite(last) || last <= minimum)
+        return false;
+    if (minimum == maximum)
+        return size == 1;
+    return boundary(minimum, cell, size - 1) < maximum && last >= maximum;
 }
 
 RasterGridResult RasterGrid::create(ModelPoint minimum, ModelPoint maximum, double cell,
