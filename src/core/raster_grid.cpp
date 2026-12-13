@@ -132,7 +132,7 @@ bool RasterGrid::matchesAxisSize(double minimum, double maximum, double cell, st
 }
 
 RasterGridResult RasterGrid::create(ModelPoint minimum, ModelPoint maximum, double cell,
-                                    const RasterGridValidation &validation)
+                                    const RasterGridValidation &validation, std::uint64_t *boundaryComparisons)
 {
     if (cancellationRequested(validation))
         return RasterGridError{RasterGridErrorCode::Cancelled, RasterGridAxis::None};
@@ -162,6 +162,8 @@ RasterGridResult RasterGrid::create(ModelPoint minimum, ModelPoint maximum, doub
         return *error;
     if (cancellationRequested(validation))
         return RasterGridError{RasterGridErrorCode::Cancelled, RasterGridAxis::None};
+    if (boundaryComparisons)
+        *boundaryComparisons = x->comparisons + y->comparisons; // already checked against the shared budget
     return RasterGrid(minimum, maximum, cell, x->size, y->size);
 }
 

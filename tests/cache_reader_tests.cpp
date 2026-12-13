@@ -28,11 +28,11 @@ namespace cadcontour::cache {
 class CacheReaderTestAccess {
 public:
     static void hook(CacheReader &r, Status (*fn)(CacheReader &, Operation)) { r.ioHook_ = fn; }
-    static QFile &file(CacheReader &r) { return r.file_; }
+    static QFile &file(CacheReader &r) { return *r.file_; }
     static auto statistics(const CacheReader &r) { return r.statistics_; }
     static auto reserve(const CacheReader &r) { return r.reserve_; }
     static Status shape(std::uint64_t pointPages, std::uint32_t height, std::uint64_t indexPages) {
-        CacheReader r(QString{});
+        CacheReader r(std::make_unique<QFile>());
         r.layout_.pointPages = pointPages;
         r.header_.index = {IndexKind::BoundingBoxTree, indexPages, indexPages - 1, height};
         return r.shape();

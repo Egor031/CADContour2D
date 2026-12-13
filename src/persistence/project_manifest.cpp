@@ -24,7 +24,11 @@ namespace {
 }
 Error resource()
 {
-    return {ErrorCode::ResourceExhausted, {}, QStringLiteral("Manifest admission budget exhausted")};
+    return {ErrorCode::ResourceExhausted, {}, QStringLiteral("Manifest admission budget exhausted"), 0, true};
+}
+Error allocationFailure()
+{
+    return {ErrorCode::ResourceExhausted, {}, QStringLiteral("Manifest allocation failed")};
 }
 QString uuidText(const auto &id)
 {
@@ -563,7 +567,7 @@ Result<ProjectSnapshot> captureSnapshot(const ProjectState &state, QUuid storage
         validate(s);
         return s;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
 Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimits limits)
@@ -578,7 +582,7 @@ Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimit
         preflight(bytes, limits);
         return bytes;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
 Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits limits)
@@ -597,15 +601,17 @@ Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits li
         validate(s);
         return s;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
-Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
-    std::span<const DensityMapFingerprint> fingerprints, ManifestLimits limits)
+namespace {
+
+Result<ProjectSnapshotV2> captureDensityCatalog(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    std::optional<std::span<const DensityMapFingerprint>> fingerprints, ManifestLimits limits)
 {
     try {
         const auto &catalog = state.densityMaps();
-        if (catalog.size() != fingerprints.size())
+        if (fingerprints && catalog.size() != fingerprints->size())
             fail(ErrorCode::InvalidReference, QStringLiteral("fingerprint"), QStringLiteral("Expected a fingerprint for every map"));
         auto remaining = admitV2Shape(catalog.size(), catalog.size(), limits);
         if (state.dataset()) admitText(remaining, state.dataset()->sourcePath.native().size());
@@ -619,7 +625,7 @@ Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid sto
         s.densityDatasets.reserve(catalog.size());
         for (std::size_t i = 0; i < catalog.size(); ++i) {
             const auto &[description, rough] = catalog[i];
-            if (!description || description->id != fingerprints[i].id)
+            if (!description || (fingerprints && description->id != (*fingerprints)[i].id))
                 fail(ErrorCode::InvalidReference, QStringLiteral("fingerprint"), QStringLiteral("Fingerprint does not identify this map"));
             if (rough.outerContour != ResultStatus::Missing || rough.holes != ResultStatus::Missing
                 || rough.holeGroups != ResultStatus::Missing)
@@ -635,14 +641,39 @@ Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid sto
                 fail(ErrorCode::InvalidReference, QStringLiteral("cacheId"), QStringLiteral("Map provenance differs from the imported source"));
             const auto lo = d.grid.minimum();
             const auto hi = d.grid.maximum();
+            DensityFingerprint fingerprint;
+            if (fingerprints) {
+                fingerprint = (*fingerprints)[i].fingerprint;
+            } else if (d.fingerprint) {
+                const auto &observed = *d.fingerprint;
+                const auto digest = QByteArray(reinterpret_cast<const char *>(observed.envelopeSha256.data()),
+                                               static_cast<qsizetype>(observed.envelopeSha256.size()));
+                fingerprint = {observed.fileSize, digest};
+            } else {
+                fail(ErrorCode::InvalidReference, QStringLiteral("fingerprint"), QStringLiteral("Map has no retained fingerprint"));
+            }
             s.densityMaps.push_back({d.id, source.cacheId, d.grid.cell(), {lo.x, lo.y, hi.x, hi.y},
                                      d.grid.width(), d.grid.height(), d.method, d.tileSide, d.constructionGroupSide});
-            s.densityDatasets.push_back({d.id, densityPath(storageId, d.id), d.formatVersion, fingerprints[i].fingerprint, {}});
+            s.densityDatasets.push_back({d.id, densityPath(storageId, d.id), d.formatVersion, std::move(fingerprint), {}});
         }
         validate(s);
         return s;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
+}
+
+} // namespace
+
+Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    ManifestLimits limits)
+{
+    return captureDensityCatalog(state, storageId, snapshotId, std::nullopt, limits);
+}
+
+Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    std::span<const DensityMapFingerprint> fingerprints, ManifestLimits limits)
+{
+    return captureDensityCatalog(state, storageId, snapshotId, fingerprints, limits);
 }
 
 Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestLimits limits)
@@ -660,7 +691,7 @@ Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestL
         preflight(bytes, limits);
         return bytes;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
 Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimits limits)
@@ -705,7 +736,7 @@ Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimit
         validate(s);
         return s;
     } catch (const Error &error) { return error; }
-      catch (const std::bad_alloc &) { return resource(); }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
 namespace {
@@ -738,7 +769,7 @@ Result<T> readManifestAs(QIODevice &device, ManifestLimits limits, QByteArray *d
         auto result = decode(bytes, limits);
         if (result && digest) *digest = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
         return result;
-    } catch (const std::bad_alloc &) { return resource(); }
+    } catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 } // namespace
 

@@ -1,4 +1,4 @@
-#include "project_open.h"
+#include "project_open_details.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -22,13 +22,16 @@ struct ReadLease {
     HANDLE handle = INVALID_HANDLE_VALUE;
     ~ReadLease() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 };
-bool sameMetadata(const cache::CacheMetadata &a, const cache::CacheMetadata &b)
+} // namespace
+
+bool detail::pointCacheMetadataMatches(const cache::CacheMetadata &a, const cache::CacheMetadata &b)
 {
     auto bits = [](double x) { return std::bit_cast<std::uint64_t>(x); };
     return a.id == b.id && a.pointCount == b.pointCount && a.hasNonZeroZ == b.hasNonZeroZ
         && bits(a.bounds.minX) == bits(b.bounds.minX) && bits(a.bounds.minY) == bits(b.bounds.minY)
         && bits(a.bounds.maxX) == bits(b.bounds.maxX) && bits(a.bounds.maxY) == bits(b.bounds.maxY);
 }
+namespace {
 Result<LoadedProject> probe(std::shared_ptr<SavedProject> saved, cache::ResourceLimits limits,
                            cache::CacheReader::CancelCheck cancel, void *context)
 {
@@ -76,7 +79,7 @@ Result<LoadedProject> probe(std::shared_ptr<SavedProject> saved, cache::Resource
                     availability->access = e.code == cache::ErrorCode::UnsupportedFormat ? CacheAccess::Unsupported
                         : e.code == cache::ErrorCode::CorruptCache || e.code == cache::ErrorCode::IncompleteCache
                             ? CacheAccess::Corrupt : CacheAccess::FileIO;
-                } else if (!sameMetadata(reader.value()->metadata(), descriptor.metadata)) {
+                } else if (!detail::pointCacheMetadataMatches(reader.value()->metadata(), descriptor.metadata)) {
                     availability->access = CacheAccess::Corrupt;
                     availability->cacheError = cache::makeError(cache::ErrorCode::CorruptCache,
                         cache::Phase::CacheRead, cache::Operation::Decode, QStringLiteral("Dataset metadata differs from manifest"));
@@ -107,12 +110,12 @@ Result<DatasetFileIdentity> observeDatasetFileIdentity(void *handle, std::uint32
     if (!GetFileInformationByHandle(handle, &info)) {
         const auto code = GetLastError();
         if (systemCode) *systemCode = code;
-        return systemError(QStringLiteral("Cannot read dataset file identity"), code);
+        return filesystemError(QStringLiteral("Cannot read dataset file identity"), code);
     }
     if (!GetFileInformationByHandleEx(handle, FileBasicInfo, &basic, sizeof(basic))) {
         const auto code = GetLastError();
         if (systemCode) *systemCode = code;
-        return systemError(QStringLiteral("Cannot read dataset basic file information"), code);
+        return filesystemError(QStringLiteral("Cannot read dataset basic file information"), code);
     }
     if (info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT))
         return Error{ErrorCode::InvalidReference, QStringLiteral("path"),
@@ -154,14 +157,18 @@ Result<std::shared_ptr<const SavedProject>> bindProjectSnapshot(ProjectSnapshot 
     saved->snapshot = std::move(snapshot);
     saved->manifestDigest = std::move(digest);
     saved->manifestPath = std::move(path);
-    const auto &s = saved->snapshot;
+    saved->content = detail::bindPointCache(saved->snapshot, root);
+    return std::shared_ptr<const SavedProject>(std::move(saved));
+}
+
+ImportedDataset detail::bindPointCache(const ProjectSnapshot &s, const QString &root)
+{
     const auto &d = s.datasets.at(0);
-    saved->content = ImportedDataset{d.metadata.id,
+    return ImportedDataset{d.metadata.id,
         std::make_shared<const DatasetLocation>(DatasetLocation{
             s.storageId.toString(QUuid::WithoutBraces).toStdString(), root.toStdWString(), d.relativePath.toStdWString()}),
         s.source.path.toStdWString(), s.source.bytes, s.source.lines, d.metadata.pointCount,
         {d.metadata.bounds.minX, d.metadata.bounds.minY}, {d.metadata.bounds.maxX, d.metadata.bounds.maxY}, d.metadata.hasNonZeroZ};
-    return std::shared_ptr<const SavedProject>(std::move(saved));
 }
 
 Result<LoadedProject> recheckPointCache(const SavedProject &saved, cache::ResourceLimits limits,

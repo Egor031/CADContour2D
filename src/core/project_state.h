@@ -1,6 +1,7 @@
 #pragma once
 
 #include "command_result.h"
+#include "density_file_fingerprint.h"
 #include "imported_dataset.h"
 #include "project_id.h"
 #include "raster_grid.h"
@@ -34,6 +35,7 @@ struct DensityMapDescription {
     std::uint32_t formatVersion;
     std::uint64_t tileSide;
     std::uint64_t constructionGroupSide;
+    std::optional<DensityFileFingerprint> fingerprint = std::nullopt;
 };
 
 struct DensityRoughState {
@@ -69,6 +71,7 @@ public:
     // Entry references are local to the catalog. Copy an entry or its
     // description to retain it across builds or session replacement.
     const std::vector<DensityMapEntry> &densityMaps() const noexcept { return densityMaps_; }
+    std::shared_ptr<const DensityMapDescription> densityMap(DensityMapId id) const noexcept;
     DensityRoughState *densityRoughState(DensityMapId id) noexcept;
     const DensityRoughState *densityRoughState(DensityMapId id) const noexcept;
     std::optional<DensityMapId> activeDensityMapId() const noexcept

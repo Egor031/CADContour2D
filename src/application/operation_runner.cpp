@@ -39,6 +39,7 @@ bool validDensityTransport(const WorkerDensityProduct &p, double cell)
     return p.directory && p.directory.path() == p.ready.directory
         && !path.isEmpty() && path == p.data.file.path()
         && QFileInfo(path).path() == p.directory.path()
+        && p.data.fingerprint == p.ready.fingerprint
         && p.data.cacheId == p.source.id && p.data.pointCount == p.source.pointCount
         && sameCacheMetadata(p.source, p.ready.source)
         && sameBits(grid.minimum().x, bounds.minX) && sameBits(grid.minimum().y, bounds.minY)

@@ -15,5 +15,10 @@ struct ResolvedDatasetPath {
 // internal links. Checks existing parents of absent files. No directories are created.
 // This is a path observation, not a handle lease: recheck immediately before future I/O.
 Result<ResolvedDatasetPath> resolveDatasetPath(const QString &projectDirectory, const QString &relativePath);
+// For an already canonical root. Does not follow a new reparse point at the root.
+Result<ResolvedDatasetPath> resolveDatasetPathAtCanonicalRoot(const QString &directory, const QString &relativePath);
+
+Error filesystemError(const QString &detail, std::uint32_t systemCode, QString field = {});
+bool missingFileError(std::uint32_t systemCode) noexcept;
 
 } // namespace cadcontour::persistence

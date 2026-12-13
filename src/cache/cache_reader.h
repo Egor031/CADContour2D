@@ -29,6 +29,10 @@ public:
     static Result<std::unique_ptr<CacheReader>> open(
         const QString &path, ResourceLimits limits,
         CancelCheck cancel = nullptr, void *context = nullptr, const OpenCheck &check = {});
+    // Uses the caller's already-opened read-only unbuffered device. Takes ownership
+    // of its read lease and does not open the path or any other file.
+    static Result<std::unique_ptr<CacheReader>> openProtected(
+        std::unique_ptr<QFile> file, ResourceLimits limits, CancelCheck cancel = nullptr, void *context = nullptr);
     ~CacheReader() = default;
     CacheReader(const CacheReader &) = delete;
     CacheReader &operator=(const CacheReader &) = delete;
@@ -55,7 +59,9 @@ private:
         std::array<IndexEntry, format::indexCapacity> entries;
         std::uint32_t count = 0, next = 0;
     };
-    explicit CacheReader(const QString &path) : file_(path) {}
+    explicit CacheReader(std::unique_ptr<QFile> file) : file_(std::move(file)) {}
+    static Result<std::unique_ptr<CacheReader>> prepare(std::unique_ptr<QFile> file, ResourceLimits limits,
+        CancelCheck cancel, void *context, const OpenCheck &check);
     Status initialize(ResourceLimits limits, const OpenCheck &check);
     Status envelope(bool initial);
     Status shape();
@@ -70,7 +76,7 @@ private:
                                 const Sink &sink, CancelCheck cancel, void *context);
     void begin(Phase phase, CancelCheck cancel, void *context);
 
-    QFile file_;
+    std::unique_ptr<QFile> file_;
     CacheHeader header_;
     FileLayout layout_;
     // More than enough even for a binary hierarchy in the qint64 file range.

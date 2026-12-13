@@ -292,7 +292,8 @@ OperationWork densityBuildWork(std::shared_ptr<const DatasetLocation> location,
                 : WorkerOutcome::failed(std::move(failure));
         }
         auto &product = std::get<density::BuildProduct>(result);
-        DensityReadyProduct ready{product.file.path(), directory.path(), expected, product.grid, limits, product.metrics};
+        DensityReadyProduct ready{product.file.path(), directory.path(), product.fingerprint,
+                                  expected, product.grid, limits, product.metrics};
         return WorkerOutcome::success(std::make_unique<WorkerDensityProduct>(
             WorkerDensityProduct{std::move(directory), std::move(product), std::move(ready), expected, limits}));
     };

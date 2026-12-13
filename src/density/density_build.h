@@ -100,6 +100,7 @@ struct BuildError {
 
 struct BuildProduct {
     cache::PublishedFile file;
+    DensityFileFingerprint fingerprint;
     cache::CacheId cacheId;
     std::uint64_t pointCount;
     RasterGrid grid;

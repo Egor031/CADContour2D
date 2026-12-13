@@ -1,6 +1,7 @@
 #include "density/density_tile_store.h"
 #include "cache_file_test_access.h"
 
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
 #include <QTemporaryDir>
@@ -195,6 +196,12 @@ QByteArray makeFixture(TileDimensions dimensions, std::span<const FixtureTile> t
     return bytes;
 }
 
+QByteArray fingerprintBytes(const cadcontour::DensityFileFingerprint &fingerprint)
+{
+    return QByteArray(reinterpret_cast<const char *>(fingerprint.envelopeSha256.data()),
+                      fingerprint.envelopeSha256.size());
+}
+
 TileDimensions shapeOf(TileDimensions dimensions, TileKey key)
 {
     return {std::min(fixtureTileSide, dimensions.width - key.x * fixtureTileSide),
@@ -305,6 +312,7 @@ TEST(DensityTileStore, WriterPreservesGroupOrderAndReaderUsesSortedKeys)
         ASSERT_FALSE((*writer)->append(key, values));
     }
     ASSERT_FALSE(QFile::exists(path));
+    EXPECT_FALSE((*writer)->fingerprint());
     auto published = (*writer)->finish();
     auto *guard = std::get_if<cadcontour::cache::PublishedFile>(&published);
     ASSERT_NE(guard, nullptr) << std::get<Error>(published).detail.toStdString();
@@ -331,6 +339,11 @@ TEST(DensityTileStore, WriterPreservesGroupOrderAndReaderUsesSortedKeys)
     ASSERT_EQ(indexOffset, static_cast<std::uint64_t>(serialized.size()) - oracle.size() * indexEntryBytes);
     const auto indexBytes = serialized.sliced(static_cast<qsizetype>(indexOffset));
     EXPECT_EQ(getLittle(serialized, indexCrcField, 4), checksum(indexBytes));
+    const auto fingerprint = (*writer)->fingerprint();
+    ASSERT_TRUE(fingerprint);
+    EXPECT_EQ(fingerprint->fileSize, static_cast<std::uint64_t>(serialized.size()));
+    EXPECT_EQ(fingerprintBytes(*fingerprint),
+              QCryptographicHash::hash(serialized.first(headerBytes) + indexBytes, QCryptographicHash::Sha256));
     qsizetype payloadOffset = headerBytes;
     for (std::size_t index = 0; index < physicalOrder.size(); ++index) {
         SCOPED_TRACE(index);
@@ -356,6 +369,7 @@ TEST(DensityTileStore, WriterPreservesGroupOrderAndReaderUsesSortedKeys)
     auto opened = TileReader::open(path, budgets);
     auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
     ASSERT_NE(reader, nullptr) << std::get<Error>(opened).detail.toStdString();
+    EXPECT_EQ((*reader)->fingerprint(), *fingerprint);
     ASSERT_EQ((*reader)->storedTileCount(), oracle.size());
     for (std::size_t index = 0; index < physicalOrder.size(); ++index) {
         expectStoredKey(**reader, index, {index % 4, index / 4});
@@ -382,11 +396,17 @@ TEST(DensityTileStore, ExplicitZeroBlocksOmitPayloadAndGuardDiscardsCompletedFil
         auto movedGuard = std::move(*guard);
         EXPECT_EQ(movedGuard.path(), path);
         EXPECT_EQ(artifacts(directory), QStringList{QStringLiteral("zero.density")});
-        EXPECT_EQ(readFile(path), makeFixture({259, 261}, {}));
+        const auto serialized = readFile(path);
+        EXPECT_EQ(serialized, makeFixture({259, 261}, {}));
+        const auto fingerprint = (*writer)->fingerprint();
+        ASSERT_TRUE(fingerprint);
+        EXPECT_EQ(fingerprint->fileSize, static_cast<std::uint64_t>(headerBytes));
+        EXPECT_EQ(fingerprintBytes(*fingerprint), QCryptographicHash::hash(serialized, QCryptographicHash::Sha256));
 
         auto opened = TileReader::open(path, budgets);
         auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
         ASSERT_NE(reader, nullptr);
+        EXPECT_EQ((*reader)->fingerprint(), *fingerprint);
         EXPECT_EQ((*reader)->storedTileCount(), 0u);
         EXPECT_FALSE((*reader)->storedKey(0));
         expectTile(**reader, {1, 1}, {3, 5}, zeros);
@@ -652,6 +672,42 @@ TEST(DensityTileStore, RejectsDamagedPayloadOnlyWhenThatTileIsRead)
     }
 }
 
+TEST(DensityTileStore, ProtectedOpenFingerprintsEnvelopeWithoutDecodingPayload)
+{
+    QTemporaryDir directory;
+    ASSERT_TRUE(directory.isValid());
+    const auto path = directory.filePath(QStringLiteral("limited.density"));
+    const std::array<std::uint64_t, 1> values{42};
+    const auto tile = makeFixtureTile({1, 1}, 4, countBytes(values, 4));
+    auto bytes = makeFixture({257, 257}, std::span{&tile, 1});
+    const auto expected = QCryptographicHash::hash(bytes.first(headerBytes) + bytes.last(indexEntryBytes),
+                                                   QCryptographicHash::Sha256);
+    flipByte(bytes, headerBytes + tile.stream.size() - 1);
+    ASSERT_TRUE(writeFile(path, bytes));
+
+    auto file = std::make_unique<QFile>(path);
+    ASSERT_TRUE(file->open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+    IoMetrics io;
+    auto opened = TileReader::openProtected(std::move(file), {budgets.indexBytes, 0, budgets.fileBytes}, {}, &io);
+    auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
+    ASSERT_NE(reader, nullptr) << std::get<Error>(opened).detail.toStdString();
+    EXPECT_EQ(fingerprintBytes((*reader)->fingerprint()), expected);
+    EXPECT_EQ(io.envelopeBytes, headerBytes);
+    EXPECT_EQ(io.indexBytes, indexEntryBytes);
+    EXPECT_EQ(io.payloadCalls, 0u);
+    EXPECT_EQ(io.payloadBytes, 0u);
+    EXPECT_EQ(io.peakCodecBytes, 0u);
+    reader->reset();
+
+    file = std::make_unique<QFile>(path);
+    ASSERT_TRUE(file->open(QIODevice::ReadOnly | QIODevice::Unbuffered));
+    opened = TileReader::openProtected(std::move(file), budgets);
+    reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
+    ASSERT_NE(reader, nullptr) << std::get<Error>(opened).detail.toStdString();
+    expectError((*reader)->read({1, 1}), ErrorCode::Corrupt);
+    expectTile(**reader, {0, 1}, {256, 1}, tileValues({256, 1}));
+}
+
 TEST(DensityTileStore, BudgetsRefuseIndexCodecAndOutputIncludingFutureIndex)
 {
     QTemporaryDir directory;
@@ -898,6 +954,7 @@ TEST(DensityTileStore, CancellationAfterReadbackAtPublishGateDeletesStaging)
     EXPECT_EQ(error->code, ErrorCode::Cancelled);
     EXPECT_EQ(error->phase, Phase::Publish);
     EXPECT_EQ((*writer)->readbackMetrics().indexBytes, 32u);
+    EXPECT_FALSE((*writer)->fingerprint());
     EXPECT_TRUE(std::holds_alternative<Error>((*writer)->finish()));
     EXPECT_TRUE(artifacts(directory).isEmpty());
 }

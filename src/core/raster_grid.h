@@ -43,8 +43,10 @@ public:
     static bool matchesAxisSize(double minimum, double maximum, double cell, std::uint64_t size) noexcept;
 
     // Uses binary64 round-to-nearest, ties-to-even, with subnormals enabled.
+    // On success, reports the exact work spent by both axes, including zero on the fast path.
     static std::variant<RasterGrid, RasterGridError> create(
-        ModelPoint minimum, ModelPoint maximum, double cell, const RasterGridValidation &validation);
+        ModelPoint minimum, ModelPoint maximum, double cell, const RasterGridValidation &validation,
+        std::uint64_t *boundaryComparisons = nullptr);
 
     ModelPoint origin() const noexcept { return minimum_; }
     ModelPoint minimum() const noexcept { return minimum_; }

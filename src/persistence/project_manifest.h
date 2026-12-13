@@ -16,12 +16,15 @@ namespace cadcontour::persistence {
 
 enum class ErrorCode {
     InvalidJson, UnsupportedVersion, UnsupportedFormat, MissingField, InvalidType,
-    NumericRange, InvalidValue, InconsistentState, InvalidReference, ResourceExhausted, FileIO
+    NumericRange, InvalidValue, InconsistentState, InvalidReference, ResourceExhausted, FileIO,
+    BudgetExceeded, Cancelled
 };
 struct Error {
     ErrorCode code;
     QString field;
     QString detail;
+    std::uint32_t systemCode = 0;
+    bool admissionBudgetExceeded = false;
 };
 template<class T> class Result {
 public:
@@ -110,8 +113,10 @@ Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits);
 // Digest of the exact bytes decoded, assigned only on success (no second file read).
 Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, QByteArray *digest);
 
-// v2 projection uses caller-supplied fingerprints in catalog order; IDs must match.
-// This does not inspect the files or certify a fingerprint or dataset as available.
+// v2 projection uses the catalog's retained fingerprints. It performs no dataset I/O.
+Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    ManifestLimits limits);
+// Explicit fingerprints are in catalog order and must identify each map.
 Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid storageId, QUuid snapshotId,
     std::span<const DensityMapFingerprint> fingerprints, ManifestLimits limits);
 Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestLimits limits);

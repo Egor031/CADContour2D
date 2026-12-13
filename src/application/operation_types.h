@@ -117,6 +117,7 @@ struct WorkerImportProduct {
 struct DensityReadyProduct {
     QString path;
     QString directory;
+    DensityFileFingerprint fingerprint;
     cache::CacheMetadata source;
     RasterGrid grid;
     density::BuildLimits limits;

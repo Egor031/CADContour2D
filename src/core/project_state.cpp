@@ -50,6 +50,12 @@ const DensityMapEntry *ProjectState::densityMapEntry(DensityMapId id) const noex
     return entry == densityMaps_.end() ? nullptr : &*entry;
 }
 
+std::shared_ptr<const DensityMapDescription> ProjectState::densityMap(DensityMapId id) const noexcept
+{
+    const auto *entry = densityMapEntry(id);
+    return entry ? entry->description : nullptr;
+}
+
 const DensityRoughState *ProjectState::densityRoughState(DensityMapId id) const noexcept
 {
     const auto *entry = densityMapEntry(id);

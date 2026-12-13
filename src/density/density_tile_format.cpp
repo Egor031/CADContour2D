@@ -1,8 +1,10 @@
 #include "density_tile_format.h"
 
+#include <QCryptographicHash>
 #include <zlib.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <new>
 
@@ -189,10 +191,13 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
     if (const auto *error = std::get_if<Error>(&decoded)) return *error;
     const auto header = std::get<Header>(decoded);
 
+    QCryptographicHash hash(QCryptographicHash::Sha256);
+    hash.addData(QByteArrayView(reinterpret_cast<const char *>(headerData.data()),
+                                static_cast<qsizetype>(headerData.size())));
     std::uint32_t indexCrc = 0;
     std::uint64_t payloadOffset = headerBytes;
     std::uint64_t sortPeakBytes = 0;
-    Envelope envelope{header, {}, 0};
+    Envelope envelope{header, {}, 0, {}};
     if (header.count != 0) {
         const auto storedBytes = cache::checked::multiply(header.count, sizeof(Entry));
         const std::uint64_t sortScratchBytes = header.count > 1 ? sizeof(Entry) : 0;
@@ -234,6 +239,8 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
                 ++metrics.indexCalls;
                 metrics.indexBytes += size;
                 indexCrc = crc32(block, indexCrc);
+                hash.addData(QByteArrayView(reinterpret_cast<const char *>(block.data()),
+                                            static_cast<qsizetype>(block.size())));
                 for (std::size_t i = 0; i < size; i += entryBytes) {
                     auto &entry = envelope.entries[position];
                     if (auto error = decodeEntry(block.subspan(i, entryBytes), header, payloadOffset,
@@ -272,6 +279,9 @@ Result<Envelope> validateEnvelope(QIODevice &device, std::uint64_t fileSize, Til
                          {}, header.indexOffset};
     }
     metrics.storedTiles = header.count;
+    envelope.fingerprint.fileSize = fileSize;
+    std::memcpy(envelope.fingerprint.envelopeSha256.data(), hash.resultView().data(),
+                envelope.fingerprint.envelopeSha256.size());
     return envelope;
 }
 

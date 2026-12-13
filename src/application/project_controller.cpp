@@ -815,7 +815,7 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
 
     DensityMapEntry candidate{std::make_shared<const DensityMapDescription>(DensityMapDescription{
         version, product->path.toStdWString(), product->grid, input.dataset, DensityBuildMethod::C1,
-        density::tileFormatVersion, density::tileSide, density::constructionGroupSide}), {}};
+        density::tileFormatVersion, density::tileSide, density::constructionGroupSide, product->fingerprint}), {}};
     auto &maps = state.densityMaps_;
     if (maps.size() == maps.capacity()) {
         if (maps.size() == maps.max_size()) throw std::length_error("density map capacity exhausted");

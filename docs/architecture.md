@@ -1551,8 +1551,15 @@ Native Windows GUI-приёмка и независимые проверки з�
 
 В 06.5-T1 реализован [headless codec manifest v2](project-manifest-v2-format.md).
 Он принимает метаданные каталога Density Map, включая ожидаемый отпечаток каждого D.
-Чтение datasets и получение отпечатков при Build относятся к 06.5-T2. Подключение
-v2 к рабочим Save/Open/Autosave/Recovery выполняется согласованно в 06.5-T5.
+В 06.5-T2 общий валидатор D получает отпечаток во время защищённого readback Build.
+Immutable Ready и принятая карта удерживают этот отпечаток вместе с физической
+привязкой и build-time provenance. Headless `loadProjectV2` на worker читает
+manifest, проверяет все сетки с общим бюджетом и последовательно наблюдает
+доступность Point Cache и каждой карты. В candidate переходят метаданные и
+проверенные сетки. Аналитический Reader открывает сохранённую привязку после
+повторной проверки и удерживает read guard на проверенном файловом объекте.
+[Интерфейс и бюджеты Open v2](project-manifest-v2-format.md#подготовка-open-v2).
+Подключение v2 к рабочим Save/Open/Autosave/Recovery выполняется в 06.5-T5.
 
 Save/Open/Autosave/Recovery должны согласованно сохранять несколько immutable D,
 постоянные identities, `cell`, origin/mapping, source/build metadata, active version

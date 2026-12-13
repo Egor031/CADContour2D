@@ -435,6 +435,24 @@ TEST_F(DensityControllerLifecycle, RunnerRejectsMixedProductAndControllerRejects
     expectFixtureCounts(mapPath(controller.densityMaps().back()));
 }
 
+TEST_F(DensityControllerLifecycle, RunnerRejectsMismatchedFingerprintAndDiscardsFiles)
+{
+    ASSERT_NO_FATAL_FAILURE(buildFirst());
+    OperationTestAccess::densityWork(controller, [](auto &outcome, const auto &, const auto &) {
+        ASSERT_TRUE(outcome.density);
+        outcome.density->ready.fingerprint.envelopeSha256.front() ^= std::byte{1};
+    });
+    ASSERT_EQ(controller.startDensityBuild().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(controller));
+    OperationTestAccess::densityWork(controller, {});
+    EXPECT_EQ(controller.operation().status, OperationStatus::Failed);
+    EXPECT_EQ(controller.operation().decision, PublicationDecision::Discard);
+    ASSERT_TRUE(controller.operation().failure);
+    EXPECT_EQ(controller.operation().failure->reason, FailureReason::InvalidProduct);
+    preserved();
+    ASSERT_NO_FATAL_FAILURE(accept());
+}
+
 TEST_F(DensityControllerLifecycle, DirectoryCleanupDiagnosticsPreserveGateFailureCancelledAndDiscarded)
 {
     ASSERT_NO_FATAL_FAILURE(buildFirst());

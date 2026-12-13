@@ -1,11 +1,14 @@
 #include "cache/cache_writer.h"
 #include "density/density_build.h"
+#include "persistence/project_open_v2.h"
+#include "persistence/project_storage.h"
 
 #include <QByteArray>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QTemporaryDir>
@@ -14,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -29,6 +33,7 @@
 namespace {
 
 namespace cache = cadcontour::cache;
+namespace persistence = cadcontour::persistence;
 using namespace cadcontour::density;
 using Clock = std::chrono::steady_clock;
 using U64 = std::uint64_t;
@@ -52,6 +57,8 @@ constexpr BuildLimits limits{
 };
 constexpr TileBudgets tileBudgets{limits.writerIndexBytes, limits.writerCodecBytes, limits.outputBytes};
 constexpr cache::ResourceLimits readLimits{limits.readerBytes, 0, 1};
+constexpr persistence::OpenV2Limits openLimits{{MiB, 4096, 32}, {limits.readerBytes, 0, 2},
+    {limits.writerIndexBytes, 0, limits.outputBytes}, 0};
 
 void require(bool condition, const char *reason)
 {
@@ -73,6 +80,14 @@ T take(Result<T> result)
     if (const auto *error = std::get_if<Error>(&result))
         throw std::runtime_error(error->detail.toStdString());
     return std::get<T>(std::move(result));
+}
+
+template<class T>
+T take(persistence::Result<T> result)
+{
+    if (!result)
+        throw std::runtime_error(result.error().detail.toStdString());
+    return std::move(result.value());
 }
 
 struct Profile {
@@ -381,6 +396,121 @@ QJsonObject build(const Profile &profile, const QDir &directory, const QString &
     return report;
 }
 
+template<class Id>
+Id domainId(const QUuid &uuid)
+{
+    Id id;
+    const auto bytes = uuid.toRfc4122();
+    std::memcpy(id.bytes.data(), bytes.constData(), id.bytes.size());
+    return id;
+}
+
+QJsonArray measureOpen(const Profile &profile, const QString &path, std::size_t mapCount)
+{
+    QJsonArray trials;
+    for (int trial = 0; trial < 4; ++trial) {
+        const auto cpu = processCpu();
+        const auto start = Clock::now();
+        const auto loaded = take(persistence::loadProjectV2(path, openLimits));
+        const auto finished = Clock::now();
+        QJsonObject timing;
+        addTiming(timing, finished - start, cpu);
+        const auto &cacheAccess = loaded.pointCacheAvailability;
+        require(cacheAccess.access == persistence::CacheAccess::AvailableLimited
+                && loaded.pointCacheIdentity && cacheAccess.reads.pointPages == 0
+                && cacheAccess.reads.returnedRecords == 0, "Open accessed point pages or lost the cache");
+        require(loaded.densityMaps.size() == mapCount && loaded.boundaryComparisons == 0
+                && loaded.peakOpenFiles <= openLimits.pointCache.maxOpenFiles,
+                "Open changed the catalog size or exceeded its worker budget");
+        timing["cacheIo"] = cacheIo(cacheAccess.reads);
+        timing["peakOpenFiles"] = static_cast<qint64>(loaded.peakOpenFiles);
+        timing["boundaryComparisons"] = static_cast<qint64>(loaded.boundaryComparisons);
+        QJsonArray maps;
+        U64 peakIndexBytes = 0;
+        for (const auto &map : loaded.densityMaps) {
+            const auto &available = map.availability;
+            const auto &io = available.reads;
+            require(available.access == persistence::DatasetAccess::AvailableLimited && available.identity
+                    && io.envelopeBytes == 80 && io.envelopeCalls == 1
+                    && io.indexBytes == 32 * profile.storedTiles() && io.indexCalls == 1
+                    && io.storedTiles == profile.storedTiles() && io.payloadBytes == 0
+                    && io.payloadCalls == 0 && io.peakCodecBytes == 0, "Open did more than bounded D metadata I/O");
+            peakIndexBytes = std::max(peakIndexBytes, io.peakIndexBytes);
+            maps.append(tileIo(io));
+        }
+        timing["peakDensityIndexBytes"] = static_cast<qint64>(peakIndexBytes);
+        timing["densityIo"] = maps;
+        trials.append(timing);
+    }
+    return trials;
+}
+
+QJsonObject openProjects(const Profile &profile, const QDir &directory, const QDir &project)
+{
+    constexpr std::size_t mapCount = 3;
+    const auto metadata = expectedMetadata(profile, directory);
+    persistence::ProjectSnapshotV2 snapshot;
+    auto &base = snapshot.project;
+    base.projectId = domainId<cadcontour::ProjectId>(QUuid::createUuid());
+    base.storageId = QUuid::createUuid();
+    base.snapshotId = QUuid::createUuid();
+    base.source = {project.filePath(QStringLiteral("source.xyz")), pointCount * 8, pointCount};
+    base.pointCacheId = metadata.id;
+    const auto cacheSlot = persistence::pointCacheRelativePath(base.storageId, metadata.id);
+    base.datasets.push_back({cacheSlot, metadata});
+    const auto projectCache = project.filePath(cacheSlot);
+    require(QDir().mkpath(QFileInfo(projectCache).absolutePath())
+            && QFile::copy(cachePath(profile, directory), projectCache),
+            "cannot place benchmark Point Cache in the project slot");
+
+    QJsonArray buildReadback;
+    for (std::size_t ordinal = 0; ordinal < mapCount; ++ordinal) {
+        const auto uuid = QUuid::createUuid();
+        const auto id = domainId<cadcontour::DensityMapId>(uuid);
+        const auto slot = QFileInfo(cacheSlot).path() + u'/' + uuid.toString(QUuid::WithoutBraces)
+            + QStringLiteral(".pc2ddensity");
+        auto result = buildDensityMap({projectCache, metadata, 1, project.absolutePath(), project.filePath(slot), limits});
+        if (const auto *failure = std::get_if<BuildError>(&result))
+            throw std::runtime_error(failure->detail.toStdString());
+        auto &built = std::get<BuildProduct>(result);
+        const auto &fp = built.fingerprint;
+        const QByteArray hash(reinterpret_cast<const char *>(fp.envelopeSha256.data()),
+                              static_cast<qsizetype>(fp.envelopeSha256.size()));
+        snapshot.densityMaps.push_back({id, metadata.id, 1, metadata.bounds, built.grid.width(), built.grid.height(),
+            cadcontour::DensityBuildMethod::C1, tileSide, constructionGroupSide});
+        snapshot.densityDatasets.push_back({id, slot, tileFormatVersion, {fp.fileSize, hash}, {}});
+        built.file.releaseToOwner();
+        const auto &io = built.metrics.readback;
+        require(io.envelopeBytes == 80 && io.envelopeCalls == 1 && io.indexBytes == 32 * profile.storedTiles()
+                && io.payloadBytes == 0 && io.payloadCalls == 0, "Build readback changed its transfer volume");
+        buildReadback.append(tileIo(io));
+    }
+    snapshot.activeDensityMapId = snapshot.densityMaps.front().id;
+
+    auto single = snapshot;
+    single.densityMaps.resize(1);
+    single.densityDatasets.resize(1);
+    single.project.snapshotId = QUuid::createUuid();
+    const auto writeManifest = [&](const QString &name, const persistence::ProjectSnapshotV2 &content) {
+        const auto bytes = take(persistence::encodeManifestV2(content, openLimits.manifest));
+        const auto path = project.filePath(name);
+        QFile manifest(path);
+        require(manifest.open(QIODevice::WriteOnly | QIODevice::NewOnly)
+                && manifest.write(bytes) == bytes.size() && manifest.flush(), "cannot write benchmark manifest");
+        return path;
+    };
+    const auto singlePath = writeManifest(QStringLiteral("single.pc2dproj"), single);
+    const auto multiPath = writeManifest(QStringLiteral("catalog.pc2dproj"), snapshot);
+    QJsonObject report;
+    report["single"] = measureOpen(profile, singlePath, 1);
+    report["catalog"] = measureOpen(profile, multiPath, mapCount);
+    report["buildReadbackIo"] = buildReadback;
+    const auto counts = prepareCounts(profile);
+    for (const auto &dataset : snapshot.densityDatasets)
+        verify(profile, counts, project.filePath(dataset.relativePath));
+    return report;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -388,7 +518,7 @@ int main(int argc, char **argv)
     const QCoreApplication app(argc, argv);
     const auto args = app.arguments();
     if (args.size() != 4 || !QFileInfo(args[3]).isDir()) {
-        std::cerr << "Usage: density_build_benchmark <prepare|build|read|write> "
+        std::cerr << "Usage: density_build_benchmark <prepare|build|read|write|open> "
                      "<sparse-small|sparse-large|many> <existing-work-directory>\n";
         return 2;
     }
@@ -408,6 +538,8 @@ int main(int argc, char **argv)
                 report = readOnly(profile, directory);
             } else if (mode == QStringLiteral("write")) {
                 report = writeOnly(profile, run.filePath(QStringLiteral("counts.dct")));
+            } else if (mode == QStringLiteral("open")) {
+                report = openProjects(profile, directory, QDir(run.path()));
             } else {
                 throw std::runtime_error("unknown benchmark mode");
             }

@@ -45,10 +45,11 @@ add_dependencies(save_tests save_crash_probe)
 gtest_discover_tests(save_tests DISCOVERY_MODE PRE_TEST TEST_PREFIX SaveApplication.
     PROPERTIES LABELS production TIMEOUT 90)
 
-add_executable(persistence_tests persistence_tests.cpp)
+add_executable(persistence_tests persistence_tests.cpp project_open_v2_tests.cpp)
 set_target_properties(persistence_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
-target_link_libraries(persistence_tests PRIVATE cadcontour_persistence GTest::gtest_main)
+target_link_libraries(persistence_tests PRIVATE cadcontour_persistence cadcontour_io GTest::gtest_main)
 target_compile_options(persistence_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
+target_compile_definitions(persistence_tests PRIVATE OPEN_V2_TEST_WORKSPACE="${CMAKE_BINARY_DIR}")
 foreach(manifest_test_target IN ITEMS persistence_tests open_tests recovery_tests)
     target_compile_definitions(${manifest_test_target} PRIVATE
         MANIFEST_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/persistence")
@@ -110,7 +111,7 @@ gtest_discover_tests(density_build_tests DISCOVERY_MODE PRE_TEST
 
 add_executable(density_build_benchmark EXCLUDE_FROM_ALL density_build_benchmark.cpp)
 set_target_properties(density_build_benchmark PROPERTIES AUTOMOC OFF AUTOUIC OFF)
-target_link_libraries(density_build_benchmark PRIVATE cadcontour_density)
+target_link_libraries(density_build_benchmark PRIVATE cadcontour_density cadcontour_persistence)
 target_compile_options(density_build_benchmark PRIVATE /W4 /permissive- /fp:precise /utf-8)
 
 add_executable(density_tile_benchmark EXCLUDE_FROM_ALL density_tile_benchmark.cpp)

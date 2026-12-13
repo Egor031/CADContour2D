@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cache/cache_file.h"
+#include "core/density_file_fingerprint.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -107,6 +108,8 @@ public:
 
     const IoMetrics &metrics() const noexcept;
     const IoMetrics &readbackMetrics() const noexcept;
+    // Available after successful protected readback and publication.
+    std::optional<DensityFileFingerprint> fingerprint() const noexcept;
 
 private:
     friend class TileWriterTestAccess;
@@ -122,9 +125,15 @@ public:
     // Open validates the complete header and index. Read each stored key for full validation.
     static Result<std::unique_ptr<TileReader>> open(
         const QString &path, TileBudgets budgets, const Cancel &cancel = {});
+    // Takes the caller's verified read guard as an owning, read-only unbuffered
+    // file. Validation and tile reads use that same file object.
+    static Result<std::unique_ptr<TileReader>> openProtected(
+        std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel = {},
+        IoMetrics *openMetrics = nullptr);
     ~TileReader();
 
     TileDimensions dimensions() const noexcept;
+    DensityFileFingerprint fingerprint() const noexcept;
     const IoMetrics &metrics() const noexcept;
     std::size_t storedTileCount() const noexcept;
     // Keys are ordered by (Y, X). An ordinal outside the stored index has no key.
@@ -132,6 +141,8 @@ public:
     Result<TileCounts> read(TileKey key, const Cancel &cancel = {});
 
 private:
+    static Result<std::unique_ptr<TileReader>> openFile(
+        std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel, IoMetrics &metrics);
     struct Impl;
     explicit TileReader(std::unique_ptr<Impl> impl) noexcept;
     std::unique_ptr<Impl> impl_;

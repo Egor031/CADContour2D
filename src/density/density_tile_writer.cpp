@@ -54,6 +54,7 @@ struct TileWriter::Impl {
     TileBudgets budgets;
     IoMetrics writes;
     IoMetrics readback;
+    std::optional<DensityFileFingerprint> fingerprint;
     std::unique_ptr<Entry[]> entries;
     std::size_t size = 0;
     std::size_t capacity = 0;
@@ -243,7 +244,8 @@ struct TileWriter::Impl {
             Impl &writer;
             const Cancel &cancel;
             Status validationError;
-        } context{*this, cancel, {}};
+            DensityFileFingerprint fingerprint;
+        } context{*this, cancel, {}, {}};
         const auto validate = [](QIODevice &device, std::uint64_t size, void *data) -> cache::Status {
             auto &ctx = *static_cast<Publication *>(data);
             auto result = detail::validateEnvelope(device, size, ctx.writer.budgets, ctx.writer.readback, ctx.cancel);
@@ -254,6 +256,7 @@ struct TileWriter::Impl {
             if (ctx.validationError)
                 return cache::makeError(cache::ErrorCode::InvalidState, cache::Phase::Publication,
                                         cache::Operation::Publish, ctx.validationError->detail);
+            ctx.fingerprint = std::get<detail::Envelope>(result).fingerprint;
             return cache::success();
         };
         auto published = file->publishProtected(header.fileSize, validate, &context);
@@ -261,6 +264,7 @@ struct TileWriter::Impl {
             return *context.validationError;
         if (!published)
             return fromIo(published.error(), Phase::Publish);
+        fingerprint = context.fingerprint;
         return std::move(published.value());
     }
 };
@@ -339,6 +343,7 @@ Result<cache::PublishedFile> TileWriter::finish(const Cancel &cancel)
 
 const IoMetrics &TileWriter::metrics() const noexcept { return impl_->writes; }
 const IoMetrics &TileWriter::readbackMetrics() const noexcept { return impl_->readback; }
+std::optional<DensityFileFingerprint> TileWriter::fingerprint() const noexcept { return impl_->fingerprint; }
 std::optional<cache::FileCleanupError> TileWriter::discard() { return impl_->discard(); }
 cache::StagedFile *TileWriter::stagedFile() noexcept { return impl_->file.get(); }
 

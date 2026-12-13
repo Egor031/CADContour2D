@@ -2,8 +2,9 @@
 
 ## Статус и область
 
-06.5-T1 предоставляет opt-in codec в `cadcontour_persistence`. Он работает
-только с метаданными проекта.
+06.5-T1 предоставляет opt-in codec в `cadcontour_persistence`.
+06.5-T2 добавляет подготовку Open на worker, проверку привязок и
+получение отпечатка при Build.
 Рабочие Save/Open/Autosave/Recovery используют строгую [схему v1](project-manifest-format.md).
 Recovery envelope версионируется отдельно. Этапы интеграции описаны в
 [плане 06.5](implementation-plan.md#065-saveopenrecovery).
@@ -130,10 +131,11 @@ Win32 aliases и подмену ожидаемого имени файла им�
 
 ## Интерфейс, ресурсы и ошибки
 
-`captureSnapshotV2` берёт применённые метаданные `ProjectState` и один
-`DensityMapFingerprint` на каждую карту в порядке каталога. ID при каждом отпечатке
-должен совпадать с ID карты. Функция формирует перспективный snapshot с указанными
-`storageId` и `snapshotId`. `encodeManifestV2`, `decodeManifestV2` и `readManifestV2`
+`captureSnapshotV2` формирует перспективный snapshot с указанными `storageId`
+и `snapshotId` по применённым метаданным `ProjectState` и отпечаткам,
+удерживаемым в описаниях принятых карт. Для подготовленных метаданных есть
+перегрузка с явным `DensityMapFingerprint` на карту. Переданные IDs должны
+совпадать с IDs в порядке каталога. `encodeManifestV2`, `decodeManifestV2` и `readManifestV2`
 используют `ProjectSnapshotV2`. `decodeManifestV2` и `readManifestV2` принимают только
 версию 2. Старые `encodeManifest`, `decodeManifest` и `readManifest` работают со
 схемой 1. Availability, история, drafts, worker state и runtime stamps остаются
@@ -151,7 +153,39 @@ RSS включает также накладные расходы DOM и про�
 возвращает SHA-256 исходных принятых bytes manifest, рассчитанный по тому же
 буферу. Digest выдаётся только при успешном чтении и проверке manifest.
 
-Ошибка возвращается как `Error {code, field, detail}`. Код описывает синтаксис,
-версию, тип, диапазон, значение, согласованность, ссылку, ресурсы или файловый I/O.
-Полный перечень кодов и правила bounded read приведены в
+Ошибка кодека содержит `code`, `field`, `detail` и признак исчерпания бюджета
+приёма для `ResourceExhausted`. Правила bounded read и категории ошибок кодека описаны в
 [документе v1](project-manifest-format.md#ресурсы-и-ошибки).
+
+### Подготовка Open v2
+
+`loadProjectV2` возвращает snapshot, canonical manifest path/root, SHA-256 принятых
+байт, привязку Point Cache и упорядоченный каталог с проверенными `RasterGrid`.
+Build provenance восстановленных карт использует ожидаемый слот Point Cache от
+прочитанного root. Рабочий ID и исторические `omission` остаются в snapshot,
+в том числе при недоступном файле выбранной карты. Каталог удерживает O(числа версий)
+записей с сетками, привязками и диагностикой. Они разделяют корень проекта и
+используют общую build provenance. Файловые handles, индексы и декодированные
+тайлы освобождаются на worker.
+
+Доступность Point Cache и каждой карты наблюдается отдельно. Для D
+`AvailableLimited` подтверждает envelope/index, физический размер и ожидаемый
+отпечаток. Неуспешная проверка сохраняет ожидаемую привязку и диагностирует
+конкретный файл. `probeDensity` повторяет ограниченную проверку,
+а `openDensityReader` передаёт потребителю Reader с действующим read guard.
+Отказ чтения занятого тайла возвращается потребителю. Канонический виртуальный
+ноль выдаётся для допустимого ключа, отсутствующего в проверенном индексе.
+
+Рабочий budget `maxBoundaryComparisons` общий для всех сеток и обеих осей.
+Быстрый критерий требует ноль точных сравнений. `TileBudgets` ограничивает
+размер файла и пиковые буферы одной карты. В Open codec budget может быть нулём.
+Суммарные логические transfers валидных D составляют сумму `80 + 32 × storedTiles`.
+Point Cache читает envelope и корневую страницу. D и Point Cache обрабатываются
+последовательно с пиком в два native handles. Второй handle кратковременно
+наблюдает identity текущего имени. Чтение идёт с исходного защищённого объекта.
+
+У подготовки есть отдельные исходы `BudgetExceeded`, `ResourceExhausted` и
+`Cancelled`. Native path/open/identity calls сохраняют `systemCode`, когда
+Win32 его возвращает. Отмена проверяется между фазами и картами, в точном обходе
+границ и блоках индекса. Системные вызовы, разбор ограниченного manifest и
+сортировка индекса между checkpoints выполняются целиком.

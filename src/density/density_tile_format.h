@@ -38,6 +38,7 @@ struct Envelope {
     Header header;
     std::unique_ptr<Entry[]> entries;
     std::size_t size;
+    DensityFileFingerprint fingerprint;
 };
 
 std::optional<TileDimensions> shape(TileDimensions dimensions, TileKey key) noexcept;

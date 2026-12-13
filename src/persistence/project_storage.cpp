@@ -21,6 +21,22 @@ QString cacheUuid(const cache::CacheId &id)
 }
 } // namespace
 
+Error filesystemError(const QString &detail, std::uint32_t systemCode, QString field)
+{
+    const bool resource = systemCode == ERROR_NOT_ENOUGH_MEMORY || systemCode == ERROR_OUTOFMEMORY
+        || systemCode == ERROR_NO_SYSTEM_RESOURCES || systemCode == ERROR_NOT_ENOUGH_QUOTA
+        || systemCode == ERROR_COMMITMENT_LIMIT || systemCode == ERROR_TOO_MANY_OPEN_FILES
+        || systemCode == ERROR_NONPAGED_SYSTEM_RESOURCES || systemCode == ERROR_PAGED_SYSTEM_RESOURCES
+        || systemCode == ERROR_WORKING_SET_QUOTA || systemCode == ERROR_PAGEFILE_QUOTA;
+    return {resource ? ErrorCode::ResourceExhausted : ErrorCode::FileIO, std::move(field),
+        QStringLiteral("%1 (Win32 %2)").arg(detail).arg(systemCode), systemCode};
+}
+
+bool missingFileError(std::uint32_t systemCode) noexcept
+{
+    return systemCode == ERROR_FILE_NOT_FOUND || systemCode == ERROR_PATH_NOT_FOUND;
+}
+
 QString pointCacheRelativePath(QUuid storageId, const cache::CacheId &cacheId)
 {
     return QStringLiteral("data/") + storageId.toString(QUuid::WithoutBraces)
@@ -39,25 +55,23 @@ Status validateDatasetPath(const QString &path)
     return std::monostate{};
 }
 
-Result<ResolvedDatasetPath> resolveDatasetPath(const QString &directory, const QString &relative)
+namespace {
+Result<ResolvedDatasetPath> inspectDescendants(QString current, const QString &relative, bool extended)
 {
-    if (auto s = validateDatasetPath(relative); !s) return s.error();
-    const QFileInfo root(directory);
-    const auto canonical = root.canonicalFilePath();
-    if (!root.isAbsolute() || !root.isDir() || canonical.isEmpty())
-        return invalid(QStringLiteral("Project root must be an accessible absolute directory"));
-    auto current = canonical;
     const auto parts = relative.split(u'/');
     bool exists = true;
     for (qsizetype i = 0; i < parts.size(); ++i) {
-        current += u'/' + parts[i];
-        const auto native = QDir::toNativeSeparators(current).toStdWString();
+        if (!current.endsWith(u'/')) current += u'/';
+        current += parts[i];
+        const auto native = extended ? cache::file::nativeWindowsPath(current) : QDir::toNativeSeparators(current).toStdWString();
         const DWORD attributes = GetFileAttributesW(native.c_str());
         if (attributes == INVALID_FILE_ATTRIBUTES) {
             const auto code = GetLastError();
-            if (code != ERROR_FILE_NOT_FOUND && code != ERROR_PATH_NOT_FOUND)
-                return Error{ErrorCode::FileIO, QStringLiteral("path"),
-                    QStringLiteral("Cannot inspect dataset path (Win32 %1)").arg(code)};
+            if (!missingFileError(code)) {
+                auto error = filesystemError(QStringLiteral("Cannot inspect dataset path"), code, QStringLiteral("path"));
+                if (!extended) error.code = ErrorCode::FileIO; // preserve the v1 resolver contract
+                return error;
+            }
             exists = false;
             continue; // Still inspect the remaining prefix; no path is created.
         }
@@ -68,6 +82,38 @@ Result<ResolvedDatasetPath> resolveDatasetPath(const QString &directory, const Q
             return invalid(QStringLiteral("Expected parent directories and a final regular file"));
     }
     return ResolvedDatasetPath{current, exists};
+}
+} // namespace
+
+Result<ResolvedDatasetPath> resolveDatasetPath(const QString &directory, const QString &relative)
+{
+    if (auto s = validateDatasetPath(relative); !s) return s.error();
+    const QFileInfo root(directory);
+    const auto canonical = root.canonicalFilePath();
+    if (!root.isAbsolute() || !root.isDir() || canonical.isEmpty())
+        return invalid(QStringLiteral("Project root must be an accessible absolute directory"));
+    return inspectDescendants(canonical, relative, false);
+}
+
+Result<ResolvedDatasetPath> resolveDatasetPathAtCanonicalRoot(const QString &directory, const QString &relative)
+{
+    if (auto s = validateDatasetPath(relative); !s) return s.error();
+    if (!QDir::isAbsolutePath(directory) || QDir::cleanPath(directory) != directory || directory.contains(u'\0'))
+        return invalid(QStringLiteral("Expected an absolute canonical dataset root"));
+    // Win32 attribute queries require a path below an SMB share root. Its
+    // descendants and the opened file's normalized name are still checked.
+    const bool shareRoot = directory.startsWith(u"//") && directory.count(u'/') == 3;
+    if (!shareRoot) {
+        const auto rootName = cache::file::nativeWindowsPath(directory);
+        const auto attributes = GetFileAttributesW(rootName.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const auto code = GetLastError();
+            return filesystemError(QStringLiteral("Cannot inspect dataset root"), code, QStringLiteral("path"));
+        }
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            return invalid(QStringLiteral("Dataset root must be a regular directory"));
+    }
+    return inspectDescendants(directory, relative, true);
 }
 
 } // namespace cadcontour::persistence

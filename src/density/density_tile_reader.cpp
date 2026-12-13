@@ -52,8 +52,6 @@ Status decodePayload(cache::MutableBytes compressed, cache::MutableBytes raw, co
 } // namespace
 
 struct TileReader::Impl {
-    Impl(const QString &path, TileBudgets limits) : file(path), budgets(limits) {}
-
     const Entry *find(TileKey key) const noexcept
     {
         if (envelope.size == 0) return nullptr;
@@ -65,7 +63,7 @@ struct TileReader::Impl {
         return entry != end && entry->key == key ? entry : nullptr;
     }
 
-    QFile file;
+    std::unique_ptr<QFile> file;
     TileBudgets budgets;
     IoMetrics metrics;
     detail::Envelope envelope{};
@@ -79,14 +77,37 @@ Result<std::unique_ptr<TileReader>> TileReader::open(const QString &path, TileBu
     if (path.isEmpty())
         return Error{ErrorCode::InvalidInput, Phase::Header, QStringLiteral("Dataset path is empty")};
     try {
-        auto impl = std::make_unique<Impl>(path, budgets);
-        if (!impl->file.open(QIODevice::ReadOnly | QIODevice::Unbuffered))
-            return Error{ErrorCode::Io, Phase::Header, impl->file.errorString()};
-        const auto size = cache::file::size(impl->file);
+        auto file = std::make_unique<QFile>(path);
+        if (!file->open(QIODevice::ReadOnly | QIODevice::Unbuffered))
+            return Error{ErrorCode::Io, Phase::Header, file->errorString()};
+        IoMetrics metrics;
+        return openFile(std::move(file), budgets, cancel, metrics);
+    } catch (const std::bad_alloc &) {
+        return Error{ErrorCode::ResourceExhausted, Phase::Header, QStringLiteral("Cannot allocate dataset reader")};
+    }
+}
+
+Result<std::unique_ptr<TileReader>> TileReader::openProtected(
+    std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel, IoMetrics *openMetrics)
+{
+    IoMetrics localMetrics;
+    auto &metrics = openMetrics ? *openMetrics : localMetrics;
+    metrics = {};
+    if (!file || file->openMode() != (QIODevice::ReadOnly | QIODevice::Unbuffered))
+        return Error{ErrorCode::InvalidInput, Phase::Header, QStringLiteral("Open requires an unbuffered read-only file")};
+    return openFile(std::move(file), budgets, cancel, metrics);
+}
+
+Result<std::unique_ptr<TileReader>> TileReader::openFile(
+    std::unique_ptr<QFile> file, TileBudgets budgets, const Cancel &cancel, IoMetrics &metrics)
+{
+    try {
+        const auto size = cache::file::size(*file);
         if (!size) return detail::fromIo(size.error(), Phase::Header);
-        auto envelope = detail::validateEnvelope(impl->file, size.value(), budgets, impl->metrics, cancel);
+        auto envelope = detail::validateEnvelope(*file, size.value(), budgets, metrics, cancel);
         if (auto *error = std::get_if<Error>(&envelope)) return std::move(*error);
-        impl->envelope = std::get<detail::Envelope>(std::move(envelope));
+        auto impl = std::make_unique<Impl>(
+            Impl{std::move(file), budgets, metrics, std::get<detail::Envelope>(std::move(envelope))});
         return std::unique_ptr<TileReader>(new TileReader(std::move(impl)));
     } catch (const std::bad_alloc &) {
         return Error{ErrorCode::ResourceExhausted, Phase::Header, QStringLiteral("Cannot allocate dataset reader")};
@@ -94,6 +115,7 @@ Result<std::unique_ptr<TileReader>> TileReader::open(const QString &path, TileBu
 }
 
 TileDimensions TileReader::dimensions() const noexcept { return impl_->envelope.header.dimensions; }
+DensityFileFingerprint TileReader::fingerprint() const noexcept { return impl_->envelope.fingerprint; }
 const IoMetrics &TileReader::metrics() const noexcept { return impl_->metrics; }
 std::size_t TileReader::storedTileCount() const noexcept { return impl_->envelope.size; }
 
@@ -134,9 +156,9 @@ Result<TileCounts> TileReader::read(TileKey key, const Cancel &cancel)
         metrics.peakCodecBytes = std::max<std::uint64_t>(metrics.peakCodecBytes, resultBytes + compressedBytes);
         auto raw = std::make_unique_for_overwrite<std::byte[]>(rawBytes);
         detail::ZlibBudget workspace(impl_->budgets.codecBytes, resultBytes + encodedBytes, metrics.peakCodecBytes);
-        if (const auto status = cache::file::seek(impl_->file, entry->offset); !status)
+        if (const auto status = cache::file::seek(*impl_->file, entry->offset); !status)
             return detail::fromIo(status.error(), Phase::Payload, key);
-        if (const auto status = cache::file::readExact(impl_->file, {compressed.get(), compressedBytes}); !status)
+        if (const auto status = cache::file::readExact(*impl_->file, {compressed.get(), compressedBytes}); !status)
             return detail::fromIo(status.error(), Phase::Payload, key);
         ++metrics.payloadCalls;
         metrics.payloadBytes += compressedBytes;

@@ -807,6 +807,9 @@ BuildResult Builder::run()
         auto finished = writer_->finish(callbacks_.isCancelled);
         if (auto *failure = std::get_if<Error>(&finished)) tileFailure(*failure);
         published_.emplace(std::move(std::get<cache::PublishedFile>(finished)));
+        const auto fingerprint = writer_->fingerprint();
+        if (!fingerprint)
+            tileFailure({ErrorCode::Corrupt, Phase::Publish, QStringLiteral("Published density has no validated fingerprint")});
         metrics_.writer = writer_->metrics();
         metrics_.readback = writer_->readbackMetrics();
         writer_.reset();
@@ -816,7 +819,8 @@ BuildResult Builder::run()
         if (auto status = published_->verifyAndProtectPath(); !status)
             tileFailure(detail::fromIo(status.error(), Phase::Publish));
         metrics_.phaseNs[static_cast<std::size_t>(phase_)] = elapsed(started_);
-        return BuildProduct{std::move(*published_), request_.expected.id, request_.expected.pointCount, *grid_, metrics_};
+        return BuildProduct{std::move(*published_), *fingerprint, request_.expected.id,
+                            request_.expected.pointCount, *grid_, metrics_};
     } catch (BuildError &failure) {
         failed = std::move(failure);
     } catch (const std::bad_alloc &) {

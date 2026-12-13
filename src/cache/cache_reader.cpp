@@ -63,9 +63,24 @@ bool matches(std::span<const BoundingBox> boxes, BoundingBox bounds)
 
 Result<std::unique_ptr<CacheReader>> CacheReader::open(
     const QString &path, ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
+try {
+    return prepare(std::make_unique<QFile>(path), limits, cancel, context, check);
+} catch (const std::bad_alloc &) { return resource(Phase::CacheRead); }
+
+Result<std::unique_ptr<CacheReader>> CacheReader::openProtected(
+    std::unique_ptr<QFile> file, ResourceLimits limits, CancelCheck cancel, void *context)
+{
+    if (!file || file->openMode() != (QIODevice::ReadOnly | QIODevice::Unbuffered))
+        return makeError(ErrorCode::InvalidInput, Phase::CacheRead, Operation::Open,
+                         QStringLiteral("Expected an open read-only unbuffered cache device"));
+    return prepare(std::move(file), limits, cancel, context, {});
+}
+
+Result<std::unique_ptr<CacheReader>> CacheReader::prepare(std::unique_ptr<QFile> file,
+    ResourceLimits limits, CancelCheck cancel, void *context, const OpenCheck &check)
 {
     try {
-        auto reader = std::unique_ptr<CacheReader>(new CacheReader(path));
+        auto reader = std::unique_ptr<CacheReader>(new CacheReader(std::move(file)));
         reader->cancel_ = cancel;
         reader->cancelContext_ = context;
         if (auto s = reader->initialize(limits, check); !s) return s.error();
@@ -79,19 +94,19 @@ Status CacheReader::initialize(ResourceLimits limits, const OpenCheck &check)
 {
     if (!limits.memoryBytes || !limits.maxOpenFiles)
         return makeError(ErrorCode::InvalidInput, phase_, Operation::Open, QStringLiteral("Zero reader budget"));
-    const auto pathBytes = checked::multiply(static_cast<std::uint64_t>(QFileInfo(file_).absoluteFilePath().size()), 16);
+    const auto pathBytes = checked::multiply(static_cast<std::uint64_t>(QFileInfo(*file_).absoluteFilePath().size()), 16);
     auto reserve = pathBytes ? checked::add(65536 + format::pageSize
         + format::pointCapacity * sizeof(PointRecord), *pathBytes) : std::nullopt;
     if (!reserve || *reserve > limits.memoryBytes) return openBudget(phase_);
     if (auto s = checkpoint(); !s) return s;
-    if (!file_.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
+    if (!file_->isOpen() && !file_->open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
         auto failure = makeError(ErrorCode::OpenFailed, phase_, Operation::Open,
-                                 file_.errorString(), {}, file_.error());
-        failure.detail = QStringLiteral("Cannot open Point Cache at %1: %2").arg(file_.fileName(), failure.detail);
+                                 file_->errorString(), {}, file_->error());
+        failure.detail = QStringLiteral("Cannot open Point Cache at %1: %2").arg(file_->fileName(), failure.detail);
         return failure;
     }
     if (check) {
-        if (auto s = check(file::nativeHandle(file_)); !s) return s;
+        if (auto s = check(file::nativeHandle(*file_)); !s) return s;
     }
     page_ = std::make_unique<std::byte[]>(format::pageSize);
     if (auto s = envelope(true); !s) return s;
@@ -127,24 +142,24 @@ void CacheReader::begin(Phase phase, CancelCheck cancel, void *context)
     statistics_.bufferBytes = format::pageSize + format::pointCapacity * sizeof(PointRecord)
         + header_.index.height * sizeof(Frame);
     statistics_.traversalFrames = header_.index.height;
-    file_.unsetError();
+    file_->unsetError();
 }
 Status CacheReader::readAt(std::uint64_t offset, MutableBytes bytes)
 {
     if (auto s = checkpoint(); !s) return s;
     if (ioHook_) { if (auto s = ioHook_(*this, Operation::Seek); !s) return s; }
     ++statistics_.seekOperations;
-    if (auto s = file::seek(file_, offset); !s) return s;
+    if (auto s = file::seek(*file_, offset); !s) return s;
     if (ioHook_) { if (auto s = ioHook_(*this, Operation::Read); !s) return s; }
     ++statistics_.readOperations;
-    if (auto s = file::readExact(file_, bytes); !s) return s;
+    if (auto s = file::readExact(*file_, bytes); !s) return s;
     statistics_.readBytes += bytes.size();
     return success();
 }
 Status CacheReader::envelope(bool initial)
 {
     if (auto s = checkpoint(); !s) return s;
-    auto size = file::size(file_);
+    auto size = file::size(*file_);
     if (!size) return size.error();
     if (!checked::fileOffset(size.value())) return corrupt(phase_);
     MutableBytes bytes{page_.get(), format::headerSize};

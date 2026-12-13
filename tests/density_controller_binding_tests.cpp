@@ -9,7 +9,9 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <QTemporaryDir>
+#include <QtEndian>
 #include <gtest/gtest.h>
 
 #include <array>
@@ -18,6 +20,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <numeric>
+#include <optional>
 #include <vector>
 
 namespace {
@@ -321,6 +324,53 @@ TEST_F(DensityControllerBinding, RepeatedExplicitBuildAcceptsIndependentExactMap
     ASSERT_NO_FATAL_FAILURE(expectCounts(qtPath(second->path)));
 }
 
+TEST_F(DensityControllerBinding, RetainsReadyFingerprintForMetadataCapture)
+{
+    std::optional<DensityFileFingerprint> readyFingerprint;
+    OperationTestAccess::densityPreparation(*controller, [&](const DensityReadyProduct &product) {
+        readyFingerprint = product.fingerprint;
+        EXPECT_EQ(product.metrics.readback.envelopeBytes, 80u);
+        EXPECT_EQ(product.metrics.readback.envelopeCalls, 1u);
+        EXPECT_EQ(product.metrics.readback.indexBytes, 3u * 32u);
+        EXPECT_EQ(product.metrics.readback.indexCalls, 1u);
+        EXPECT_EQ(product.metrics.readback.payloadBytes, 0u);
+        EXPECT_EQ(product.metrics.readback.payloadCalls, 0u);
+    });
+    const auto releaseHook = qScopeGuard([&] { OperationTestAccess::densityPreparation(*controller, {}); });
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto &entry = controller->densityMaps().front();
+    const auto map = controller->project()->densityMap(entry.description->id);
+    ASSERT_EQ(map, entry.description);
+    EXPECT_FALSE(controller->project()->densityMap({}));
+    ASSERT_TRUE(readyFingerprint);
+    ASSERT_EQ(map->fingerprint, readyFingerprint);
+
+    const auto path = qtPath(map->path);
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::ReadOnly));
+    const auto bytes = file.readAll();
+    file.close();
+    ASSERT_GE(bytes.size(), 80);
+    const auto indexOffset = qFromLittleEndian<std::uint64_t>(bytes.constData() + 48);
+    ASSERT_EQ(indexOffset, static_cast<std::uint64_t>(bytes.size()) - 3u * 32u);
+    const auto expected = QCryptographicHash::hash(bytes.first(80) + bytes.sliced(static_cast<qsizetype>(indexOffset)),
+                                                   QCryptographicHash::Sha256);
+    EXPECT_EQ(readyFingerprint->fileSize, static_cast<std::uint64_t>(bytes.size()));
+    EXPECT_EQ(QByteArray(reinterpret_cast<const char *>(readyFingerprint->envelopeSha256.data()), 32), expected);
+
+    ASSERT_EQ(controller->selectDensityMap(map->id).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(QFile::rename(path, path + QStringLiteral(".hidden")));
+    const auto cache = cachePath();
+    ASSERT_TRUE(QFile::rename(cache, cache + QStringLiteral(".hidden")));
+    const auto snapshot = captureSnapshotV2(*controller->project(), QUuid::createUuid(), QUuid::createUuid(), manifestLimits);
+    ASSERT_TRUE(snapshot);
+    ASSERT_EQ(snapshot.value().densityDatasets.size(), 1u);
+    EXPECT_EQ(snapshot.value().activeDensityMapId, map->id);
+    EXPECT_EQ(snapshot.value().densityDatasets.front().id, map->id);
+    EXPECT_EQ(snapshot.value().densityDatasets.front().fingerprint.fileSize, readyFingerprint->fileSize);
+    EXPECT_EQ(snapshot.value().densityDatasets.front().fingerprint.envelopeSha256, expected);
+}
+
 TEST_F(DensityControllerBinding, OpenBindsObservedIdentityAndKnownPartialAvailability)
 {
     ASSERT_NO_FATAL_FAILURE(succeed(controller->saveProject({manifest()})));
@@ -528,6 +578,13 @@ TEST_F(DensityControllerBinding, SaveAsBuildsFromTheNewPhysicalCache)
     EXPECT_EQ(first->source.cacheId, second->source.cacheId);
     EXPECT_EQ(qtPath(second->source.cachePath()), moved);
     EXPECT_EQ(second->source.location, controller->project()->dataset()->location);
+    ASSERT_TRUE(first->fingerprint);
+    EXPECT_EQ(second->fingerprint, first->fingerprint);
+    const auto projected = captureSnapshotV2(*controller->project(), QUuid::createUuid(), QUuid::createUuid(), manifestLimits);
+    ASSERT_TRUE(projected);
+    ASSERT_EQ(projected.value().densityDatasets.size(), 2u);
+    EXPECT_EQ(projected.value().densityDatasets[0].id, firstId);
+    EXPECT_EQ(projected.value().densityDatasets[1].id, second->id);
     ASSERT_NO_FATAL_FAILURE(expectCounts(qtPath(second->path)));
     EXPECT_EQ(digest(qtPath(second->path)), firstHash);
     ASSERT_NO_FATAL_FAILURE(expectPhysicalSubstitutionRejected());

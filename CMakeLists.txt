@@ -18,6 +18,7 @@ qt_standard_project_setup(REQUIRES 6.12)
 add_library(cadcontour_core STATIC
     src/core/project_state.h src/core/project_state.cpp
     src/core/imported_dataset.h src/core/cache_id.h src/core/project_id.h
+    src/core/density_file_fingerprint.h
     src/core/command_result.h src/core/coordinates.h src/core/coordinates.cpp
     src/core/raster_grid.h src/core/raster_grid.cpp
 )
@@ -55,10 +56,13 @@ add_library(cadcontour_persistence STATIC
     src/persistence/project_storage.h src/persistence/project_storage.cpp
     src/persistence/save_transaction.h src/persistence/save_transaction.cpp
     src/persistence/project_open.h src/persistence/project_open.cpp
+    src/persistence/project_open_details.h
+    src/persistence/project_open_v2.h src/persistence/project_open_v2.cpp
+    src/persistence/project_open_v2_test_access.h
     src/persistence/recovery_store.h src/persistence/recovery_store.cpp
 )
 set_target_properties(cadcontour_persistence PROPERTIES AUTOMOC OFF AUTOUIC OFF)
-target_link_libraries(cadcontour_persistence PUBLIC cadcontour_cache)
+target_link_libraries(cadcontour_persistence PUBLIC cadcontour_cache cadcontour_density)
 target_compile_options(cadcontour_persistence PRIVATE /W4 /permissive- /fp:precise /utf-8)
 
 add_library(cadcontour_io STATIC
