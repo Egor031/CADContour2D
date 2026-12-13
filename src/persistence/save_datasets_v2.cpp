@@ -11,6 +11,7 @@
 #include <Windows.h>
 
 #include <algorithm>
+#include <exception>
 
 namespace cadcontour::persistence::detail {
 namespace {
@@ -242,10 +243,21 @@ Probe probe(const SaveDatasetSpec &spec, DatasetTransferContext &ctx)
             limits.memoryBytes = std::min(limits.memoryBytes, availableWorking(ctx, phase));
             if (!limits.memoryBytes || !limits.maxOpenFiles)
                 resource(phase, QStringLiteral("Point Cache probe has no reader budget"));
+            struct CancelContext {
+                const DatasetTransferContext &transfer;
+                std::exception_ptr failure;
+            } cancellation{ctx, {}};
             auto checkedCache = cache::CacheReader::probeProtected(file, absolute.size(), limits,
                 [](void *context) noexcept {
-                    return cancelled(*static_cast<const DatasetTransferContext *>(context));
-                }, &ctx);
+                    auto &state = *static_cast<CancelContext *>(context);
+                    try {
+                        return cancelled(state.transfer);
+                    } catch (...) {
+                        state.failure = std::current_exception();
+                        return true;
+                    }
+                }, &cancellation);
+            if (cancellation.failure) std::rethrow_exception(cancellation.failure);
             if (checkedCache) {
                 noteWorking(ctx, checkedCache.value().workingBytes, phase);
                 add(counts.probeReadBytes, checkedCache.value().reads.readBytes, phase);

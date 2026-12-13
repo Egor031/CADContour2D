@@ -198,6 +198,34 @@ protected:
 
     QString mapSource(std::size_t index) const { return densityPath(sources_.at(index).binding); }
 
+    void verifyC1PrepareCancellation(const QString &action, bool saveAs)
+    {
+        ASSERT_NO_FATAL_FAILURE(addMap(1));
+        auto outcome = SaveTransactionV2::prepare(input(target(), 0));
+        auto first = takeReady(outcome);
+        ASSERT_TRUE(first);
+        const auto initial = first->prepared();
+        ASSERT_EQ(first->commit(true).publication, SavePublication::Persisted);
+        first.reset();
+
+        const auto path = saveAs ? target(QStringLiteral("C1 cancellation Save As")) : initial->manifestPath;
+        QProcess child;
+        child.start(QString::fromUtf8(SAVE_V2_CRASH_PROBE_EXE), {action, initial->manifestPath, path});
+        ASSERT_TRUE(child.waitForStarted()) << child.errorString().toStdString();
+        ASSERT_TRUE(child.waitForFinished(8000)) << child.errorString().toStdString();
+        const auto diagnostics = child.readAllStandardError();
+        SCOPED_TRACE(diagnostics.toStdString());
+        ASSERT_TRUE(diagnostics.contains("C1 lease checkpoint: native=32"));
+        ASSERT_EQ(child.exitStatus(), QProcess::NormalExit);
+        ASSERT_EQ(child.exitCode(), 0);
+
+        const auto loaded = loadProjectV2(path, openLimits);
+        ASSERT_TRUE(manifestSuccess(loaded));
+        EXPECT_EQ(loaded.value().snapshot.project.cell, 0.875);
+        EXPECT_EQ(loaded.value().pointCache.cacheId, metadata_.id);
+        EXPECT_NE(loaded.value().snapshot.project.snapshotId, initial->snapshot.project.snapshotId);
+    }
+
     QTemporaryDir area_;
     QString cacheRoot_, source_, cachePath_;
     cache::CacheMetadata metadata_;
@@ -1186,6 +1214,36 @@ TEST_F(SaveV2, ProcessLossBeforeAndAfterNewAndReplacementManifestCommit)
     EXPECT_EQ(loaded.value().snapshot.project.storageId, initial->snapshot.project.storageId);
     EXPECT_NE(loaded.value().snapshot.project.snapshotId, initial->snapshot.project.snapshotId);
     ASSERT_NO_FATAL_FAILURE(expect257Counts(loaded.value().densityMaps[0].binding));
+}
+
+TEST_F(SaveV2, SaveAsC1PrepareCallbackException)
+{
+    verifyC1PrepareCancellation(QStringLiteral("throw-c1"), true);
+}
+
+TEST_F(SaveV2, InPlaceC1PrepareCallbackException)
+{
+    verifyC1PrepareCancellation(QStringLiteral("throw-c1"), false);
+}
+
+TEST_F(SaveV2, SaveAsC1PrepareCallbackCancellation)
+{
+    verifyC1PrepareCancellation(QStringLiteral("cancel-c1"), true);
+}
+
+TEST_F(SaveV2, InPlaceC1PrepareCallbackCancellation)
+{
+    verifyC1PrepareCancellation(QStringLiteral("cancel-c1"), false);
+}
+
+TEST_F(SaveV2, C1PrepareCallbackAllocationFailure)
+{
+    verifyC1PrepareCancellation(QStringLiteral("bad-alloc-c1"), true);
+}
+
+TEST_F(SaveV2, C1PrepareCallbackNonStandardException)
+{
+    verifyC1PrepareCancellation(QStringLiteral("throw-other-c1"), true);
 }
 
 } // namespace
