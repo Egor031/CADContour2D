@@ -5,11 +5,11 @@
 #include "import_operation.h"
 
 #include <QObject>
-#include <QUndoStack>
 #include <QElapsedTimer>
 #include <QPointer>
 
 #include <optional>
+#include <variant>
 #include <vector>
 
 namespace cadcontour {
@@ -59,6 +59,11 @@ public:
     // Owner-thread view of the current session. Build preparation can invalidate entry references.
     // Replacing or closing the session invalidates the view itself.
     const std::vector<DensityMapEntry> &densityMaps() const noexcept;
+    std::optional<DensityMapId> activeDensityMapId() const noexcept;
+    std::shared_ptr<const DensityMapDescription> activeDensityMap() const noexcept;
+    bool preciseStarted() const noexcept { return session_ && bool(session_->precise); }
+    CommandResult selectDensityMap(DensityMapId id);
+    CommandResult answerPreciseReset(const PreciseResetRequest &request, bool confirmed);
     CommandResult saveProject(SaveRequest request = {});
     CommandResult saveProjectAs(SaveRequest request);
     CommandResult openProject(OpenRequest request);
@@ -104,12 +109,39 @@ private:
     friend class OpenTestAccess;
     friend class RecoveryTestAccess;
     class CommandScope;
-    // Reverse destruction order: undo commands disappear before their referenced state.
+    struct CellEdit { double before; double after; };
+    struct DensitySelectionEdit { std::optional<DensityMapId> before; std::optional<DensityMapId> after; };
+    using Edit = std::variant<CellEdit, DensitySelectionEdit>;
+    struct EditHistory {
+        std::vector<Edit> entries;
+        std::size_t next = 0;
+        int index() const noexcept { return static_cast<int>(next); }
+        int count() const noexcept { return static_cast<int>(entries.size()); }
+        bool canUndo() const noexcept { return next != 0; }
+        bool canRedo() const noexcept { return next != entries.size(); }
+        const Edit *step(bool undo) const noexcept;
+        CommandResult preparePush();
+        void push(Edit edit) noexcept;
+        void move(bool undo) noexcept { undo ? --next : ++next; }
+    };
+    struct PendingPreciseReset {
+        PreciseResetRequest request;
+        OperationStamp project;
+        WorkingInputStamp working;
+        std::uint64_t preciseRevision;
+        int historyIndex;
+    };
+    // One owner for stage content and its own edit history. A stage may be
+    // started before any geometry has been produced.
+    struct PreciseStageState { virtual ~PreciseStageState() = default; };
     // DatasetLocation retains accepted files across session/controller destruction.
     struct ProjectSession {
         explicit ProjectSession(ProjectState value) : state(std::move(value)) {}
         ProjectState state;
-        QUndoStack history;
+        EditHistory history;
+        std::optional<PendingPreciseReset> pendingPreciseReset;
+        std::unique_ptr<PreciseStageState> precise;
+        std::uint64_t preciseRevision = 0;
         std::shared_ptr<const persistence::SavedProject> saved;
         std::shared_ptr<const persistence::SavedProject> unconfirmed;
         // Effective dataset observation from Open/Restore/Recheck or a persisted Save receipt.
@@ -131,9 +163,14 @@ private:
         ImportedDataset dataset;
         cache::CacheMetadata source;
         density::BuildLimits limits;
+        std::uint64_t revision;
     };
     CommandResult checkEntry() const noexcept;
     CommandResult moveHistory(bool undo);
+    CommandResult applyCell(double value, std::optional<bool> undo);
+    CommandResult changeDensitySelection(DensitySelectionAction action, std::optional<DensityMapId> target,
+                                        bool confirmed = false);
+    void invalidateAfterInputChange(bool selection);
     CommandResult startOperation(OperationWork work,
                                 std::function<void(VerificationState &)> finalize = {});
     CommandResult startWork(OperationWork work, OperationKind kind, bool replacementConfirmed = false,
@@ -144,7 +181,7 @@ private:
     void processSaveReceipt(OperationId id, std::shared_ptr<const persistence::SavedProject> prepared,
                             persistence::SaveCommitResult receipt);
     std::unique_ptr<ProjectSession> prepareImport(const ImportReadyProduct &product);
-    void invalidateOperation();
+    void invalidateOperation(bool logInvalidation = true);
     bool applicable(OperationId id) const noexcept;
     bool acceptDensityBuild(OperationId id, ReadyProductLease &lease);
     void processReady(OperationId id);

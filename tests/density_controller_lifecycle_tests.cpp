@@ -74,18 +74,19 @@ QString mapPath(const DensityMapEntry &entry)
     return QString::fromStdWString(entry.description->path.native());
 }
 
-void expectFixtureCounts(const QString &path)
+void expectFixtureCounts(const QString &path, TileDimensions dimensions = {3, 2},
+                         const std::vector<std::uint64_t> &expected = {2, 1, 0, 0, 0, 1})
 {
     auto opened = TileReader::open(path, readBudgets);
     const auto *reader = std::get_if<std::unique_ptr<TileReader>>(&opened);
     ASSERT_NE(reader, nullptr);
-    EXPECT_EQ((*reader)->dimensions(), (TileDimensions{3, 2}));
+    EXPECT_EQ((*reader)->dimensions(), dimensions);
     EXPECT_EQ((*reader)->storedTileCount(), 1u);
     auto read = (*reader)->read({0, 0});
     const auto *tile = std::get_if<TileCounts>(&read);
     ASSERT_NE(tile, nullptr);
-    EXPECT_EQ(tile->shape, (TileDimensions{3, 2}));
-    EXPECT_EQ(tile->counts, (std::vector<std::uint64_t>{2, 1, 0, 0, 0, 1}));
+    EXPECT_EQ(tile->shape, dimensions);
+    EXPECT_EQ(tile->counts, expected);
 }
 
 void expectRejected(const CommandResult &result, CommandError category,
@@ -148,6 +149,16 @@ protected:
         firstMapHash = digest(firstMap);
         ASSERT_EQ(firstMapHash.size(), 32);
         expectFixtureCounts(firstMap);
+    }
+
+    void buildPair()
+    {
+        ASSERT_NO_FATAL_FAILURE(buildFirst());
+        EXPECT_FALSE(controller.activeDensityMap());
+        ASSERT_EQ(controller.setCell(2).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(accept());
+        EXPECT_FALSE(controller.activeDensityMap());
+        ASSERT_NO_FATAL_FAILURE(expectFixtureCounts(mapPath(controller.densityMaps().back()), {2, 1}, {3, 1}));
     }
 
     void accept()
@@ -761,6 +772,235 @@ TEST_F(DensityControllerLifecycle, ObserversSeeSingleAtomicAcceptAndBusyUntilNat
     EXPECT_NE(controller.densityMaps().back().description->id, accepted->id);
     EXPECT_NE(mapPath(controller.densityMaps()[0]), mapPath(controller.densityMaps()[1]));
     expectFixtureCounts(next->path);
+}
+
+enum class PendingSelection { Switch, Aba, History, ConfirmBeforeAccept, ConfirmAfterAccept };
+
+class DensityControllerPendingSelection : public DensityControllerLifecycle,
+                                          public testing::WithParamInterface<PendingSelection> {};
+
+TEST_P(DensityControllerPendingSelection, AcceptPreservesSelectionHistoryAndReadyMetrics)
+{
+    ASSERT_NO_FATAL_FAILURE(buildPair());
+    const auto a = firstDescription;
+    const auto b = controller.densityMaps().back().description;
+    const auto bPath = mapPath(controller.densityMaps().back());
+    const auto bHash = digest(bPath);
+    ASSERT_EQ(bHash.size(), 32);
+    ASSERT_EQ(controller.setCell(0.5).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+    if (GetParam() == PendingSelection::History)
+        ASSERT_EQ(controller.selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+
+    const auto finalize = std::make_shared<Barrier>();
+    const auto unblock = qScopeGuard([&] { finalize->proceed.set(); });
+    OperationRunnerTestAccess::beforeOwnershipFinalization(runner(), [finalize](PublicationDecision decision) {
+        EXPECT_EQ(decision, PublicationDecision::Accept);
+        finalize->reached.set();
+        finalize->proceed.wait();
+    });
+    std::optional<DensityReadyProduct> ready;
+    ASSERT_NO_FATAL_FAILURE(beginReady(ready));
+    const auto cHash = digest(ready->path);
+    ASSERT_EQ(cHash.size(), 32);
+    const std::vector<std::uint64_t> cCounts{2, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    ASSERT_NO_FATAL_FAILURE(expectFixtureCounts(ready->path, {5, 3}, cCounts));
+    EXPECT_EQ(digest(cachePath()), cacheHash);
+    EXPECT_EQ(controller.densityMaps().size(), 2u);
+    EXPECT_FALSE(controller.operation().densityBuildMetrics);
+
+    auto active = b;
+    std::optional<PreciseResetRequest> confirmation;
+    switch (GetParam()) {
+    case PendingSelection::Switch:
+        ASSERT_EQ(controller.selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+        break;
+    case PendingSelection::Aba:
+        ASSERT_EQ(controller.selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(controller.selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+        active = a;
+        break;
+    case PendingSelection::History:
+        ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        EXPECT_EQ(controller.activeDensityMap(), a);
+        ASSERT_EQ(controller.redo().outcome, CommandOutcome::Applied);
+        EXPECT_EQ(controller.activeDensityMap(), b);
+        ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        active = a;
+        break;
+    case PendingSelection::ConfirmBeforeAccept:
+    case PendingSelection::ConfirmAfterAccept: {
+        ProjectControllerTestAccess::beginPrecise(controller);
+        const auto request = controller.selectDensityMap(b->id);
+        ASSERT_EQ(request.outcome, CommandOutcome::ConfirmationRequired);
+        ASSERT_TRUE(request.confirmation);
+        EXPECT_EQ(controller.activeDensityMap(), a);
+        EXPECT_TRUE(ProjectControllerTestAccess::preciseStarted(controller));
+        if (GetParam() == PendingSelection::ConfirmBeforeAccept) {
+            ASSERT_EQ(controller.answerPreciseReset(*request.confirmation, true).outcome, CommandOutcome::Applied);
+            EXPECT_FALSE(ProjectControllerTestAccess::preciseStarted(controller));
+        } else {
+            confirmation = request.confirmation;
+            active = a;
+        }
+        break;
+    }
+    }
+    EXPECT_EQ(controller.activeDensityMap(), active);
+    EXPECT_FALSE(controller.operation().publicationRevoked);
+    ASSERT_EQ(controller.densityMaps().size(), 2u);
+
+    const auto index = ProjectControllerTestAccess::index(controller);
+    const auto count = ProjectControllerTestAccess::count(controller);
+    const auto stamp = controller.project()->operationStamp();
+    const auto id = controller.operation().id;
+    QObject observer;
+    int observations = 0;
+    const auto observe = QObject::connect(&controller, &ProjectController::stateChanged, &observer, [&] {
+        ++observations;
+        ASSERT_EQ(controller.densityMaps().size(), 3u);
+        EXPECT_EQ(mapPath(controller.densityMaps().back()), ready->path);
+        EXPECT_EQ(controller.operation().decision, PublicationDecision::Accept);
+        EXPECT_EQ(controller.operation().densityBuildMetrics, ready->metrics);
+        EXPECT_EQ(controller.activeDensityMap(), active);
+        EXPECT_EQ(controller.project()->operationStamp(), stamp);
+        EXPECT_DOUBLE_EQ(controller.project()->cell(), 0.5);
+        EXPECT_EQ(ProjectControllerTestAccess::index(controller), index);
+        EXPECT_EQ(ProjectControllerTestAccess::count(controller), count);
+    });
+    OperationTestAccess::ready(controller, id);
+    finalize->reached.wait();
+    OperationTestAccess::ready(controller, id);
+    EXPECT_TRUE(runner().busy());
+    expectRejected(controller.startDensityBuild(), CommandError::Busy);
+    EXPECT_EQ(observations, 1);
+    finalize->proceed.set();
+    ASSERT_TRUE(finish(controller));
+    OperationTestAccess::ready(controller, id);
+    EXPECT_EQ(observations, 1);
+    QObject::disconnect(observe);
+    EXPECT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    EXPECT_FALSE(runner().busy());
+    ASSERT_EQ(controller.densityMaps().size(), 3u);
+    EXPECT_EQ(controller.densityMaps()[0].description, a);
+    EXPECT_EQ(controller.densityMaps()[1].description, b);
+    EXPECT_EQ(digest(firstMap), firstMapHash);
+    EXPECT_EQ(digest(bPath), bHash);
+    EXPECT_EQ(digest(ready->path), cHash);
+    EXPECT_EQ(digest(cachePath()), cacheHash);
+    ASSERT_NO_FATAL_FAILURE(expectFixtureCounts(ready->path, {5, 3}, cCounts));
+    if (confirmation) {
+        ASSERT_EQ(controller.answerPreciseReset(*confirmation, true).outcome, CommandOutcome::Applied);
+        EXPECT_EQ(controller.activeDensityMap(), b);
+        EXPECT_FALSE(ProjectControllerTestAccess::preciseStarted(controller));
+        EXPECT_EQ(controller.densityMaps().size(), 3u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(DensityControllerBuildReady, DensityControllerPendingSelection,
+    testing::Values(PendingSelection::Switch, PendingSelection::Aba, PendingSelection::History,
+                    PendingSelection::ConfirmBeforeAccept, PendingSelection::ConfirmAfterAccept),
+    ([](const testing::TestParamInfo<PendingSelection> &info) {
+        constexpr std::array names{"Switch", "Aba", "History", "ConfirmBeforeAccept", "ConfirmAfterAccept"};
+        return names[info.index];
+    }));
+
+enum class PendingInvalidation { Cancel, CellAba, Close, Shutdown };
+
+class DensityControllerPendingInvalidation : public DensityControllerLifecycle,
+                                             public testing::WithParamInterface<PendingInvalidation> {};
+
+TEST_P(DensityControllerPendingInvalidation, ExistingRevocationStillDiscardsAfterSelection)
+{
+    ASSERT_NO_FATAL_FAILURE(buildPair());
+    const auto b = controller.densityMaps().back().description;
+    const auto bPath = mapPath(controller.densityMaps().back());
+    const auto bHash = digest(bPath);
+    const auto sourceCache = cachePath();
+    ASSERT_EQ(controller.setCell(0.5).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.selectDensityMap(firstDescription->id).outcome, CommandOutcome::Applied);
+    std::optional<DensityReadyProduct> ready;
+    ASSERT_NO_FATAL_FAILURE(beginReady(ready));
+    ASSERT_EQ(controller.selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+    EXPECT_FALSE(controller.operation().publicationRevoked);
+
+    auto expected = OperationStatus::Discarded;
+    switch (GetParam()) {
+    case PendingInvalidation::Cancel:
+        ASSERT_EQ(controller.cancelOperation().outcome, CommandOutcome::Applied);
+        expected = OperationStatus::Cancelled;
+        break;
+    case PendingInvalidation::CellAba:
+        ASSERT_EQ(controller.setCell(1).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        EXPECT_DOUBLE_EQ(controller.project()->cell(), 0.5);
+        EXPECT_TRUE(controller.operation().publicationRevoked);
+        break;
+    case PendingInvalidation::Close:
+        ASSERT_EQ(controller.closeProject().outcome, CommandOutcome::Applied);
+        EXPECT_FALSE(controller.activeDensityMap());
+        expectRejected(controller.importAscXyz({source, importLimits, true}), CommandError::Busy);
+        break;
+    case PendingInvalidation::Shutdown:
+        ASSERT_EQ(controller.requestShutdown().outcome, CommandOutcome::Applied);
+        expected = OperationStatus::Cancelled;
+        break;
+    }
+    ASSERT_NO_FATAL_FAILURE(discarded(*ready, expected));
+    EXPECT_FALSE(controller.operation().densityBuildMetrics);
+    EXPECT_EQ(digest(firstMap), firstMapHash);
+    EXPECT_EQ(digest(bPath), bHash);
+    EXPECT_EQ(digest(sourceCache), cacheHash);
+    EXPECT_EQ(attempts().size(), 2);
+    if (GetParam() == PendingInvalidation::Close) {
+        ASSERT_NO_FATAL_FAILURE(importInitial());
+        EXPECT_FALSE(controller.activeDensityMap());
+        EXPECT_TRUE(controller.densityMaps().empty());
+    } else {
+        EXPECT_EQ(controller.activeDensityMap(), b);
+        EXPECT_EQ(controller.densityMaps().size(), 2u);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(DensityControllerAfterSelection, DensityControllerPendingInvalidation,
+    testing::Values(PendingInvalidation::Cancel, PendingInvalidation::CellAba,
+                    PendingInvalidation::Close, PendingInvalidation::Shutdown),
+    ([](const testing::TestParamInfo<PendingInvalidation> &info) {
+        constexpr std::array names{"Cancel", "CellAba", "Close", "Shutdown"};
+        return names[info.index];
+    }));
+
+TEST_F(DensityControllerLifecycle, DestructiveFileIntentIsStaleAfterSelectionAndAba)
+{
+    ASSERT_NO_FATAL_FAILURE(buildPair());
+    const auto a = firstDescription;
+    const auto b = controller.densityMaps().back().description;
+    ASSERT_EQ(controller.saveProject({manifest}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(controller));
+    ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(controller);
+    ASSERT_EQ(controller.selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+    for (const bool aba : {false, true}) {
+        SCOPED_TRACE(aba);
+        ASSERT_EQ(controller.activeDensityMap(), a);
+        ASSERT_FALSE(runner().busy());
+        const auto command = controller.operation().id;
+        const auto project = controller.project();
+        OpenRequest request{.manifestPath = manifest, .replacementConfirmed = true,
+                            .expectedContext = controller.fileCommandContext()};
+        ASSERT_TRUE(request.expectedContext);
+        ASSERT_EQ(controller.selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+        if (aba)
+            ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        expectRejected(controller.openProject(request), CommandError::UnsafeState, ErrorDetail::ReplacementNotConfirmed);
+        EXPECT_NE(controller.fileCommandContext(), request.expectedContext);
+        EXPECT_EQ(controller.operation().id, command);
+        EXPECT_FALSE(runner().busy());
+        ASSERT_EQ(controller.project(), project);
+        EXPECT_EQ(controller.activeDensityMap(), aba ? a : b);
+        if (!aba)
+            ASSERT_EQ(controller.selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+    }
 }
 
 } // namespace

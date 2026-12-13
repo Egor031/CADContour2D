@@ -1,7 +1,6 @@
 #include "project_controller.h"
 #include "operation_diagnostics.h"
 
-#include <QUndoCommand>
 #include <QDir>
 #include <QFileInfo>
 #include <QStandardPaths>
@@ -21,29 +20,6 @@ namespace {
 
 WorkerOutcome recoveryFailure(const persistence::Error &error);
 
-class SetCellCommand final : public QUndoCommand {
-public:
-    SetCellCommand(ProjectState &state, double value)
-        : state_(state), before_(state.cell()), after_(value)
-    {}
-
-    void undo() override { apply(before_); }
-    void redo() override { apply(after_); }
-
-private:
-    void apply(double value) noexcept
-    {
-        // Controller preflights every push/undo/redo before moving the stack.
-        const auto result = state_.changeCell(value);
-        assert(result.outcome == CommandOutcome::Applied);
-        (void)result;
-    }
-
-    ProjectState &state_;
-    double before_;
-    double after_;
-};
-
 } // namespace
 
 class ProjectController::CommandScope {
@@ -55,6 +31,37 @@ private:
     ProjectController &controller_;
     bool wasExecuting_;
 };
+
+const ProjectController::Edit *ProjectController::EditHistory::step(bool undo) const noexcept
+{
+    if (undo ? !canUndo() : !canRedo())
+        return nullptr;
+    return &entries[undo ? next - 1 : next];
+}
+
+CommandResult ProjectController::EditHistory::preparePush()
+{
+    const auto limit = std::min(static_cast<std::size_t>(std::numeric_limits<int>::max()), entries.max_size());
+    if (next == limit)
+        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::HistoryExhausted);
+    if (next == entries.capacity()) {
+        try {
+            entries.reserve(next + std::min(std::max(std::size_t{1}, next), limit - next));
+        } catch (const std::bad_alloc &) {
+            return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
+        }
+    }
+    return CommandResult::applied();
+}
+
+void ProjectController::EditHistory::push(Edit edit) noexcept
+{
+    static_assert(std::is_nothrow_move_constructible_v<Edit>);
+    assert(next < entries.capacity());
+    entries.erase(entries.begin() + static_cast<std::ptrdiff_t>(next), entries.end());
+    entries.push_back(std::move(edit));
+    ++next;
+}
 
 ProjectController::ProjectController(QObject *parent)
     : ProjectController(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation)
@@ -139,6 +146,16 @@ const std::vector<DensityMapEntry> &ProjectController::densityMaps() const noexc
 {
     static const std::vector<DensityMapEntry> empty;
     return session_ ? session_->state.densityMaps() : empty;
+}
+
+std::optional<DensityMapId> ProjectController::activeDensityMapId() const noexcept
+{
+    return session_ ? session_->state.activeDensityMapId() : std::nullopt;
+}
+
+std::shared_ptr<const DensityMapDescription> ProjectController::activeDensityMap() const noexcept
+{
+    return session_ ? session_->state.activeDensityMap() : nullptr;
 }
 
 bool ProjectController::isDirty() const noexcept
@@ -348,19 +365,43 @@ CommandResult ProjectController::setCell(double value)
         return entry;
     if (!session_)
         return CommandResult::rejected(CommandError::NoProject);
+    return applyCell(value, std::nullopt);
+}
+
+CommandResult ProjectController::applyCell(double value, std::optional<bool> undo)
+{
     if (!cacheAvailable())
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
-    const auto result = session_->state.checkCellChange(value);
+    auto &s = *session_;
+    const auto result = s.state.checkCellChange(value);
     if (result.outcome != CommandOutcome::Applied)
         return result;
-    if (session_->history.index() == std::numeric_limits<int>::max())
-        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::HistoryExhausted);
-    auto command = std::make_unique<SetCellCommand>(session_->state, value);
+    if (!undo.has_value()) {
+        const auto prepared = s.history.preparePush();
+        if (prepared.outcome != CommandOutcome::Applied)
+            return prepared;
+    }
+    const CellEdit edit{s.state.cell(), value};
     CommandScope guard(*this);
-    if (operation_.kind != OperationKind::Save && operation_.kind != OperationKind::Autosave) invalidateOperation();
-    session_->history.push(command.release()); // QUndoStack owns the command and calls redo().
+    s.state.changeCell(value);
+    if (undo.has_value())
+        s.history.move(*undo);
+    else
+        s.history.push(edit);
+    s.pendingPreciseReset.reset();
+    invalidateAfterInputChange(false);
     emit stateChanged();
     return result;
+}
+
+CommandResult ProjectController::selectDensityMap(DensityMapId id)
+{
+    const auto entry = checkEntry();
+    if (entry.outcome == CommandOutcome::Rejected)
+        return entry;
+    if (!session_)
+        return CommandResult::rejected(CommandError::NoProject);
+    return changeDensitySelection(DensitySelectionAction::Select, id);
 }
 
 CommandResult ProjectController::undo() { return moveHistory(true); }
@@ -373,20 +414,82 @@ CommandResult ProjectController::moveHistory(bool undo)
         return entry;
     if (!session_)
         return CommandResult::rejected(CommandError::NoProject);
-    if (!cacheAvailable())
-        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
-    if (!(undo ? session_->history.canUndo() : session_->history.canRedo()))
-        return CommandResult::noChange();
-    if (session_->state.inputRevision() == std::numeric_limits<std::uint64_t>::max())
-        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::RevisionExhausted);
+    const auto *edit = session_->history.step(undo);
+    if (!edit)
+        return cacheAvailable() ? CommandResult::noChange()
+            : CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
+    if (const auto *cell = std::get_if<CellEdit>(edit))
+        return applyCell(undo ? cell->before : cell->after, undo);
+    const auto &selection = std::get<DensitySelectionEdit>(*edit);
+    return changeDensitySelection(undo ? DensitySelectionAction::Undo : DensitySelectionAction::Redo,
+                                  undo ? selection.before : selection.after);
+}
+
+CommandResult ProjectController::changeDensitySelection(DensitySelectionAction action,
+    std::optional<DensityMapId> target, bool confirmed)
+{
+    auto &s = *session_;
+    const auto result = s.state.checkDensitySelection(target);
+    if (result.outcome != CommandOutcome::Applied)
+        return result;
+    if (action == DensitySelectionAction::Select) {
+        const auto prepared = s.history.preparePush();
+        if (prepared.outcome != CommandOutcome::Applied)
+            return prepared;
+    }
+    if (s.precise && !confirmed) {
+        PreciseResetRequest request{{}, action, target};
+        const auto uuid = QUuid::createUuid().toRfc4122();
+        std::memcpy(request.token.data(), uuid.constData(), request.token.size());
+        s.pendingPreciseReset = PendingPreciseReset{request, s.state.operationStamp(), s.state.workingInputStamp(),
+                                                  s.preciseRevision, s.history.index()};
+        return CommandResult::confirmationRequired(request);
+    }
+    auto description = target ? s.state.densityMapEntry(*target)->description : nullptr;
+    const DensitySelectionEdit edit{s.state.activeDensityMapId(), target};
     CommandScope guard(*this);
-    if (operation_.kind != OperationKind::Save && operation_.kind != OperationKind::Autosave) invalidateOperation();
-    if (undo)
-        session_->history.undo();
+    s.precise.reset();
+    s.state.applyDensitySelection(std::move(description));
+    if (action == DensitySelectionAction::Select)
+        s.history.push(edit);
     else
-        session_->history.redo();
+        s.history.move(action == DensitySelectionAction::Undo);
+    s.pendingPreciseReset.reset();
+    invalidateAfterInputChange(true);
     emit stateChanged();
-    return CommandResult::applied();
+    return result;
+}
+
+CommandResult ProjectController::answerPreciseReset(const PreciseResetRequest &request, bool confirmed)
+{
+    const auto entry = checkEntry();
+    if (entry.outcome == CommandOutcome::Rejected)
+        return entry;
+    const auto stale = CommandResult::rejected(CommandError::InvalidValue, ErrorDetail::PreciseResetRequestStale);
+    if (!session_ || !session_->pendingPreciseReset || session_->pendingPreciseReset->request != request)
+        return stale;
+    auto &s = *session_;
+    const auto pending = std::exchange(s.pendingPreciseReset, std::nullopt);
+    if (pending->project != s.state.operationStamp() || pending->working != s.state.workingInputStamp()
+        || pending->preciseRevision != s.preciseRevision || pending->historyIndex != s.history.index()
+        || !s.precise)
+        return stale;
+    if (request.action != DensitySelectionAction::Select) {
+        const auto undo = request.action == DensitySelectionAction::Undo;
+        const auto *step = s.history.step(undo);
+        const auto *selection = step ? std::get_if<DensitySelectionEdit>(step) : nullptr;
+        if (!selection || request.target != (undo ? selection->before : selection->after))
+            return stale;
+    }
+    return confirmed ? changeDensitySelection(request.action, request.target, true) : CommandResult::noChange();
+}
+
+void ProjectController::invalidateAfterInputChange(bool selection)
+{
+    if (operation_.kind == OperationKind::Save || operation_.kind == OperationKind::Autosave)
+        return;
+    if (selection ? operation_.kind != OperationKind::BuildDensity : !usesWorkingDensity(operation_.kind))
+        invalidateOperation(!selection); // Keep selection free of synchronous log I/O.
 }
 
 CommandResult ProjectController::startOperation(OperationWork work,
@@ -418,7 +521,8 @@ CommandResult ProjectController::startDensityBuild(density::BuildLimits limits)
         ? binding->datasetIdentity : std::nullopt;
     try {
         DensityBuildSnapshot input{*dataset, {dataset->cacheId, dataset->pointCount,
-            {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ}, limits};
+            {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ},
+            limits, session_->state.buildRevision_};
         auto work = densityBuildWork(input.dataset.location, input.source, identity, storageRoot_, input.limits);
         if (densityWorkHook_) {
             work = [work = std::move(work), hook = densityWorkHook_]
@@ -558,9 +662,12 @@ CommandResult ProjectController::startWork(OperationWork work, OperationKind kin
     if (preemptAutosave())
         return CommandResult::rejected(CommandError::Busy);
     if (kind != OperationKind::Autosave) autosaveSoon_.stop();
-    if (kind == OperationKind::Verification && !session_)
+    const bool workingDensity = usesWorkingDensity(kind);
+    if ((kind == OperationKind::Verification || workingDensity) && !session_)
         return CommandResult::rejected(CommandError::NoProject);
-    if (kind == OperationKind::Verification && !cacheAvailable())
+    if ((kind == OperationKind::Verification || kind == OperationKind::Precise) && !cacheAvailable())
+        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
+    if (workingDensity && !session_->state.activeDensityMap_)
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
     if (lastOperationId_ == std::numeric_limits<OperationId>::max())
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::OperationIdExhausted);
@@ -571,6 +678,12 @@ CommandResult ProjectController::startWork(OperationWork work, OperationKind kin
         snapshot.stamp = session_->state.operationStamp();
         snapshot.cell = session_->state.cell();
         snapshot.projectContext = snapshot.stamp;
+        if (workingDensity) {
+            snapshot.workingInput = session_->state.workingInputStamp();
+            snapshot.cell = session_->state.activeDensityMap_->grid.cell();
+            if (kind == OperationKind::Precise)
+                snapshot.preciseRevision = session_->preciseRevision;
+        }
     }
     snapshot.kind = kind;
     snapshot.contextEpoch = contextEpoch_;
@@ -596,7 +709,7 @@ CommandResult ProjectController::startWork(OperationWork work, OperationKind kin
     return CommandResult::applied();
 }
 
-void ProjectController::invalidateOperation()
+void ProjectController::invalidateOperation(bool logInvalidation)
 {
     if (!operation_.active || operation_.decision != PublicationDecision::Pending)
         return;
@@ -604,26 +717,37 @@ void ProjectController::invalidateOperation()
     runner_.cancel();
     notifyNonZeroZConfirmation();
     operationNotificationPending_ = true;
-    operationDiagnostic("invalidate", operation_, operationClock_.elapsed());
+    if (logInvalidation)
+        operationDiagnostic("invalidate", operation_, operationClock_.elapsed());
     // Notification follows settled project state through finishCommand().
 }
 
 bool ProjectController::applicable(OperationId id) const noexcept
 {
-    const auto current = session_ ? std::optional(session_->state.operationStamp()) : std::nullopt;
-    const bool sameContext = snapshot_.kind == OperationKind::Save || snapshot_.kind == OperationKind::Autosave
-        ? current && snapshot_.projectContext && current->projectIdentity == snapshot_.projectContext->projectIdentity
-        : snapshot_.projectContext == current;
-    return shutdown_ == ShutdownState::Open && operation_.active
-        && id == operation_.id && snapshot_.kind == operation_.kind && operation_.decision == PublicationDecision::Pending
-        && !operation_.publicationRevoked && !operation_.cancellationRequested
-        && snapshot_.contextEpoch == contextEpoch_ && sameContext
-        && (snapshot_.kind != OperationKind::BuildDensity
-            || (densityBuildSnapshot_ && cacheAvailable() && session_->state.dataset()
-                && session_->state.dataset()->location == densityBuildSnapshot_->dataset.location))
-        && ((snapshot_.kind != OperationKind::Import && snapshot_.kind != OperationKind::Open
-             && snapshot_.kind != OperationKind::RestoreRecovery) || !snapshot_.projectContext
-            || snapshot_.replacementConfirmed);
+    const auto kind = snapshot_.kind;
+    if (shutdown_ != ShutdownState::Open || !operation_.active || id != operation_.id || kind != operation_.kind
+        || operation_.decision != PublicationDecision::Pending || operation_.publicationRevoked
+        || operation_.cancellationRequested || snapshot_.contextEpoch != contextEpoch_)
+        return false;
+    const auto *state = project();
+    const auto current = state ? std::optional(state->operationStamp()) : std::nullopt;
+    if (kind == OperationKind::Save || kind == OperationKind::Autosave || kind == OperationKind::BuildDensity
+        || usesWorkingDensity(kind)) {
+        if (!current || !snapshot_.projectContext || current->projectIdentity != snapshot_.projectContext->projectIdentity)
+            return false;
+        if (kind == OperationKind::BuildDensity)
+            return densityBuildSnapshot_ && cacheAvailable() && state->dataset()
+                && state->dataset()->location == densityBuildSnapshot_->dataset.location
+                && state->buildRevision_ == densityBuildSnapshot_->revision && state->cell() == snapshot_.cell;
+        if (usesWorkingDensity(kind))
+            return snapshot_.workingInput == state->workingInputStamp()
+                && (kind != OperationKind::Precise
+                    || (cacheAvailable() && snapshot_.preciseRevision == session_->preciseRevision));
+        return true;
+    }
+    return snapshot_.projectContext == current
+        && ((kind != OperationKind::Import && kind != OperationKind::Open && kind != OperationKind::RestoreRecovery)
+            || !current || snapshot_.replacementConfirmed);
 }
 
 std::unique_ptr<ProjectController::ProjectSession>
@@ -686,7 +810,7 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
     DensityMapId version;
     const auto uuid = QUuid::createUuid().toRfc4122();
     std::memcpy(version.bytes.data(), uuid.constData(), version.bytes.size());
-    if (version.isNull() || state.densityRoughState(version))
+    if (version.isNull() || state.densityMapEntry(version))
         throw std::runtime_error("density map version identity unavailable");
 
     DensityMapEntry candidate{std::make_shared<const DensityMapDescription>(DensityMapDescription{
@@ -869,7 +993,7 @@ void ProjectController::processReady(OperationId id)
                 if (!outcome.product || outcome.imported)
                     throw std::invalid_argument("expected verification product");
                 const auto &product = *outcome.product;
-                if (product.sourceCell != session_->state.cell())
+                if (product.sourceCell != snapshot_.cell)
                     throw std::invalid_argument("product does not match snapshot cell");
                 auto candidate = std::make_unique<VerificationState>();
                 if (verification_ && verification_->generation == std::numeric_limits<std::uint64_t>::max())

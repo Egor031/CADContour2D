@@ -258,6 +258,20 @@ ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
 `TEMP`/`TMP` на F:. Отдельный `cache_reader_integration` прошёл 1/1
 в каждом пресете.
 
+Для рабочего выбора 06.4-T2 в обоих пресетах проверены targets
+`density_controller_tests project_tests` и CTest с фильтром
+`^DensityController|^ProjectController[.]|^ProjectState[.]` (**55/55**).
+В обоих пресетах прошли `all all_qmllint` и `cache_reader_integration`
+(**1/1**). В итоговом production CTest каждого пресета — **940 PASS,
+0 FAIL, 2 SKIP**. Два пропуска Open и Save As между томами прошли
+отдельно при `TEMP`/`TMP` на F:. Builder с
+`CADCONTOUR_DENSITY_TEST_SECOND_VOLUME=F:/CADContour2D-benchmark`
+прошёл обе проверки C:/F: и loopback UNC. `FileSymlinkEscape` прошёл
+в каждом пресете.
+В Release проба выбора, Undo и Redo после join прошла при эксклюзивно
+открытых D и Point Cache. Все восемь sparse-small Build совпали с
+независимым T1 по точным counts, SHA-256 D и счётчикам C1/D.
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -553,8 +567,8 @@ scanAll с bounded events и обработкой только occupied groups. 
 
 **Задача 06 — IN PROGRESS.** Реализованы Raster Foundation (06.1), headless
 хранилище counts D (06.2), построение из Point Cache через C1 (06.3.1),
-явная команда Build с атомарным принятием через `OperationRunner` (06.3.2)
-и доменный каталог версий (06.4-T1).
+явная команда Build с атомарным принятием через `OperationRunner` (06.3.2),
+доменный каталог версий и рабочий выбор в C++ (06.4).
 [Последовательность, зависимости и критерии](docs/implementation-plan.md#06-density-map-engineering-canvas-и-roi),
 [архитектура D + C1](docs/architecture.md#15-density-map),
 [численные контракты и evidence](docs/algorithms.md#6-построение-density-map).
@@ -589,11 +603,18 @@ Recheck и Save As. Каждый Accept добавляет свой D. Файл�
 сеанса.
 [Проверки и ограничения 06.3](docs/reports/task-06/density-controller-build.md).
 
-**06.4-T1 — каталог версий Density Map готовится к ревью.** `densityMaps()`
+**06.4-T1 — каталог версий Density Map прошёл ревью.** `densityMaps()`
 предоставляет записи `ProjectState` с постоянными ID, неизменяемыми описаниями D
 и исходной привязки Point Cache, точной сеткой и отдельными Rough-состояниями.
-Рабочий выбор относится к 06.4-T2, запись каталога в проект — к 06.5.
-[Контракт каталога](docs/architecture.md#153-версии-и-рабочий-выбор).
+
+**06.4-T2 — рабочий выбор C++ готовится к ревью.** `selectDensityMap()`
+устанавливает рабочую версию по ID. `activeDensityMap()` возвращает удерживаемое
+описание D. Выбор и его Undo/Redo доступны при недоступном Point Cache. После
+начала Precise изменение рабочих Rough-входов требует подтверждения полного
+сброса через `answerPreciseReset()`. Поздний Build пополняет каталог и сохраняет
+текущий выбор.
+Сериализация каталога и выбора относится к 06.5.
+[Контракты каталога и выбора](docs/architecture.md#153-версии-и-рабочий-выбор).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

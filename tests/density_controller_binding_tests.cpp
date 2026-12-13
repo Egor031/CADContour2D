@@ -1,5 +1,6 @@
 #include "operation_test_support.h"
 #include "persistence/project_storage.h"
+#include "project_test_access.h"
 #include "recovery_test_access.h"
 #include "save_test_access.h"
 
@@ -57,6 +58,14 @@ void expectManifestV1(const QString &path, const ProjectSnapshot &expected)
     const auto encoded = encodeManifest(expected, manifestLimits);
     ASSERT_TRUE(encoded);
     EXPECT_EQ(bytes, encoded.value());
+}
+
+void expectDatasetUnavailable(const CommandResult &result)
+{
+    EXPECT_EQ(result.outcome, CommandOutcome::Rejected);
+    ASSERT_TRUE(result.failure);
+    EXPECT_EQ(result.failure->category, CommandError::UnsafeState);
+    EXPECT_EQ(result.failure->detail, ErrorDetail::DatasetUnavailable);
 }
 
 void expectCounts(const QString &path)
@@ -348,6 +357,71 @@ TEST_F(DensityControllerBinding, OpenBindsObservedIdentityAndKnownPartialAvailab
     EXPECT_FALSE(controller->isDirty());
 }
 
+TEST_F(DensityControllerBinding, MissingCacheAllowsDensitySelectionAndBlocksCellHistory)
+{
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->saveProject({manifest()})));
+    const auto cache = cachePath();
+    const auto cacheHash = digest(cache);
+    const auto manifestHash = digest(manifest());
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto a = controller->densityMaps().front().description;
+    ASSERT_EQ(controller->setCell(2).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto b = controller->densityMaps().back().description;
+    const auto aHash = digest(qtPath(a->path));
+    const auto bHash = digest(qtPath(b->path));
+    ASSERT_EQ(aHash.size(), 32);
+    ASSERT_EQ(bHash.size(), 32);
+
+    const auto absent = cache + QStringLiteral(".missing");
+    ASSERT_TRUE(QFile::rename(cache, absent));
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->recheckPointCache()));
+    ASSERT_EQ(controller->pointCacheAvailability()->access, CacheAccess::Missing);
+    const auto rechecked = controller->operation().id;
+    ASSERT_EQ(controller->selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), a);
+    ASSERT_EQ(controller->selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), b);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), a);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    EXPECT_FALSE(controller->activeDensityMap());
+    const auto index = ProjectControllerTestAccess::index(*controller);
+    const auto count = ProjectControllerTestAccess::count(*controller);
+    const auto stamp = controller->project()->operationStamp();
+    expectDatasetUnavailable(controller->undo());
+    expectDatasetUnavailable(controller->setCell(1));
+    expectDatasetUnavailable(controller->startDensityBuild());
+    expectDatasetUnavailable(controller->saveProject());
+    expectDatasetUnavailable(controller->saveProjectAs({secondManifest()}));
+    EXPECT_EQ(controller->operation().id, rechecked);
+    EXPECT_EQ(controller->project()->operationStamp(), stamp);
+    EXPECT_EQ(ProjectControllerTestAccess::index(*controller), index);
+    EXPECT_EQ(ProjectControllerTestAccess::count(*controller), count);
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), 2);
+    EXPECT_TRUE(controller->canUndo());
+    EXPECT_TRUE(controller->canRedo());
+    EXPECT_EQ(digest(manifest()), manifestHash);
+    EXPECT_FALSE(QFileInfo::exists(secondManifest()));
+    ASSERT_EQ(controller->redo().outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), a);
+    ASSERT_EQ(controller->redo().outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), b);
+
+    ASSERT_TRUE(QFile::rename(absent, cache));
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->recheckPointCache()));
+    EXPECT_EQ(controller->pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller->activeDensityMap(), b);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), 1);
+    EXPECT_FALSE(controller->isDirty());
+    EXPECT_EQ(digest(cache), cacheHash);
+    EXPECT_EQ(digest(qtPath(a->path)), aHash);
+    EXPECT_EQ(digest(qtPath(b->path)), bHash);
+}
+
 TEST_F(DensityControllerBinding, UnsavedRestoreAndRecheckObserveTheEffectiveBinding)
 {
     const auto projectId = controller->project()->projectId();
@@ -580,7 +654,12 @@ TEST_F(DensityControllerBinding, MapsLeaveHistoryAndPersistentContentV1Intact)
     EXPECT_EQ(controller->savedProject()->manifestDigest, baseline);
     EXPECT_TRUE(controller->isDirty());
 
+    const auto originalCache = cachePath();
+    const auto cacheHash = digest(originalCache);
+    ASSERT_EQ(controller->selectDensityMap(firstId).outcome, CommandOutcome::Applied);
+    EXPECT_TRUE(controller->isDirty());
     ASSERT_NO_FATAL_FAILURE(succeed(controller->saveProject()));
+    EXPECT_EQ(controller->activeDensityMap(), firstDescription);
     EXPECT_FALSE(controller->isDirty());
     EXPECT_TRUE(controller->canUndo());
     EXPECT_FALSE(controller->canRedo());
@@ -592,6 +671,8 @@ TEST_F(DensityControllerBinding, MapsLeaveHistoryAndPersistentContentV1Intact)
     expectedManifest.snapshotId = controller->savedProject()->snapshot.snapshotId;
     ASSERT_NO_FATAL_FAILURE(expectManifestV1(manifest(), expectedManifest));
     ASSERT_NO_FATAL_FAILURE(succeed(controller->saveProjectAs({secondManifest()})));
+    const auto movedCache = cachePath();
+    EXPECT_EQ(controller->activeDensityMap(), firstDescription);
     expectedManifest.storageId = controller->savedProject()->snapshot.storageId;
     expectedManifest.snapshotId = controller->savedProject()->snapshot.snapshotId;
     expectedManifest.datasets.front().relativePath =
@@ -603,11 +684,14 @@ TEST_F(DensityControllerBinding, MapsLeaveHistoryAndPersistentContentV1Intact)
     restart();
     ASSERT_NO_FATAL_FAILURE(succeed(controller->openProject({secondManifest()})));
     EXPECT_TRUE(controller->densityMaps().empty());
+    EXPECT_FALSE(controller->activeDensityMap());
     EXPECT_EQ(std::bit_cast<std::uint64_t>(controller->project()->cell()),
               std::bit_cast<std::uint64_t>(exactCell));
     EXPECT_FALSE(controller->isDirty());
     EXPECT_FALSE(controller->canUndo());
     EXPECT_FALSE(controller->canRedo());
+    EXPECT_EQ(digest(originalCache), cacheHash);
+    EXPECT_EQ(digest(movedCache), cacheHash);
     EXPECT_EQ(digest(first), firstHash);
     EXPECT_EQ(digest(second), secondHash);
     ASSERT_NO_FATAL_FAILURE(expectCounts(first));
@@ -625,6 +709,122 @@ TEST_F(DensityControllerBinding, MapsLeaveHistoryAndPersistentContentV1Intact)
         sum += std::accumulate(tile->counts.begin(), tile->counts.end(), std::uint64_t{0});
     }
     EXPECT_EQ(sum, 6u);
+}
+
+TEST_F(DensityControllerBinding, WorkingSelectionLeavesCleanV1AndModifiedRecoveryPayloadIntact)
+{
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->saveProject({manifest()})));
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->autosave()));
+    const auto explicitSnapshot = controller->savedProject()->snapshot;
+    const auto explicitDigest = controller->savedProject()->manifestDigest;
+    const auto explicitHash = digest(manifest());
+    const auto cache = cachePath();
+    const auto cacheHash = digest(cache);
+    const auto path = recoveryPath();
+    const auto recoveryHash = digest(path);
+    const auto recoveryDigest = controller->recoveryRecord()->digest;
+    const auto initialRecovery = controller->recoveryRecord()->state->snapshot;
+    const auto runtime = controller->project()->runtimeIdentity();
+
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto a = controller->densityMaps().front().description;
+    ASSERT_EQ(controller->setCell(2).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto b = controller->densityMaps().back().description;
+    const auto aHash = digest(qtPath(a->path));
+    const auto bHash = digest(qtPath(b->path));
+    ASSERT_EQ(aHash.size(), 32);
+    ASSERT_EQ(bHash.size(), 32);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    const auto staysClean = [&] {
+        EXPECT_FALSE(controller->isDirty());
+        EXPECT_EQ(controller->savedProject()->snapshot.snapshotId, explicitSnapshot.snapshotId);
+        EXPECT_EQ(controller->savedProject()->manifestDigest, explicitDigest);
+        EXPECT_EQ(controller->recoveryRecord()->digest, recoveryDigest);
+        EXPECT_EQ(controller->autosave().outcome, CommandOutcome::NoChange);
+        EXPECT_EQ(digest(manifest()), explicitHash);
+        EXPECT_EQ(digest(path), recoveryHash);
+    };
+    ASSERT_EQ(controller->selectDensityMap(a->id).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), a);
+    staysClean();
+    ASSERT_EQ(controller->selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), b);
+    staysClean();
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), a);
+    staysClean();
+    ASSERT_EQ(controller->redo().outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->activeDensityMap(), b);
+    staysClean();
+
+    ASSERT_EQ(controller->setCell(0.5).outcome, CommandOutcome::Applied);
+    EXPECT_TRUE(controller->isDirty());
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->autosave()));
+    ASSERT_EQ(controller->recoveryRecord()->disposition, RecoveryDisposition::Open);
+    const auto modifiedDigest = controller->recoveryRecord()->digest;
+    EXPECT_NE(modifiedDigest, recoveryDigest);
+    auto expected = initialRecovery;
+    expected.cell = 0.5;
+    expected.snapshotId = controller->recoveryRecord()->state->snapshot.snapshotId;
+    const auto expectedBytes = encodeManifest(expected, manifestLimits);
+    ASSERT_TRUE(expectedBytes);
+
+    ASSERT_EQ(controller->closeProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(spinUntil([&] { return controller->operation().kind == OperationKind::CloseRecovery; }));
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    EXPECT_FALSE(controller->activeDensityMap());
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->discoverRecovery()));
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1u);
+    const auto candidate = controller->recoveryCandidates().front();
+    ASSERT_EQ(candidate.relation, RecoveryRelation::Modified);
+    ASSERT_EQ(candidate.session, RecoverySessionState::Closed);
+    ASSERT_TRUE(candidate.record && candidate.record->state && candidate.record->baseline);
+    EXPECT_EQ(candidate.record->disposition, RecoveryDisposition::Closed);
+    EXPECT_NE(candidate.record->digest, modifiedDigest);
+    const auto closedBytes = encodeManifest(candidate.record->state->snapshot, manifestLimits);
+    ASSERT_TRUE(closedBytes);
+    EXPECT_EQ(closedBytes.value(), expectedBytes.value());
+    EXPECT_EQ(candidate.record->baseline->manifestDigest, explicitDigest);
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->restoreRecovery({candidate})));
+    EXPECT_EQ(controller->project()->projectId(), explicitSnapshot.projectId);
+    EXPECT_NE(controller->project()->runtimeIdentity(), runtime);
+    EXPECT_TRUE(controller->densityMaps().empty());
+    EXPECT_FALSE(controller->activeDensityMap());
+    EXPECT_FALSE(controller->canUndo());
+    EXPECT_FALSE(controller->canRedo());
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), 0.5);
+    EXPECT_TRUE(controller->isDirty());
+    ASSERT_TRUE(controller->recoveryRecord() && controller->recoveryRecord()->state);
+    const auto restoredBytes = encodeManifest(controller->recoveryRecord()->state->snapshot, manifestLimits);
+    ASSERT_TRUE(restoredBytes);
+    EXPECT_EQ(restoredBytes.value(), expectedBytes.value());
+    EXPECT_EQ(controller->recoveryRecord()->disposition, RecoveryDisposition::Open);
+    EXPECT_EQ(digest(manifest()), explicitHash);
+    EXPECT_EQ(digest(cache), cacheHash);
+    EXPECT_EQ(digest(qtPath(a->path)), aHash);
+    EXPECT_EQ(digest(qtPath(b->path)), bHash);
+    ASSERT_NO_FATAL_FAILURE(expectCounts(qtPath(a->path)));
+
+    ASSERT_NO_FATAL_FAILURE(build());
+    const auto restoredMap = controller->densityMaps().back().description;
+    const auto restoredHash = digest(qtPath(restoredMap->path));
+    ASSERT_EQ(restoredHash.size(), 32);
+    ASSERT_EQ(controller->selectDensityMap(restoredMap->id).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(succeed(controller->openProject(OpenRequest{.manifestPath = manifest(),
+        .replacementConfirmed = true})));
+    EXPECT_TRUE(controller->densityMaps().empty());
+    EXPECT_FALSE(controller->activeDensityMap());
+    EXPECT_FALSE(controller->canUndo());
+    EXPECT_FALSE(controller->canRedo());
+    EXPECT_FALSE(controller->isDirty());
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), 1);
+    EXPECT_EQ(digest(manifest()), explicitHash);
+    EXPECT_EQ(digest(cache), cacheHash);
+    EXPECT_EQ(digest(qtPath(restoredMap->path)), restoredHash);
+    EXPECT_EQ(digest(qtPath(a->path)), aHash);
+    EXPECT_EQ(digest(qtPath(b->path)), bHash);
 }
 
 } // namespace

@@ -91,6 +91,8 @@ public:
                 }) : std::function<void(ProjectController::VerificationState &)>{});
     }
     static void poll(ProjectController &controller) { controller.runner_.poll(); }
+    static CommandResult startWorking(ProjectController &controller, OperationKind kind, OperationWork work)
+    { return controller.startWork(std::move(work), kind); }
     static OperationRunner &runner(ProjectController &controller) { return controller.runner_; }
     static std::uint64_t generation(const ProjectController &controller)
     { return controller.verification_ ? controller.verification_->generation : 0; }

@@ -121,7 +121,7 @@ target_compile_options(operation_tests PRIVATE /W4 /permissive- /utf-8)
 gtest_discover_tests(operation_tests DISCOVERY_MODE PRE_TEST PROPERTIES TIMEOUT 30 LABELS production)
 
 add_executable(density_controller_tests operation_test_main.cpp density_controller_binding_tests.cpp
-    density_controller_lifecycle_tests.cpp)
+    density_controller_lifecycle_tests.cpp density_controller_selection_tests.cpp)
 set_target_properties(density_controller_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(density_controller_tests PRIVATE cadcontour_application GTest::gtest)
 target_compile_options(density_controller_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)

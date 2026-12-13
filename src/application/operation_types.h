@@ -42,7 +42,13 @@ enum class FailureReason { PreparationFailed, LaunchFailed, NativeObservationFai
                            UnknownException, InvalidProduct, PublicationFailed, ImportFailed, CandidatePreparationFailed,
                            SaveFailed, OpenFailed, RecoveryFailed, DensityBuildFailed };
 enum class OperationKind { Verification, Import, Save, Open, RecheckCache, Autosave,
-                           DiscoverRecovery, RestoreRecovery, RejectRecovery, CloseRecovery, BuildDensity };
+                           DiscoverRecovery, RestoreRecovery, RejectRecovery, CloseRecovery, BuildDensity,
+                           Rough, Precise };
+
+constexpr bool usesWorkingDensity(OperationKind kind) noexcept
+{
+    return kind == OperationKind::Rough || kind == OperationKind::Precise;
+}
 
 struct OperationFailure {
     FailureCategory category = FailureCategory::ExecutionFailure;
@@ -80,7 +86,8 @@ struct OperationSnapshot {
     OperationKind kind = OperationKind::Verification;
     bool replacementConfirmed = false;
     bool nonZeroZConsumerAvailable = false;
-    // Actual version identity / Rough revision belong here when those inputs exist.
+    std::optional<WorkingInputStamp> workingInput;
+    std::optional<std::uint64_t> preciseRevision;
 };
 
 // Task 02 verification transport, isolated from ProjectState and production datasets.
