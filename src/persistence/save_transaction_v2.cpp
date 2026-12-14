@@ -531,7 +531,10 @@ struct SaveTransactionV2::Impl {
                     work.unavailablePathError = slot.error().systemCode;
                 } else {
                     work.emptySlot = !slot.value().exists;
-                    work.unavailableIdentity = observeUnavailable(slot.value(), work.target.relativePath);
+                    const auto identity = observeUnavailable(slot.value(), work.target.relativePath);
+                    if (identity && work.target.identity && *identity != *work.target.identity)
+                        fail(SaveErrorCode::ChangedDataset, "Unavailable dataset differs from its retained file identity");
+                    work.unavailableIdentity = identity;
                 }
             } else if (!slot || !slot.value().exists) {
                 fail(SaveErrorCode::ChangedDataset, "Dataset slot changed during its availability probe");

@@ -25,6 +25,7 @@
 #include <bit>
 #include <cstring>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -96,6 +97,23 @@ HANDLE openNative(const QString &path, DWORD access, DWORD share)
 {
     return CreateFileW(cache::file::nativeWindowsPath(path).c_str(), access, share,
                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+void observeReadDeniedIdentity(const QString &path, DatasetFileIdentity &identity)
+{
+    const auto read = openNative(path, GENERIC_READ, FILE_SHARE_READ);
+    const auto readError = GetLastError();
+    const auto closeRead = qScopeGuard([&] { if (read != INVALID_HANDLE_VALUE) CloseHandle(read); });
+    ASSERT_EQ(read, INVALID_HANDLE_VALUE);
+    ASSERT_EQ(readError, ERROR_SHARING_VIOLATION);
+    const auto attributes = openNative(path, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    const auto attributeError = GetLastError();
+    ASSERT_NE(attributes, INVALID_HANDLE_VALUE) << attributeError;
+    const auto closeAttributes = qScopeGuard([&] { CloseHandle(attributes); });
+    const auto observed = observeDatasetFileIdentity(attributes);
+    ASSERT_TRUE(manifestSuccess(observed));
+    identity = observed.value();
 }
 
 void expectWriteAndDeleteDenied(const QString &path)
@@ -740,6 +758,220 @@ TEST_F(SaveV2, RepeatCarriesUnavailableSavedSlotsButRejectsAnUnavailableNewMap)
     EXPECT_EQ(unavailable->dataset, SaveDatasetId{entries_[2].description->id});
     EXPECT_EQ(unavailable->unavailable, DatasetOmission::Missing);
     EXPECT_EQ(readBytes(restoredBaseline->manifestPath), before);
+}
+
+TEST_F(SaveV2, RepeatRejectsADifferentFileIdentityInAReadDeniedSavedMapSlot)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    auto outcome = SaveTransactionV2::prepare(input(target(), 1));
+    auto transaction = takeReady(outcome);
+    ASSERT_TRUE(transaction);
+    const auto first = transaction->commit(true);
+    ASSERT_EQ(first.publication, SavePublication::Persisted);
+    transaction.reset();
+    const auto initial = first.evidence;
+    ASSERT_TRUE(initial);
+    ASSERT_EQ(initial->density.size(), 2u);
+    ASSERT_TRUE(initial->density[0].identity);
+    const auto expected = *initial->density[0].identity;
+    const auto manifest = initial->manifestPath;
+    const auto cache = pathOf(initial->pointCache.cachePath());
+    const auto slot = densityPath(initial->density[0].binding);
+    const auto secondMap = densityPath(initial->density[1].binding);
+    const auto displaced = slot + QStringLiteral(".away");
+    const auto manifestBefore = readBytes(manifest);
+    const auto cacheBefore = readBytes(cache);
+    const auto mapBefore = readBytes(slot);
+    const auto secondBefore = readBytes(secondMap);
+    const auto inventoryBefore = saveDirectoryInventory(manifest);
+    ASSERT_TRUE(QFile::rename(slot, displaced));
+    ASSERT_TRUE(QFile::copy(displaced, slot));
+    ASSERT_EQ(sha256(readBytes(slot)), sha256(mapBefore));
+    const auto substitutedInventory = saveDirectoryInventory(manifest);
+
+    auto next = repeat(initial, 1, 0.25);
+    const auto expectChanged = [&](const SavePreparationV2 &result) {
+        const auto *error = std::get_if<SaveErrorV2>(&result);
+        ASSERT_NE(error, nullptr) << "A substituted saved map reached Ready or consent";
+        EXPECT_EQ(error->error.code, SaveErrorCode::ChangedDataset);
+        EXPECT_EQ(error->error.phase, SavePhase::Source);
+        EXPECT_EQ(error->dataset, SaveDatasetId{initial->density[0].id});
+        EXPECT_FALSE(error->unavailable);
+        EXPECT_NE(std::string_view(error->error.detail.data()).find("identity"), std::string_view::npos);
+    };
+    outcome = SaveTransactionV2::prepare(next);
+    ASSERT_NO_FATAL_FAILURE(expectChanged(outcome));
+    {
+        const auto lock = openNative(slot, GENERIC_READ, 0);
+        const auto lockError = GetLastError();
+        ASSERT_NE(lock, INVALID_HANDLE_VALUE) << lockError;
+        const auto unlock = qScopeGuard([&] { CloseHandle(lock); });
+        DatasetFileIdentity observed;
+        ASSERT_NO_FATAL_FAILURE(observeReadDeniedIdentity(slot, observed));
+        ASSERT_EQ(observed.volume, expected.volume);
+        ASSERT_NE(observed.file, expected.file);
+        RecordProperty("expected_file_id", std::to_string(expected.file));
+        RecordProperty("observed_file_id", std::to_string(observed.file));
+
+        for (const bool captureIdentity : {true, false}) {
+            SCOPED_TRACE(captureIdentity ? "captured and saved identity" : "saved identity only");
+            if (!captureIdentity) next.density[0].identity.reset();
+            bool manifestWrite = false;
+            SaveTransactionV2TestAccess::Hooks hooks;
+            hooks.phase = [&](SavePhase phase) { manifestWrite |= phase == SavePhase::ManifestWrite; };
+            const auto result = SaveTransactionV2TestAccess::prepare(next, {}, std::move(hooks));
+            EXPECT_NO_FATAL_FAILURE(expectChanged(result));
+            EXPECT_FALSE(manifestWrite);
+        }
+    }
+
+    EXPECT_EQ(readBytes(manifest), manifestBefore);
+    EXPECT_EQ(readBytes(cache), cacheBefore);
+    EXPECT_EQ(readBytes(secondMap), secondBefore);
+    EXPECT_EQ(readBytes(displaced), mapBefore);
+    EXPECT_EQ(readBytes(slot), mapBefore);
+    EXPECT_EQ(saveDirectoryInventory(manifest), substitutedInventory);
+    ASSERT_NO_FATAL_FAILURE(expectUnleased(cache));
+    ASSERT_NO_FATAL_FAILURE(expectUnleased(secondMap));
+    ASSERT_NO_FATAL_FAILURE(expectUnleased(slot));
+    ASSERT_TRUE(QFile::remove(slot));
+    ASSERT_TRUE(QFile::rename(displaced, slot));
+    EXPECT_EQ(saveDirectoryInventory(manifest), inventoryBefore);
+
+    const auto restored = loadProjectV2(manifest, openLimits);
+    ASSERT_TRUE(manifestSuccess(restored));
+    ASSERT_EQ(restored.value().manifestDigest, initial->manifestDigest);
+    const auto &restoredMap = restored.value().densityMaps.at(0);
+    ASSERT_TRUE(restoredMap.availability.identity);
+    ASSERT_EQ(restoredMap.availability.identity->file, expected.file);
+    auto baseline = initial;
+    if (*restoredMap.availability.identity != expected) {
+        RecordProperty("restored_change_time", std::to_string(restoredMap.availability.identity->changed));
+        auto refreshed = std::make_shared<SavedProjectV2>(*initial);
+        refreshed->density[0] = {restoredMap.id, restoredMap.binding, restoredMap.availability.identity};
+        baseline = std::move(refreshed);
+    }
+    outcome = SaveTransactionV2::prepare(repeat(baseline, 1, 0.25));
+    transaction = takeReady(outcome);
+    ASSERT_TRUE(transaction);
+    const auto saved = transaction->commit(true);
+    ASSERT_EQ(saved.publication, SavePublication::Persisted);
+    ASSERT_TRUE(saved.evidence);
+    transaction.reset();
+
+    const auto reopened = loadProjectV2(manifest, openLimits);
+    ASSERT_TRUE(manifestSuccess(reopened));
+    const auto &actual = reopened.value();
+    EXPECT_EQ(actual.manifestDigest, saved.evidence->manifestDigest);
+    EXPECT_EQ(actual.snapshot.project.cell, 0.25);
+    EXPECT_EQ(actual.snapshot.activeDensityMapId, initial->density[1].id);
+    EXPECT_EQ(actual.pointCacheAvailability.access, CacheAccess::AvailableLimited);
+    ASSERT_EQ(actual.densityMaps.size(), initial->density.size());
+    for (std::size_t i = 0; i < actual.densityMaps.size(); ++i) {
+        EXPECT_EQ(actual.densityMaps[i].id, initial->density[i].id);
+        EXPECT_EQ(actual.densityMaps[i].availability.access, DatasetAccess::AvailableLimited);
+        ASSERT_NO_FATAL_FAILURE(expect257Counts(actual.densityMaps[i].binding));
+    }
+}
+
+TEST_F(SaveV2, RepeatAllowsAReadDeniedSavedMapWithMatchingOrUnknownIdentity)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    auto outcome = SaveTransactionV2::prepare(input(target(), 0));
+    auto transaction = takeReady(outcome);
+    ASSERT_TRUE(transaction);
+    const auto first = transaction->commit(true);
+    ASSERT_EQ(first.publication, SavePublication::Persisted);
+    transaction.reset();
+    const auto initial = first.evidence;
+    ASSERT_TRUE(initial);
+    ASSERT_TRUE(initial->density[0].identity);
+    const auto expected = *initial->density[0].identity;
+    const auto manifest = initial->manifestPath;
+    const auto slot = densityPath(initial->density[0].binding);
+    const auto relative = initial->snapshot.densityDatasets[0].relativePath;
+    const auto omission = initial->snapshot.densityDatasets[0].omission;
+    const auto mapBefore = readBytes(slot);
+
+    auto baseline = initial;
+    const auto saveWhileReadDenied = [&](double cell) {
+        const auto lock = openNative(slot, GENERIC_READ, 0);
+        const auto lockError = GetLastError();
+        ASSERT_NE(lock, INVALID_HANDLE_VALUE) << lockError;
+        const auto unlock = qScopeGuard([&] { CloseHandle(lock); });
+        DatasetFileIdentity observed;
+        ASSERT_NO_FATAL_FAILURE(observeReadDeniedIdentity(slot, observed));
+        ASSERT_EQ(observed.file, expected.file);
+        auto next = repeat(baseline, 0, cell);
+        ASSERT_EQ(next.density[0].identity, baseline->density[0].identity);
+        if (next.density[0].identity) {
+            ASSERT_EQ(observed, *next.density[0].identity);
+        }
+        auto prepared = SaveTransactionV2::prepare(std::move(next));
+        auto save = takeReady(prepared);
+        ASSERT_TRUE(save);
+        const auto receipt = save->commit(true);
+        ASSERT_EQ(receipt.publication, SavePublication::Persisted);
+        ASSERT_TRUE(receipt.evidence);
+        const auto &map = receipt.evidence->density[0];
+        EXPECT_EQ(map.observation.unavailable, DatasetOmission::Inaccessible);
+        ASSERT_TRUE(map.observation.diagnostic);
+        EXPECT_EQ(map.observation.diagnostic->systemCode, ERROR_SHARING_VIOLATION);
+        EXPECT_FALSE(map.identity);
+        EXPECT_EQ(map.binding.relativePath, relative);
+        EXPECT_EQ(receipt.evidence->snapshot.densityDatasets[0].omission, omission);
+        EXPECT_EQ(receipt.evidence->snapshot.project.cell, cell);
+        for (const auto &metrics : {receipt.metrics.pointCache, receipt.metrics.density}) {
+            EXPECT_EQ(metrics.copies, 0u);
+            EXPECT_EQ(metrics.copyReadBytes, 0u);
+            EXPECT_EQ(metrics.copyWriteBytes, 0u);
+            EXPECT_EQ(metrics.verifyReadBytes, 0u);
+            EXPECT_EQ(metrics.decodedKeys, 0u);
+            EXPECT_EQ(metrics.pointPages, 0u);
+        }
+        baseline = receipt.evidence;
+    };
+
+    const auto saveAndOpenRestored = [&](double cell) {
+        auto prepared = SaveTransactionV2::prepare(repeat(baseline, 0, cell));
+        auto save = takeReady(prepared);
+        ASSERT_TRUE(save);
+        const auto receipt = save->commit(true);
+        ASSERT_EQ(receipt.publication, SavePublication::Persisted);
+        ASSERT_TRUE(receipt.evidence);
+        save.reset();
+        baseline = receipt.evidence;
+        EXPECT_TRUE(baseline->density[0].identity);
+        EXPECT_FALSE(baseline->density[0].observation.unavailable);
+        const auto reopened = loadProjectV2(manifest, openLimits);
+        ASSERT_TRUE(manifestSuccess(reopened));
+        EXPECT_EQ(reopened.value().manifestDigest, baseline->manifestDigest);
+        EXPECT_EQ(reopened.value().snapshot.project.cell, cell);
+        EXPECT_EQ(reopened.value().densityMaps[0].id, initial->density[0].id);
+        EXPECT_EQ(reopened.value().densityMaps[0].availability.access, DatasetAccess::AvailableLimited);
+    };
+
+    ASSERT_NO_FATAL_FAILURE(saveWhileReadDenied(0.25));
+    ASSERT_NO_FATAL_FAILURE(saveAndOpenRestored(0.125));
+    EXPECT_EQ(baseline->density[0].identity, initial->density[0].identity);
+
+    const auto displaced = slot + QStringLiteral(".away");
+    ASSERT_TRUE(QFile::rename(slot, displaced));
+    outcome = SaveTransactionV2::prepare(repeat(baseline, 0, 0.5));
+    transaction = takeReady(outcome);
+    ASSERT_TRUE(transaction);
+    const auto missing = transaction->commit(true);
+    ASSERT_EQ(missing.publication, SavePublication::Persisted);
+    transaction.reset();
+    baseline = missing.evidence;
+    ASSERT_TRUE(baseline);
+    EXPECT_EQ(baseline->density[0].observation.unavailable, DatasetOmission::Missing);
+    ASSERT_FALSE(baseline->density[0].identity);
+    ASSERT_TRUE(QFile::rename(displaced, slot));
+    ASSERT_NO_FATAL_FAILURE(saveWhileReadDenied(0.375));
+    EXPECT_EQ(readBytes(slot), mapBefore);
+    ASSERT_NO_FATAL_FAILURE(saveAndOpenRestored(0.625));
 }
 
 std::uint32_t referenceCrc32(QByteArrayView bytes)
