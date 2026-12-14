@@ -22,6 +22,10 @@ namespace {
 WorkerOutcome recoveryFailure(const persistence::Error &error);
 QUuid densityUuid(DensityMapId id);
 
+// Shared by application readers and publishers. This bounds exact fallback work
+// across versions while retaining a separate budget for each individual Build.
+constexpr std::uint64_t catalogBoundaryComparisonBudget = 4ULL << 20;
+
 } // namespace
 
 class ProjectController::CommandScope {
@@ -223,11 +227,12 @@ const persistence::DensityAvailability *ProjectController::densityAvailability(D
 }
 
 persistence::OpenV2Limits applicationOpenV2Limits(persistence::ManifestLimits manifest,
-    cache::ResourceLimits pointCache) noexcept
+    cache::ResourceLimits pointCache, std::optional<std::uint64_t> densityGridComparisonBudget) noexcept
 {
     const auto build = applicationDensityBuildLimits();
     return {manifest, pointCache, {2 * build.writerIndexBytes, build.writerCodecBytes, build.outputBytes},
-        build.maxBoundaryComparisons};
+        std::min(catalogBoundaryComparisonBudget,
+            densityGridComparisonBudget.value_or(catalogBoundaryComparisonBudget))};
 }
 
 namespace {
@@ -268,7 +273,8 @@ OperationWork openWork(OpenRequest request, std::shared_ptr<const persistence::S
             return WorkerOutcome::success(std::make_shared<const persistence::LoadedProject>(std::move(result.value())));
         }
         auto result = persistence::loadVersionedProject(request.manifestPath,
-            applicationOpenV2Limits(request.limits, request.readerLimits), [&] { return control.cancelled(); });
+            applicationOpenV2Limits(request.limits, request.readerLimits, request.densityGridComparisonBudget),
+            [&] { return control.cancelled(); });
         if (control.cancelled()) return WorkerOutcome::cancelled();
         if (!result) return openError(result.error());
         control.report({OperationPhase::Finalizing, 0, std::nullopt});
@@ -456,6 +462,8 @@ CommandResult ProjectController::startSaveV2(SaveRequest request, bool saveAs)
     auto limits = request.catalogLimits.value_or(persistence::SaveV2Limits{
         applicationOpenV2Limits(request.limits, {16 * MiB, 0, 4}),
         256 * MiB, std::numeric_limits<std::uint64_t>::max(), 256});
+    limits.validation.maxBoundaryComparisons =
+        std::min(limits.validation.maxBoundaryComparisons, catalogBoundaryComparisonBudget);
     auto &session = *session_;
     const auto &state = session.state;
     auto snapshot = persistence::captureSnapshotV2(state, QUuid::createUuid(), QUuid::createUuid(),
@@ -709,6 +717,8 @@ CommandResult ProjectController::checkEntry() const noexcept
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::ShuttingDown);
     if (executing_)
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::ReentrantCommand);
+    if (catalogRestoreAdoption_)
+        return CommandResult::rejected(CommandError::Busy);
     return CommandResult::applied();
 }
 
@@ -906,6 +916,8 @@ CommandResult ProjectController::startDensityBuild(density::BuildLimits limits)
     const auto &binding = session_->datasetBinding;
     const auto identity = binding && binding->content.location == dataset->location
         ? binding->datasetIdentity : std::nullopt;
+    limits.maxBoundaryComparisons = std::min(limits.maxBoundaryComparisons,
+        catalogBoundaryComparisonBudget - session_->catalogBoundaryComparisons);
     try {
         DensityBuildSnapshot input{*dataset, {dataset->cacheId, dataset->pointCount,
             {dataset->minimum.x, dataset->minimum.y, dataset->maximum.x, dataset->maximum.y}, dataset->hasNonZeroZ},
@@ -1220,15 +1232,18 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
         std::vector<DensityMapEntry> &maps;
         std::vector<persistence::DensityAvailability> &observations;
         bool &catalogSchema;
+        std::uint64_t &catalogBoundaryComparisons;
         DensityMapEntry &candidate;
         OperationState &operation;
         const density::BuildMetrics &metrics;
-    } commit{maps, observations, session_->catalogSchema, candidate, operation_, product->metrics};
+    } commit{maps, observations, session_->catalogSchema, session_->catalogBoundaryComparisons,
+        candidate, operation_, product->metrics};
     return lease.accept(&commit, [](void *data) noexcept {
         auto &c = *static_cast<Commit *>(data);
         c.maps.push_back(std::move(c.candidate));
         c.observations.push_back({});
         c.catalogSchema = true;
+        c.catalogBoundaryComparisons += c.metrics.boundaryComparisons;
         c.operation.densityBuildMetrics = c.metrics;
         c.operation.decision = PublicationDecision::Accept;
     });
@@ -1326,6 +1341,7 @@ bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lea
             loaded.snapshot.project.projectId, loaded.pointCache, loaded.snapshot.project.cell));
         auto &s = *candidate;
         s.catalogSchema = true;
+        s.catalogBoundaryComparisons = loaded.boundaryComparisons;
         s.availability = availability;
         s.datasetBinding = c1;
         s.densityObservations = std::move(observations);
@@ -1376,6 +1392,7 @@ bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lea
     if (prepareOpenHook_) prepareOpenHook_();
     if (!applicable(id)) return false;
 
+    const bool waitForReceipt = restored && lease.outcome().recovery;
     struct Commit {
         ProjectController &controller;
         std::unique_ptr<ProjectSession> &candidate;
@@ -1384,16 +1401,15 @@ bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lea
         std::vector<persistence::DensityAvailability> &observations;
         const persistence::LoadedProjectV2 &loaded;
         const density::IoMetrics &reads;
-    } commit{*this, candidate, c1, availability, observations, loaded, reads};
+        bool waitForReceipt;
+    } commit{*this, candidate, c1, availability, observations, loaded, reads, waitForReceipt};
     const auto accepted = lease.accept(&commit, [](void *data) noexcept {
         auto &c = *static_cast<Commit *>(data);
         auto &owner = c.controller;
-        if (c.candidate) {
-            owner.session_.swap(c.candidate);
-            if (c.candidate && c.candidate->recovery)
-                owner.retiredRecoveries_.push_back({c.candidate->recoveryId, std::move(c.candidate->recoveryLease), false});
-            ++owner.lastIdentity_;
-            ++owner.contextEpoch_;
+        if (c.waitForReceipt) {
+            owner.catalogRestoreAdoption_ = std::move(c.candidate);
+        } else if (c.candidate) {
+            owner.adoptCatalogProject(c.candidate);
         } else {
             owner.session_->datasetBinding = std::move(c.c1);
             owner.session_->availability = std::move(c.availability);
@@ -1404,11 +1420,20 @@ bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lea
         owner.operation_.catalogBoundaryComparisons = c.loaded.boundaryComparisons;
         owner.operation_.decision = PublicationDecision::Accept;
     });
-    if (accepted && operation_.kind != OperationKind::RecheckCache) {
+    if (accepted && !waitForReceipt && operation_.kind != OperationKind::RecheckCache) {
         verification_.reset();
         previousVerification_.reset();
     }
     return accepted;
+}
+
+void ProjectController::adoptCatalogProject(std::unique_ptr<ProjectSession> &candidate) noexcept
+{
+    session_.swap(candidate);
+    if (candidate && candidate->recovery)
+        retiredRecoveries_.push_back({candidate->recoveryId, std::move(candidate->recoveryLease), false});
+    ++lastIdentity_;
+    ++contextEpoch_;
 }
 
 void ProjectController::processReady(OperationId id)
@@ -1431,7 +1456,7 @@ void ProjectController::processReady(OperationId id)
     } decisionGuard{runner_, id};
     const auto &outcome = lease.outcome();
     const bool filePublication = operation_.kind == OperationKind::Save || operation_.kind == OperationKind::Autosave
-        || operation_.kind == OperationKind::RejectRecovery;
+        || operation_.kind == OperationKind::RejectRecovery || (outcome.restoredCatalog && outcome.recovery);
     if (!filePublication || outcome.status != WorkerStatus::Succeeded)
         operation_.workerStatus = outcome.status;
     if (outcome.status == WorkerStatus::Failed)
@@ -1650,7 +1675,8 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
         operation_.decision = PublicationDecision::Discard;
     operation_.status = operation_.decision == PublicationDecision::Accept
         && ((operation_.kind != OperationKind::Save && operation_.kind != OperationKind::Autosave
-             && operation_.kind != OperationKind::RejectRecovery) || status == WorkerStatus::Succeeded) ? OperationStatus::Succeeded
+             && operation_.kind != OperationKind::RejectRecovery && operation_.kind != OperationKind::RestoreRecovery)
+            || status == WorkerStatus::Succeeded) ? OperationStatus::Succeeded
         : operation_.failure ? OperationStatus::Failed
         : operation_.cancellationRequested || status == WorkerStatus::Cancelled ? OperationStatus::Cancelled
         : OperationStatus::Discarded;
@@ -1668,6 +1694,7 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
         saveV2Adoption_.reset();
         saveV2Capture_.reset();
     }
+    catalogRestoreAdoption_.reset();
     finalize_ = {};
     densityBuildSnapshot_.reset();
     if (operation_.kind == OperationKind::CloseRecovery) recoveryClosing_ = false;
@@ -1870,6 +1897,15 @@ void ProjectController::processRecoveryReceipt(OperationId id,
         session_->recovery = std::move(record); session_->recoveryLease = std::move(lease);
     }
     recoveryCandidates_.reset();
+    if (operation_.kind == OperationKind::RestoreRecovery && catalogRestoreAdoption_) {
+        auto candidate = std::move(catalogRestoreAdoption_);
+        candidate->recovery = std::move(record);
+        candidate->recoveryLease = std::move(lease);
+        adoptCatalogProject(candidate);
+        verification_.reset();
+        previousVerification_.reset();
+        emit stateChanged();
+    }
     emit recoveryChanged();
 }
 
@@ -1903,13 +1939,15 @@ CommandResult ProjectController::restoreRecovery(RecoveryRequest request)
     return startWork([root = recoveryRoot_, request = std::move(request)]
         (const OperationSnapshot &, const WorkerControl &control) {
         if (request.candidate.record->catalogState) {
-            auto result = persistence::restoreCatalogRecovery(root, request.candidate, request.limits,
-                applicationOpenV2Limits(request.limits.manifest, request.readerLimits),
+            auto result = persistence::prepareCatalogRecovery(root, request.candidate, request.limits,
+                applicationOpenV2Limits(request.limits.manifest, request.readerLimits, request.densityGridComparisonBudget),
                 [&control] { return control.cancelled(); });
             if (control.cancelled()) return WorkerOutcome::cancelled();
             if (!result) return recoveryFailure(result.error());
             WorkerOutcome outcome; outcome.status = WorkerStatus::Succeeded;
-            outcome.restoredCatalog = std::make_shared<const persistence::RestoredCatalogRecovery>(std::move(result.value()));
+            outcome.restoredCatalog = std::make_shared<const persistence::RestoredCatalogRecovery>(
+                std::move(result.value().restored));
+            outcome.recovery = std::move(result.value().publication);
             return outcome;
         }
         auto cancel = [](void *context) noexcept { return static_cast<const WorkerControl *>(context)->cancelled(); };

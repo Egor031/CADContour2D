@@ -16,7 +16,7 @@
 namespace cadcontour {
 
 persistence::OpenV2Limits applicationOpenV2Limits(persistence::ManifestLimits manifest,
-    cache::ResourceLimits pointCache) noexcept;
+    cache::ResourceLimits pointCache, std::optional<std::uint64_t> densityGridComparisonBudget = {}) noexcept;
 
 struct SaveRequest {
     QString manifestPath; // first Save and Save As require an absolute path
@@ -35,6 +35,7 @@ struct OpenRequest {
     cache::ResourceLimits readerLimits{1ULL << 20, 0, 2};
     bool replacementConfirmed = false;
     std::optional<ImportContext> expectedContext;
+    std::optional<std::uint64_t> densityGridComparisonBudget; // further restricts the application limit for v2
 };
 struct RecoveryRequest {
     persistence::RecoveryCandidate candidate;
@@ -42,6 +43,7 @@ struct RecoveryRequest {
     cache::ResourceLimits readerLimits{1ULL << 20, 0, 2};
     bool replacementConfirmed = false;
     std::optional<ImportContext> expectedContext;
+    std::optional<std::uint64_t> densityGridComparisonBudget; // further restricts the application limit for envelope 3
 };
 
 class ProjectController : public QObject {
@@ -174,6 +176,7 @@ private:
         // Effective dataset observation from Open/Restore/Recheck or a persisted Save receipt.
         std::shared_ptr<const persistence::SavedProject> datasetBinding;
         bool catalogSchema = false;
+        std::uint64_t catalogBoundaryComparisons = 0; // sum for the immutable grids in state
         std::shared_ptr<const persistence::SavedProjectV2> catalogSaved, catalogUnconfirmed;
         std::vector<persistence::DensityAvailability> densityObservations;
         std::shared_ptr<const persistence::CacheAvailability> availability =
@@ -221,6 +224,7 @@ private:
     static std::shared_ptr<const persistence::SavedProject> projectV2Summary(const persistence::SavedProjectV2 &project);
     bool acceptCatalogOpen(OperationId id, ReadyProductLease &lease,
         const persistence::LoadedProjectV2 &loaded, const persistence::RestoredCatalogRecovery *restored);
+    void adoptCatalogProject(std::unique_ptr<ProjectSession> &candidate) noexcept;
     void invalidateOperation(bool logInvalidation = true);
     bool applicable(OperationId id) const noexcept;
     bool acceptDensityBuild(OperationId id, ReadyProductLease &lease);
@@ -277,6 +281,7 @@ private:
     std::shared_ptr<const persistence::SaveInputV2> saveV2Capture_;
     std::shared_ptr<const PartialSaveAsRequest> saveV2Offer_;
     std::optional<SaveV2Adoption> saveV2Adoption_;
+    std::unique_ptr<ProjectSession> catalogRestoreAdoption_;
     std::uint64_t lastIdentity_ = 0;
     bool executing_ = false;
     OperationRunner runner_;

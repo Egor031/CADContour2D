@@ -67,6 +67,7 @@ struct BuildMetrics {
     std::uint32_t peakTemporaryFiles = 0, peakOpenFiles = 0;
     std::array<std::uint64_t, 5> phaseNs{};
     std::uint64_t appendNs = 0; // includes encoding and writing
+    std::uint64_t boundaryComparisons = 0;
     bool operator==(const BuildMetrics &) const = default;
 };
 

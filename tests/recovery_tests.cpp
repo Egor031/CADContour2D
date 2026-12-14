@@ -660,6 +660,95 @@ TEST_F(Recovery, CatalogRecoveryKeepsLegacyExplicitBaselineAndWorkingFiles)
     EXPECT_EQ(explicitV2.value().activeDensityMapId, b->id);
 }
 
+TEST_F(Recovery, CatalogRestorePublishesClosedLifecycleOnlyAfterOwnerPermission)
+{
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    const auto a = controller->densityMaps().front().description->id;
+    ASSERT_EQ(controller->selectDensityMap(a).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(save());
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    const auto b = controller->densityMaps().back().description->id;
+    ASSERT_EQ(controller->selectDensityMap(b).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto path = recordPath();
+    restart();
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    const auto closed = controller->recoveryCandidates().front();
+    ASSERT_EQ(closed.session, RecoverySessionState::Closed);
+    ASSERT_TRUE(closed.record && closed.record->catalogState);
+    const auto recoveryBefore = bytes(path), explicitBefore = bytes(savedPath);
+    ASSERT_FALSE(recoveryBefore.isEmpty());
+    ASSERT_FALSE(explicitBefore.isEmpty());
+    ASSERT_EQ(controller->openProject({savedPath}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller->setCell(.25).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
+    const auto *oldProject = controller->project();
+    const auto *oldBaseline = controller->savedProjectV2();
+    const auto oldBinding = controller->densityMaps().front().description;
+    ASSERT_TRUE(oldBaseline && controller->isDirty() && controller->canUndo() && controller->canRedo());
+
+    RecoveryRequest request{closed};
+    request.replacementConfirmed = true;
+    auto verifyRetained = [&] {
+        EXPECT_EQ(bytes(path), recoveryBefore);
+        EXPECT_EQ(bytes(savedPath), explicitBefore);
+        EXPECT_EQ(controller->project(), oldProject);
+        EXPECT_EQ(controller->savedProjectV2(), oldBaseline);
+        ASSERT_EQ(controller->densityMaps().size(), 1);
+        EXPECT_EQ(controller->densityMaps().front().description, oldBinding);
+        EXPECT_EQ(controller->activeDensityMapId(), a);
+        EXPECT_TRUE(controller->isDirty() && controller->canUndo() && controller->canRedo());
+        const auto found = discoverCatalogRecovery(root());
+        ASSERT_TRUE(found);
+        ASSERT_EQ(found.value().size(), 1);
+        EXPECT_EQ(found.value().front().session, RecoverySessionState::Closed);
+        ASSERT_TRUE(found.value().front().record);
+        EXPECT_EQ(found.value().front().record->digest, closed.record->digest);
+    };
+
+    RecoveryTestAccess::acceptance(*controller, [&] {
+        EXPECT_EQ(bytes(path), recoveryBefore);
+        EXPECT_EQ(controller->cancelOperation().outcome, CommandOutcome::Applied);
+    });
+    ASSERT_EQ(controller->restoreRecovery(request).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    EXPECT_EQ(controller->operation().status, OperationStatus::Cancelled);
+    ASSERT_NO_FATAL_FAILURE(verifyRetained());
+
+    {
+        std::optional<FileGuard> blocker;
+        RecoveryTestAccess::acceptance(*controller, [&] {
+            blocker.emplace(std::filesystem::path(path.toStdWString()), FILE_SHARE_READ);
+            EXPECT_TRUE(blocker->valid());
+        });
+        ASSERT_EQ(controller->restoreRecovery(request).outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finish(*controller));
+        EXPECT_EQ(controller->operation().decision, PublicationDecision::Accept);
+        EXPECT_EQ(controller->operation().status, OperationStatus::Failed);
+        ASSERT_TRUE(controller->operation().failure && controller->operation().failure->recoveryError);
+        EXPECT_EQ(controller->operation().failure->recoveryError->code, ErrorCode::FileIO);
+    }
+    ASSERT_NO_FATAL_FAILURE(verifyRetained());
+
+    RecoveryTestAccess::acceptance(*controller, {});
+    ASSERT_EQ(controller->restoreRecovery(request).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    ASSERT_TRUE(controller->recoveryRecord());
+    EXPECT_EQ(controller->recoveryRecord()->disposition, RecoveryDisposition::Open);
+    EXPECT_NE(controller->recoveryRecord()->digest, closed.record->digest);
+    ASSERT_EQ(controller->densityMaps().size(), 2);
+    EXPECT_EQ(controller->densityMaps()[0].description->id, a);
+    EXPECT_EQ(controller->densityMaps()[1].description->id, b);
+    EXPECT_EQ(controller->activeDensityMapId(), b);
+    EXPECT_FALSE(controller->canUndo() || controller->canRedo());
+    EXPECT_EQ(bytes(savedPath), explicitBefore);
+}
+
 TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
 {
     ASSERT_NO_FATAL_FAILURE(buildMap());
@@ -802,6 +891,8 @@ TEST_F(Recovery, CatalogRestoreKeepsIndependentBindingsWhenOneMapIsCorrupt)
     ASSERT_TRUE(closed.record && closed.record->catalogState && closed.record->catalogState->baseline);
     EXPECT_TRUE(std::holds_alternative<ProjectSnapshotV2>(closed.record->catalogState->baseline->snapshot));
 
+    const auto closedBytes = bytes(recordFile);
+    ASSERT_FALSE(closedBytes.isEmpty());
     RecoveryTestAccess::acceptance(*controller, [&] { controller->cancelOperation(); });
     ASSERT_EQ(controller->restoreRecovery({closed}).outcome, CommandOutcome::Applied);
     ASSERT_TRUE(finish(*controller));
@@ -810,11 +901,16 @@ TEST_F(Recovery, CatalogRestoreKeepsIndependentBindingsWhenOneMapIsCorrupt)
     RecoveryTestAccess::acceptance(*controller, {});
     ASSERT_NO_FATAL_FAILURE(discoverProjects());
     ASSERT_EQ(controller->recoveryCandidates().size(), 1);
-    const auto interrupted = controller->recoveryCandidates().front();
-    EXPECT_EQ(interrupted.session, RecoverySessionState::Interrupted);
-    EXPECT_NE(interrupted.record->digest, closed.record->digest);
-    EXPECT_TRUE(matchesRecoveryPublication(*closed.record->catalogState, *interrupted.record->catalogState));
-    ASSERT_NO_FATAL_FAILURE(restore(interrupted));
+    const auto retry = controller->recoveryCandidates().front();
+    ASSERT_TRUE(retry.record && retry.record->catalogState);
+    EXPECT_EQ(retry.session, RecoverySessionState::Closed);
+    EXPECT_EQ(retry.record->digest, closed.record->digest);
+    EXPECT_EQ(bytes(recordFile), closedBytes);
+    EXPECT_TRUE(matchesRecoveryPublication(*closed.record->catalogState, *retry.record->catalogState));
+    ASSERT_NO_FATAL_FAILURE(restore(retry));
+    ASSERT_TRUE(controller->recoveryRecord());
+    EXPECT_EQ(controller->recoveryRecord()->disposition, RecoveryDisposition::Open);
+    EXPECT_NE(controller->recoveryRecord()->digest, closed.record->digest);
     ASSERT_EQ(controller->densityMaps().size(), 2);
     EXPECT_EQ(controller->activeDensityMapId(), b->id);
     EXPECT_EQ(controller->project()->dataset()->cachePath(), std::filesystem::path(workingCache.toStdWString()));

@@ -138,4 +138,11 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+struct PreparedCatalogRecovery {
+    RestoredCatalogRecovery restored;
+    std::unique_ptr<RecoveryTransaction> publication; // optional lifecycle update, subject to owner permission
+};
+Result<PreparedCatalogRecovery> prepareCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
+    RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel = {});
+
 } // namespace cadcontour::persistence

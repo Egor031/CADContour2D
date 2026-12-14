@@ -48,6 +48,7 @@ bool validDensityTransport(const WorkerDensityProduct &p, double cell)
         && sameBits(grid.maximum().x, readyGrid.maximum().x) && sameBits(grid.maximum().y, readyGrid.maximum().y)
         && sameBits(grid.cell(), cell) && sameBits(readyGrid.cell(), cell)
         && grid.width() == readyGrid.width() && grid.height() == readyGrid.height()
+        && p.data.metrics.boundaryComparisons <= p.limits.maxBoundaryComparisons
         && p.limits == p.ready.limits && p.data.metrics == p.ready.metrics;
 }
 
@@ -243,14 +244,15 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
                 ? WorkerOutcome::cancelled() : work(snapshot, control);
         }
         const auto saveProducts = int(bool(outcome.save)) + int(bool(outcome.saveV2)) + int(bool(outcome.saveAsOffer));
+        const bool recoveryWrite = outcome.recovery && !outcome.restoredCatalog;
         const auto products = int(bool(outcome.product)) + int(bool(outcome.imported)) + saveProducts
-            + int(bool(outcome.loaded)) + int(bool(outcome.loadedCatalog)) + int(bool(outcome.recovery)) + int(bool(outcome.restored))
+            + int(bool(outcome.loaded)) + int(bool(outcome.loadedCatalog)) + int(recoveryWrite) + int(bool(outcome.restored))
             + int(bool(outcome.restoredCatalog)) + int(bool(outcome.discovered)) + int(bool(outcome.density));
         if (outcome.status == WorkerStatus::Succeeded && (products != (snapshot.kind == OperationKind::CloseRecovery ? 0 : 1)
             || (snapshot.kind == OperationKind::Save) != (saveProducts == 1)
             || (snapshot.kind == OperationKind::Open || snapshot.kind == OperationKind::RecheckCache)
                 != bool(outcome.loaded || outcome.loadedCatalog)
-            || (snapshot.kind == OperationKind::Autosave || snapshot.kind == OperationKind::RejectRecovery) != bool(outcome.recovery)
+            || (snapshot.kind == OperationKind::Autosave || snapshot.kind == OperationKind::RejectRecovery) != recoveryWrite
             || (snapshot.kind == OperationKind::RestoreRecovery) != (outcome.restored || outcome.restoredCatalog)
             || (snapshot.kind == OperationKind::DiscoverRecovery) != bool(outcome.discovered)
             || (snapshot.kind == OperationKind::BuildDensity) != bool(outcome.density)

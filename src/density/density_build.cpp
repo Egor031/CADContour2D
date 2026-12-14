@@ -444,7 +444,7 @@ void Builder::prepare()
 
     const auto bounds = reader_->metadata().bounds;
     auto raster = RasterGrid::create({bounds.minX, bounds.minY}, {bounds.maxX, bounds.maxY}, request_.cell,
-                                    {limits_.maxBoundaryComparisons, callbacks_.isCancelled});
+                                    {limits_.maxBoundaryComparisons, callbacks_.isCancelled}, &metrics_.boundaryComparisons);
     if (auto *failure = std::get_if<RasterGridError>(&raster)) {
         auto result = error(BuildErrorCode::Grid, QStringLiteral("Cannot construct the density raster grid"));
         result.gridError = *failure;
@@ -452,6 +452,7 @@ void Builder::prepare()
         if (failure->code == RasterGridErrorCode::ValidationBudgetExceeded) {
             result.code = BuildErrorCode::BudgetExceeded;
             result.resource = BuildResource::BoundaryComparisons;
+            result.detail = QStringLiteral("Density RasterGrid boundary-comparison budget exhausted");
         }
         throw result;
     }

@@ -653,7 +653,7 @@ Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCand
     catch (const std::bad_alloc &) { return memoryError(); }
 }
 
-Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
+Result<PreparedCatalogRecovery> prepareCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
     RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel)
 {
     try {
@@ -675,23 +675,36 @@ Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, cons
         auto loaded = prepareCatalogProject(*record->catalogState, openLimits, cancel);
         if (!loaded) return loaded.error();
         checkCancellation(cancel);
-        bool cleanupWarning = false;
+        std::unique_ptr<RecoveryTransaction> publication;
         if (record->disposition == RecoveryDisposition::Closed || (conflict && !record->requiresSaveAs)) {
             auto reopened = *record;
             reopened.disposition = RecoveryDisposition::Open;
             reopened.requiresSaveAs = conflict;
             auto transaction = RecoveryTransaction::prepare(root, std::move(reopened), lease.value(), limits, cancel);
             if (!transaction) return transaction.error();
-            const auto receipt = transaction.value()->commit();
-            if (!receipt.published) return *receipt.error;
-            cleanupWarning = receipt.cleanupWarning;
-            record = transaction.value()->prepared();
+            publication = std::move(transaction.value());
         }
+        checkCancellation(cancel);
         if (kind != RecoveryRelation::MatchesExplicit && kind != RecoveryRelation::Modified) now.reset();
-        return RestoredCatalogRecovery{std::move(loaded.value()), std::move(now), std::move(record),
-            std::move(lease.value()), conflict, cleanupWarning};
+        return PreparedCatalogRecovery{{std::move(loaded.value()), std::move(now), std::move(record),
+            std::move(lease.value()), conflict}, std::move(publication)};
     } catch (const Error &e) { return e; }
     catch (const std::bad_alloc &) { return memoryError(); }
+}
+
+Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
+    RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel)
+{
+    auto result = prepareCatalogRecovery(root, candidate, limits, openLimits, cancel);
+    if (!result) return result.error();
+    auto &prepared = result.value();
+    if (prepared.publication) {
+        const auto receipt = prepared.publication->commit();
+        if (!receipt.published) return *receipt.error;
+        prepared.restored.cleanupWarning = receipt.cleanupWarning;
+        prepared.restored.source = prepared.publication->prepared();
+    }
+    return std::move(prepared.restored);
 }
 
 Status rejectRecovery(const QString &root, const RecoveryCandidate &candidate, RecoveryLimits limits)
