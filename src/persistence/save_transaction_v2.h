@@ -87,6 +87,9 @@ struct SaveInputV2 {
     QUuid contextId;
     std::optional<SaveAsConsentV2> consent;
     SaveV2Limits limits{};
+    // Working bindings may come from Recovery. Select published bindings after
+    // verifying the baseline of an in-place save.
+    bool usePublishedBindings = false;
 };
 
 struct SaveErrorV2 {

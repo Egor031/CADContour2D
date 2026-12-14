@@ -20,7 +20,6 @@ namespace cadcontour {
 namespace {
 
 WorkerOutcome recoveryFailure(const persistence::Error &error);
-QUuid densityUuid(DensityMapId id);
 
 // Shared by application readers and publishers. This bounds exact fallback work
 // across versions while retaining a separate budget for each individual Build.
@@ -481,6 +480,7 @@ CommandResult ProjectController::startSaveV2(SaveRequest request, bool saveAs)
     else if (session.saved) capture->previous = session.saved;
     capture->targetPath = std::move(request.manifestPath);
     capture->saveAs = saveAs;
+    capture->usePublishedBindings = true;
     capture->contextId = QUuid::createUuid();
     capture->limits = limits;
     const auto &maps = state.densityMaps();
@@ -498,47 +498,6 @@ CommandResult ProjectController::startSaveV2(SaveRequest request, bool saveAs)
     return launchSaveV2(std::move(capture));
 }
 
-namespace {
-std::optional<persistence::SaveErrorV2> reusePublishedSlots(persistence::SaveInputV2 &input)
-{
-    if (input.saveAs) return {};
-    const auto reuseCache = [&](const ImportedDataset &published,
-                                 const std::optional<persistence::DatasetFileIdentity> &identity) {
-        const auto &current = *input.pointCache.location;
-        const auto &slot = *published.location;
-        if (current.storageDirectory != slot.storageDirectory || current.relativeCachePath != slot.relativeCachePath) {
-            input.pointCache.location = published.location;
-            input.pointCacheIdentity = identity;
-        }
-    };
-    if (const auto *previousV1 = std::get_if<std::shared_ptr<const persistence::SavedProject>>(&input.previous)) {
-        reuseCache((*previousV1)->content, (*previousV1)->datasetIdentity);
-    } else if (const auto *previousV2 = std::get_if<std::shared_ptr<const persistence::SavedProjectV2>>(&input.previous)) {
-        const auto &saved = **previousV2;
-        reuseCache(saved.pointCache, saved.pointCacheIdentity);
-        QHash<QUuid, persistence::SaveDensitySource *> byId;
-        byId.reserve(static_cast<qsizetype>(input.density.size()));
-        for (auto &item : input.density) byId.insert(densityUuid(item.id), &item);
-        for (const auto &published : saved.density) {
-            auto *working = byId.value(densityUuid(published.id));
-            if (!working) {
-                persistence::SaveError error{persistence::SaveErrorCode::Conflict, persistence::SavePhase::Source};
-                constexpr char detail[] = "The saved catalog contains a map absent from working state. Use Save As.";
-                std::memcpy(error.detail.data(), detail, sizeof(detail));
-                return persistence::SaveErrorV2{error, published.id, {}};
-            }
-            if (working->binding.root != published.binding.root
-                || working->binding.relativePath != published.binding.relativePath) {
-                working->binding.root = published.binding.root;
-                working->binding.relativePath = published.binding.relativePath;
-                working->identity = published.identity;
-            }
-        }
-    }
-    return {};
-}
-} // namespace
-
 CommandResult ProjectController::launchSaveV2(std::shared_ptr<const persistence::SaveInputV2> capture,
                                              std::shared_ptr<const PartialSaveAsRequest> confirmed)
 {
@@ -551,12 +510,8 @@ CommandResult ProjectController::launchSaveV2(std::shared_ptr<const persistence:
             [&control](std::uint64_t completed, std::uint64_t total) {
                 control.report({OperationPhase::Computing, completed, total});
             }};
-        // A recovered working copy may live elsewhere. Only the exact prior manifest can
-        // authorize reuse of an already published slot. The original capture stays with the owner.
-        const auto reuseConflict = reusePublishedSlots(input);
-        auto result = reuseConflict ? persistence::SavePreparationV2{*reuseConflict}
-            : prepare ? prepare(std::move(input), std::move(callbacks))
-                      : persistence::SaveTransactionV2::prepare(std::move(input), std::move(callbacks));
+        auto result = prepare ? prepare(std::move(input), std::move(callbacks))
+                              : persistence::SaveTransactionV2::prepare(std::move(input), std::move(callbacks));
         if (const auto *error = std::get_if<persistence::SaveErrorV2>(&result)) {
             if (error->error.code == persistence::SaveErrorCode::Cancelled) return WorkerOutcome::cancelled();
             auto failure = OperationFailure::make(FailureReason::SaveFailed, OperationPhase::Preparing,

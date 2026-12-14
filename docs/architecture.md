@@ -1345,9 +1345,11 @@ reference заменяется после подтверждённого усп�
 
 C++ API controller: `saveProject(SaveRequest)` и `saveProjectAs(SaveRequest)`.
 Первый Save требует абсолютного `.pc2dproj` path; повторный Save может использовать
-известный path без аргумента. Save As в тот же canonical directory с эквивалентным
-именем выполняет metadata-only Save. Другое имя в том же directory — Conflict:
-автоматическое переименование и второй manifest одного storage не поддерживаются.
+известный path без аргумента. Для manifest v1 Save As в тот же canonical directory
+с эквивалентным именем выполняет metadata-only Save. Для v2 действуют правила
+[сохранения каталога Density Map](project-manifest-v2-format.md#штатные-save-и-save-as-в-c).
+Другое имя в том же directory даёт Conflict. Автоматическое переименование
+и второй manifest одного storage не поддерживаются.
 Новый каталог получает новый storageId; ProjectId/CacheId сохраняются, каждый
 опубликованный snapshotId новый. Uncertain commit запрещает следующий Save в этом
 сеансе до проверки через последующее Open.

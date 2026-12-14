@@ -386,6 +386,36 @@ struct SaveTransactionV2::Impl {
         return samePath(source.relativePath, destination.relativePath) && samePath(source.root, root);
     }
 
+    void selectPublishedBindings()
+    {
+        const auto &publishedCache = previousV2 ? previousV2->pointCache : previousV1->content;
+        if (!input.pointCache.location || !publishedCache.location)
+            fail(SaveErrorCode::InvalidSnapshot, "Missing Point Cache binding");
+        const auto &working = *input.pointCache.location;
+        const auto &published = *publishedCache.location;
+        if (working.storageDirectory != published.storageDirectory
+            || working.relativeCachePath != published.relativeCachePath) {
+            input.pointCache.location = publishedCache.location;
+            input.pointCacheIdentity = previousV2 ? previousV2->pointCacheIdentity : previousV1->datasetIdentity;
+        }
+        if (!previousV2) return;
+
+        QHash<QUuid, SaveDensitySource *> byId;
+        byId.reserve(static_cast<qsizetype>(input.density.size()));
+        for (auto &item : input.density) byId.insert(uuid(item.id), &item);
+        for (const auto &slot : previousV2->density) {
+            auto *source = byId.value(uuid(slot.id));
+            if (!source)
+                throw SaveErrorV2{fixedError(SaveErrorCode::Conflict, SavePhase::Source,
+                    "The saved catalog contains a map absent from working state. Use Save As in a new directory."), slot.id, {}};
+            if (source->binding.root != slot.binding.root || source->binding.relativePath != slot.binding.relativePath) {
+                source->binding.root = slot.binding.root;
+                source->binding.relativePath = slot.binding.relativePath;
+                source->identity = slot.identity;
+            }
+        }
+    }
+
     void planDatasets(QUuid storage)
     {
         auto &snapshot = input.snapshot;
@@ -763,6 +793,7 @@ struct SaveTransactionV2::Impl {
         resolveTarget();
         checkTarget(true);
         if (!reuse) checkNewData();
+        else if (input.usePublishedBindings) selectPublishedBindings();
         step(SavePhase::ManifestPrepare);
         const auto storage = reuse ? previousIds->storageId : QUuid::createUuid();
         std::optional<SaveAsConsentV2> proposal;

@@ -2,6 +2,7 @@
 #include "recovery_test_access.h"
 #include "save_test_access.h"
 #include "cache/cache_reader.h"
+#include "cache/windows_file_name.h"
 
 #include <QCryptographicHash>
 #include <QDirIterator>
@@ -14,6 +15,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <optional>
 #include <vector>
 
 #define NOMINMAX
@@ -34,12 +36,16 @@ protected:
     void SetUp() override
     {
         ASSERT_TRUE(area.isValid());
+        ASSERT_NO_FATAL_FAILURE(importPoints(controller));
+    }
+    void importPoints(ProjectController &destination)
+    {
         QFile file(source); ASSERT_TRUE(file.open(QIODevice::WriteOnly));
         ASSERT_EQ(file.write("-0 2 0\n3 -4 0\n"), 14);
         file.close();
-        ASSERT_EQ(controller.importAscXyz({source, limits}).outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(controller));
-        ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+        ASSERT_EQ(destination.importAscXyz({source, limits}).outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finish(destination));
+        ASSERT_EQ(destination.operation().status, OperationStatus::Succeeded);
     }
     QByteArray bytes(const QString &path)
     { QFile f(path); if (!f.open(QIODevice::ReadOnly)) return {}; return f.readAll(); }
@@ -114,6 +120,452 @@ protected:
 
     QString copyTarget() const { return area.filePath(QStringLiteral("Копия/копия.pc2dproj")); }
 };
+
+class MixedRootCatalogSave : public CatalogSave {
+protected:
+    DensityMapId a, b;
+    QString explicitCache, explicitA, workingCache, workingA, workingB;
+    QByteArray originalManifest, cacheSha, aSha, bSha;
+
+    void SetUp() override;
+    void verifyInPlaceSaveAs(const QString &requestedTarget);
+    void createEquivalentTarget();
+
+    void TearDown() override
+    {
+        if (hasRootJunction)
+            EXPECT_TRUE(RemoveDirectoryW(cache::file::nativeWindowsPath(rootJunction()).c_str()));
+    }
+
+    static void suppressAutosave(ProjectController &project)
+    {
+        RecoveryTestAccess::timers(project);
+        auto &runner = OperationTestAccess::runner(project);
+        // A successful explicit operation can schedule an immediate Autosave.
+        // Stop that timer after finishOperation, before the event loop delivers it.
+        QObject::connect(&runner, &OperationRunner::released, &project,
+            [&project] { RecoveryTestAccess::timers(project); });
+    }
+
+    static void settle(ProjectController &project, OperationStatus expected = OperationStatus::Succeeded)
+    {
+        ASSERT_TRUE(finish(project));
+        const auto &operation = project.operation();
+        ASSERT_EQ(operation.status, expected) << (operation.failure ? operation.failure->detail.data() : "");
+        EXPECT_FALSE(OperationTestAccess::runner(project).busy());
+    }
+
+    void settle(OperationStatus expected = OperationStatus::Succeeded)
+    {
+        settle(controller, expected);
+    }
+
+    static QByteArray digest(const QByteArray &content)
+    {
+        return QCryptographicHash::hash(content, QCryptographicHash::Sha256);
+    }
+
+    static void write(const QString &path, const QByteArray &contents)
+    {
+        ASSERT_TRUE(QDir().mkpath(QFileInfo(path).absolutePath()));
+        QFile file(path);
+        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        ASSERT_EQ(file.write(contents), contents.size());
+    }
+
+    static HANDLE openNative(const QString &path, DWORD access, DWORD sharing)
+    {
+        return CreateFileW(cache::file::nativeWindowsPath(path).c_str(), access, sharing,
+            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    }
+
+    static HANDLE exclusiveFile(const QString &path)
+    {
+        return openNative(path, GENERIC_READ, 0);
+    }
+
+    QString cachePath() const { return QDir::fromNativeSeparators(Save::cachePath()); }
+    QString densityPath(DensityMapId id) const { return QDir::fromNativeSeparators(CatalogSave::densityPath(id)); }
+
+    QString equivalentTarget() const
+    {
+        return QDir(rootJunction()).filePath(QFileInfo(target).fileName());
+    }
+
+private:
+    void relocate(RecoveryBinding &binding, const QString &directory, QString &path, QByteArray &sha);
+    static std::optional<DatasetFileIdentity> identity(const QString &path);
+
+    QString rootJunction() const { return area.filePath(QStringLiteral("root-alias")); }
+    bool hasRootJunction = false;
+};
+
+void MixedRootCatalogSave::SetUp()
+{
+    ASSERT_TRUE(area.isValid());
+    ProjectController builder{area.filePath(QStringLiteral("builder"))};
+    suppressAutosave(builder);
+    suppressAutosave(controller);
+    ASSERT_NO_FATAL_FAILURE(importPoints(builder));
+    ASSERT_EQ(builder.startDensityBuild().outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(builder));
+    ASSERT_EQ(builder.densityMaps().size(), 1u);
+    a = builder.densityMaps()[0].description->id;
+
+    ASSERT_EQ(builder.saveProject({target}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(builder));
+    const auto *baseline = builder.savedProjectV2();
+    ASSERT_TRUE(baseline);
+    originalManifest = bytes(target);
+    ASSERT_FALSE(originalManifest.isEmpty());
+    EXPECT_EQ(baseline->manifestDigest, digest(originalManifest));
+    explicitCache = QString::fromStdWString(builder.project()->dataset()->cachePath().generic_wstring());
+    explicitA = QString::fromStdWString(builder.project()->densityMap(a)->path.generic_wstring());
+
+    ASSERT_EQ(builder.setCell(2.).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(builder.startDensityBuild().outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(builder));
+    ASSERT_EQ(builder.densityMaps().size(), 2u);
+    b = builder.densityMaps()[1].description->id;
+    ASSERT_EQ(builder.selectDensityMap(b).outcome, CommandOutcome::Applied);
+
+    auto capture = captureCatalogRecovery(*builder.project(), baseline->snapshot.project.storageId,
+        QUuid::createUuid(), true, RecoveryLimits{}.manifest,
+        RecoveryBaseline{baseline->snapshot, baseline->manifestPath, baseline->manifestDigest});
+    ASSERT_TRUE(capture) << capture.error().detail.toStdString();
+    auto &bindings = capture.value().bindings;
+    ASSERT_EQ(bindings.size(), 3u);
+    ASSERT_NO_FATAL_FAILURE(relocate(bindings[0], QStringLiteral("working-cache"), workingCache, cacheSha));
+    ASSERT_NO_FATAL_FAILURE(relocate(bindings[1], QStringLiteral("working-A"), workingA, aSha));
+    ASSERT_NO_FATAL_FAILURE(relocate(bindings[2], QStringLiteral("working-B"), workingB, bSha));
+    RecoveryRecord record;
+    record.sessionId = QUuid::createUuid();
+    record.disposition = RecoveryDisposition::Closed;
+    record.catalogState = std::make_shared<const RecoveryStateV3>(std::move(capture.value()));
+    const auto encoded = encodeRecoveryV3(record, {});
+    ASSERT_TRUE(encoded) << encoded.error().detail.toStdString();
+    const QDir recovery(RecoveryTestAccess::root(controller));
+    ASSERT_NO_FATAL_FAILURE(write(recovery.filePath(recoveryFileName(record.sessionId)), encoded.value()));
+
+    ASSERT_EQ(controller.discoverRecovery().outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle());
+    ASSERT_EQ(controller.recoveryCandidates().size(), 1u);
+    const auto candidate = controller.recoveryCandidates().front();
+    ASSERT_EQ(candidate.relation, RecoveryRelation::Modified);
+    ASSERT_EQ(controller.restoreRecovery({candidate}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle());
+    ASSERT_TRUE(controller.savedProjectV2());
+    EXPECT_EQ(controller.savedProjectV2()->manifestDigest, digest(originalManifest));
+    ASSERT_EQ(controller.densityMaps().size(), 2u);
+    EXPECT_EQ(controller.activeDensityMapId(), b);
+    EXPECT_EQ(cachePath(), workingCache);
+    EXPECT_EQ(densityPath(a), workingA);
+    EXPECT_EQ(densityPath(b), workingB);
+    EXPECT_TRUE(controller.isDirty());
+}
+
+void MixedRootCatalogSave::relocate(RecoveryBinding &binding, const QString &directory, QString &path, QByteArray &sha)
+{
+    const auto original = QDir(binding.root).filePath(binding.relativePath);
+    binding.root = area.filePath(directory);
+    path = QDir(binding.root).filePath(binding.relativePath);
+    ASSERT_TRUE(QDir().mkpath(QFileInfo(path).absolutePath()));
+    ASSERT_TRUE(QFile::copy(original, path));
+    const auto originalBytes = bytes(original);
+    ASSERT_FALSE(originalBytes.isEmpty());
+    sha = digest(originalBytes);
+    ASSERT_EQ(digest(bytes(path)), sha);
+}
+
+std::optional<DatasetFileIdentity> MixedRootCatalogSave::identity(const QString &path)
+{
+    const auto file = openNative(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    const auto close = qScopeGuard([&] { CloseHandle(file); });
+    const auto observed = observeDatasetFileIdentity(file);
+    return observed ? std::optional{observed.value()} : std::nullopt;
+}
+
+void MixedRootCatalogSave::createEquivalentTarget()
+{
+    QProcess command;
+    command.start(QStringLiteral("cmd.exe"), {QStringLiteral("/d"), QStringLiteral("/c"), QStringLiteral("mklink"),
+        QStringLiteral("/J"), QDir::toNativeSeparators(rootJunction()),
+        QDir::toNativeSeparators(QFileInfo(target).absolutePath())});
+    ASSERT_TRUE(command.waitForFinished()) << command.errorString().toStdString();
+    ASSERT_EQ(command.exitStatus(), QProcess::NormalExit);
+    ASSERT_EQ(command.exitCode(), 0) << command.readAllStandardError().toStdString();
+    hasRootJunction = true;
+    ASSERT_NE(equivalentTarget(), target);
+    const auto manifestIdentity = identity(target);
+    ASSERT_TRUE(manifestIdentity);
+    ASSERT_EQ(identity(equivalentTarget()), manifestIdentity);
+}
+
+void MixedRootCatalogSave::verifyInPlaceSaveAs(const QString &requestedTarget)
+{
+    const auto previous = controller.savedProjectV2()->snapshot.project;
+    const auto previousPath = controller.savedProjectV2()->manifestPath;
+    const auto cacheIdentity = identity(explicitCache);
+    const auto mapIdentity = identity(explicitA);
+    ASSERT_TRUE(cacheIdentity && mapIdentity);
+    const auto bSize = QFileInfo(workingB).size();
+    ASSERT_GT(bSize, 0);
+    std::optional<SavePublication> publication;
+    auto &runner = OperationTestAccess::runner(controller);
+    const auto connection = QObject::connect(&runner, &OperationRunner::saveV2Finished, &controller,
+        [&](OperationId id, const SaveCommitResultV2 &receipt) {
+            EXPECT_EQ(id, controller.operation().id);
+            EXPECT_FALSE(runner.busy());
+            publication = receipt.publication;
+        });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    {
+        const auto cacheLock = exclusiveFile(workingCache);
+        ASSERT_NE(cacheLock, INVALID_HANDLE_VALUE) << GetLastError();
+        const auto releaseCache = qScopeGuard([&] { CloseHandle(cacheLock); });
+        const auto mapLock = exclusiveFile(workingA);
+        ASSERT_NE(mapLock, INVALID_HANDLE_VALUE) << GetLastError();
+        const auto releaseMap = qScopeGuard([&] { CloseHandle(mapLock); });
+        ASSERT_EQ(controller.saveProjectAs({requestedTarget}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle());
+    }
+
+    ASSERT_EQ(publication, SavePublication::Persisted);
+    const auto *published = controller.savedProjectV2();
+    ASSERT_TRUE(published);
+    EXPECT_EQ(controller.unconfirmedSaveV2(), nullptr);
+    EXPECT_EQ(published->manifestPath, previousPath);
+    EXPECT_EQ(published->snapshot.project.projectId, previous.projectId);
+    EXPECT_EQ(published->snapshot.project.storageId, previous.storageId);
+    EXPECT_NE(published->snapshot.project.snapshotId, previous.snapshotId);
+    const auto manifestBytes = bytes(target);
+    ASSERT_NE(manifestBytes, originalManifest);
+    EXPECT_EQ(published->manifestDigest, digest(manifestBytes));
+
+    EXPECT_EQ(cachePath(), explicitCache);
+    EXPECT_EQ(densityPath(a), explicitA);
+    ASSERT_EQ(published->snapshot.densityDatasets.size(), 2u);
+    EXPECT_EQ(published->snapshot.densityDatasets[1].id, b);
+    const auto storedB = QDir(QFileInfo(target).absolutePath()).filePath(published->snapshot.densityDatasets[1].relativePath);
+    EXPECT_EQ(densityPath(b), storedB);
+    EXPECT_NE(storedB, workingB);
+    EXPECT_EQ(identity(explicitCache), cacheIdentity);
+    EXPECT_EQ(identity(explicitA), mapIdentity);
+    EXPECT_EQ(digest(bytes(explicitCache)), cacheSha);
+    EXPECT_EQ(digest(bytes(explicitA)), aSha);
+    EXPECT_EQ(digest(bytes(storedB)), bSha);
+    EXPECT_EQ(digest(bytes(workingB)), bSha);
+    ASSERT_TRUE(controller.operation().saveV2Metrics);
+    const auto &metrics = *controller.operation().saveV2Metrics;
+    EXPECT_EQ(metrics.pointCache.copies, 0u);
+    EXPECT_EQ(metrics.pointCache.copyWriteBytes, 0u);
+    EXPECT_EQ(metrics.density.copies, 1u);
+    EXPECT_EQ(metrics.density.copyWriteBytes, static_cast<std::uint64_t>(bSize));
+    EXPECT_FALSE(controller.isDirty());
+    noStaging();
+
+    ProjectController reopened{area.filePath(QStringLiteral("reopened"))};
+    suppressAutosave(reopened);
+    ASSERT_EQ(reopened.openProject({target}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(reopened));
+    ASSERT_EQ(reopened.densityMaps().size(), 2u);
+    EXPECT_EQ(reopened.densityMaps()[0].description->id, a);
+    EXPECT_EQ(reopened.densityMaps()[1].description->id, b);
+    EXPECT_EQ(reopened.activeDensityMapId(), b);
+    ASSERT_TRUE(reopened.pointCacheAvailability() && reopened.densityAvailability(a) && reopened.densityAvailability(b));
+    EXPECT_EQ(reopened.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(reopened.densityAvailability(a)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(reopened.densityAvailability(b)->access, CacheAccess::AvailableLimited);
+}
+}
+
+TEST_F(MixedRootCatalogSave, SaveAsToPublishedManifestReusesPublishedSlots)
+{
+    verifyInPlaceSaveAs(target);
+}
+
+TEST_F(MixedRootCatalogSave, SaveAsThroughRootJunctionReusesPublishedSlots)
+{
+    ASSERT_NO_FATAL_FAILURE(createEquivalentTarget());
+    verifyInPlaceSaveAs(equivalentTarget());
+}
+
+TEST_F(MixedRootCatalogSave, SameStorageSaveAsRejectsDifferentLeafAndChangedExactBaseline)
+{
+    const auto *baseline = controller.savedProjectV2();
+    ASSERT_NE(baseline, nullptr);
+    const auto &runner = OperationTestAccess::runner(controller);
+    const auto retained = [&] {
+        EXPECT_EQ(controller.savedProjectV2(), baseline);
+        EXPECT_EQ(controller.unconfirmedSaveV2(), nullptr);
+        EXPECT_EQ(controller.pendingPartialSaveAs(), nullptr);
+        EXPECT_EQ(cachePath(), workingCache);
+        EXPECT_EQ(densityPath(a), workingA);
+        EXPECT_EQ(densityPath(b), workingB);
+        EXPECT_TRUE(controller.isDirty());
+        EXPECT_FALSE(runner.busy());
+        noStaging();
+    };
+
+    ASSERT_NO_FATAL_FAILURE(createEquivalentTarget());
+    const auto differentLeaf = QDir(QFileInfo(equivalentTarget()).absolutePath()).filePath(QStringLiteral("Other.pc2dproj"));
+    ASSERT_EQ(controller.saveProjectAs({differentLeaf}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(OperationStatus::Failed));
+    ASSERT_TRUE(controller.operation().failure && controller.operation().failure->saveError);
+    EXPECT_EQ(controller.operation().failure->saveError->code, SaveErrorCode::Conflict);
+    EXPECT_EQ(controller.operation().failure->saveError->phase, SavePhase::Target);
+    EXPECT_FALSE(QFileInfo::exists(differentLeaf));
+    EXPECT_EQ(bytes(target), originalManifest);
+    retained();
+
+    const auto external = originalManifest + '\n'; // Same manifest content with a different exact digest.
+    ASSERT_NO_FATAL_FAILURE(write(target, external));
+    ASSERT_EQ(controller.saveProjectAs({target}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(OperationStatus::Failed));
+    ASSERT_TRUE(controller.operation().failure && controller.operation().failure->saveError);
+    EXPECT_EQ(controller.operation().failure->saveError->code, SaveErrorCode::Conflict);
+    EXPECT_EQ(controller.operation().failure->saveError->phase, SavePhase::Target);
+    EXPECT_EQ(bytes(target), external);
+    retained();
+}
+
+TEST_F(MixedRootCatalogSave, SameStorageSaveAsReportsNotPublishedForLateExactConflict)
+{
+    const auto *baseline = controller.savedProjectV2();
+    ASSERT_NE(baseline, nullptr);
+    Event permission, proceed;
+    auto &runner = OperationTestAccess::runner(controller);
+    std::optional<SaveCommitResultV2> receipt;
+    const auto observeReceipt = QObject::connect(&runner, &OperationRunner::saveV2Finished, &controller,
+        [&](OperationId id, const SaveCommitResultV2 &result) {
+            EXPECT_EQ(id, controller.operation().id);
+            EXPECT_FALSE(runner.busy());
+            receipt = result;
+        });
+    auto disconnectReceipt = qScopeGuard([&] { QObject::disconnect(observeReceipt); });
+    auto release = qScopeGuard([&] { proceed.set(); finish(controller); });
+    SaveTransactionV2TestAccess::Hooks hooks;
+    hooks.phase = [&](SavePhase phase) {
+        if (phase == SavePhase::BeforeCommit) { permission.set(); proceed.wait(); }
+    };
+    SaveTestAccess::configureV2(controller, hooks);
+
+    ASSERT_EQ(controller.saveProjectAs({target}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(ready());
+    OperationTestAccess::ready(controller, controller.operation().id);
+    permission.wait();
+    ASSERT_EQ(controller.operation().decision, PublicationDecision::Accept);
+    EXPECT_FALSE(receipt);
+    EXPECT_EQ(bytes(target), originalManifest);
+    const auto external = originalManifest + '\n';
+    ASSERT_NO_FATAL_FAILURE(write(target, external));
+    proceed.set();
+    ASSERT_NO_FATAL_FAILURE(settle(OperationStatus::Failed));
+
+    ASSERT_TRUE(receipt);
+    EXPECT_EQ(receipt->publication, SavePublication::NotPublished);
+    EXPECT_EQ(receipt->evidence, nullptr);
+    ASSERT_TRUE(receipt->error);
+    EXPECT_EQ(receipt->error->error.code, SaveErrorCode::Conflict);
+    EXPECT_EQ(receipt->error->error.phase, SavePhase::ManifestCommit);
+    EXPECT_EQ(bytes(target), external);
+    EXPECT_EQ(controller.savedProjectV2(), baseline);
+    EXPECT_EQ(controller.unconfirmedSaveV2(), nullptr);
+    EXPECT_EQ(controller.pendingPartialSaveAs(), nullptr);
+    EXPECT_EQ(cachePath(), workingCache);
+    EXPECT_EQ(densityPath(a), workingA);
+    EXPECT_EQ(densityPath(b), workingB);
+    EXPECT_TRUE(controller.isDirty());
+    noStaging();
+}
+
+TEST_F(MixedRootCatalogSave, NewStorageSaveAsCopiesAllWorkingBindings)
+{
+    ASSERT_NE(controller.savedProjectV2(), nullptr);
+    const auto original = controller.savedProjectV2()->snapshot.project;
+    const auto destination = copyTarget();
+    {
+        const auto cacheGuard = exclusiveFile(explicitCache);
+        ASSERT_NE(cacheGuard, INVALID_HANDLE_VALUE);
+        auto closeCache = qScopeGuard([&] { CloseHandle(cacheGuard); });
+        const auto mapGuard = exclusiveFile(explicitA);
+        ASSERT_NE(mapGuard, INVALID_HANDLE_VALUE);
+        auto closeMap = qScopeGuard([&] { CloseHandle(mapGuard); });
+        ASSERT_EQ(controller.saveProjectAs({destination}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle());
+    }
+
+    ASSERT_TRUE(controller.operation().saveV2Metrics);
+    const auto &metrics = *controller.operation().saveV2Metrics;
+    EXPECT_EQ(metrics.pointCache.copies, 1u);
+    EXPECT_EQ(metrics.density.copies, 2u);
+    EXPECT_EQ(metrics.pointCache.copyWriteBytes, static_cast<std::uint64_t>(QFileInfo(workingCache).size()));
+    EXPECT_EQ(metrics.density.copyWriteBytes,
+        static_cast<std::uint64_t>(QFileInfo(workingA).size() + QFileInfo(workingB).size()));
+    ASSERT_NE(controller.savedProjectV2(), nullptr);
+    const auto &snapshot = controller.savedProjectV2()->snapshot;
+    EXPECT_EQ(snapshot.project.projectId, original.projectId);
+    EXPECT_NE(snapshot.project.storageId, original.storageId);
+    EXPECT_EQ(snapshot.activeDensityMapId, b);
+    EXPECT_EQ(digest(bytes(cachePath())), cacheSha);
+    EXPECT_EQ(digest(bytes(densityPath(a))), aSha);
+    EXPECT_EQ(digest(bytes(densityPath(b))), bSha);
+    EXPECT_EQ(bytes(target), originalManifest);
+    EXPECT_EQ(controller.savedProjectV2()->manifestDigest, digest(bytes(destination)));
+    EXPECT_FALSE(controller.isDirty());
+    noStaging();
+}
+
+TEST_F(MixedRootCatalogSave, MissingWorkingMapRequiresConsentOnlyInNewStorage)
+{
+    const auto *baseline = controller.savedProjectV2();
+    ASSERT_NE(baseline, nullptr);
+    const auto storageId = baseline->snapshot.project.storageId;
+    const auto displaced = workingB + u".away";
+    ASSERT_TRUE(QFile::rename(workingB, displaced));
+    ASSERT_NO_FATAL_FAILURE(createEquivalentTarget());
+    ASSERT_EQ(controller.saveProjectAs({equivalentTarget()}).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle(OperationStatus::Failed));
+    ASSERT_TRUE(controller.operation().failure && controller.operation().failure->saveError);
+    EXPECT_EQ(controller.operation().failure->saveError->code, SaveErrorCode::MissingDataset);
+    EXPECT_EQ(controller.pendingPartialSaveAs(), nullptr);
+    EXPECT_EQ(bytes(target), originalManifest);
+    EXPECT_EQ(controller.savedProjectV2(), baseline);
+    EXPECT_EQ(cachePath(), workingCache);
+    EXPECT_EQ(densityPath(a), workingA);
+    EXPECT_EQ(densityPath(b), workingB);
+
+    const auto destination = copyTarget();
+    ASSERT_NO_FATAL_FAILURE(expectOffer(destination));
+    const auto offer = controller.pendingPartialSaveAs();
+    ASSERT_NE(offer, nullptr);
+    EXPECT_EQ(offer->consent.omissions, (std::vector{SaveOmissionV2{b, DatasetOmission::Missing}}));
+    EXPECT_EQ(controller.savedProjectV2(), baseline);
+    EXPECT_FALSE(QFileInfo::exists(destination));
+    ASSERT_EQ(controller.answerPartialSaveAs(offer->token, true).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(settle());
+
+    ASSERT_NE(controller.savedProjectV2(), nullptr);
+    const auto &snapshot = controller.savedProjectV2()->snapshot;
+    EXPECT_NE(snapshot.project.storageId, storageId);
+    EXPECT_EQ(snapshot.activeDensityMapId, b);
+    EXPECT_FALSE(snapshot.pointCacheOmission);
+    ASSERT_EQ(snapshot.densityDatasets.size(), 2u);
+    EXPECT_EQ(snapshot.densityDatasets[0].id, a);
+    EXPECT_FALSE(snapshot.densityDatasets[0].omission);
+    EXPECT_EQ(snapshot.densityDatasets[1].id, b);
+    EXPECT_EQ(snapshot.densityDatasets[1].omission, DatasetOmission::Missing);
+    EXPECT_EQ(digest(bytes(cachePath())), cacheSha);
+    EXPECT_EQ(digest(bytes(densityPath(a))), aSha);
+    EXPECT_FALSE(QFileInfo::exists(densityPath(b)));
+    EXPECT_EQ(digest(bytes(displaced)), bSha);
+    EXPECT_EQ(bytes(target), originalManifest);
+    EXPECT_EQ(controller.savedProjectV2()->manifestDigest, digest(bytes(destination)));
+    EXPECT_EQ(controller.pendingPartialSaveAs(), nullptr);
+    EXPECT_EQ(controller.answerPartialSaveAs(offer->token, true).outcome, CommandOutcome::Rejected);
+    EXPECT_FALSE(controller.isDirty());
+    noStaging();
 }
 
 TEST_F(Save, FirstSavePortableBytesBindingAndSourceIndependence)
