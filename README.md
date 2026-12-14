@@ -272,13 +272,14 @@ ctest --preset windows-debug -R "^DensityBuild[.]" --output-on-failure
 открытых D и Point Cache. Все восемь sparse-small Build совпали с
 независимым T1 по точным counts, SHA-256 D и счётчикам C1/D.
 
-Для headless Save v2 (06.5-T3 R1) в `windows-debug` и `windows-release`
+Для headless Save v2 (06.5-T3) в `windows-debug` и `windows-release`
 проверены `cmake --build --preset <preset> --target persistence_tests cache_tests
 open_tests --parallel 4`, `ctest --preset <preset> -R "^Persistence[.]SaveV2[.]"
 --output-on-failure` и `ctest --preset <preset> -R "^cache_reader_integration$"
 --output-on-failure`. Шесть регрессий запускают дочерний процесс и проверяют
 отмену и исключения при удерживаемой защите C1, освобождение файловых ресурсов
-и повтор Save.
+и повтор Save. Проверки R2 покрывают искажение байтов временного manifest,
+отмену между блоками чтения, повтор Save и точную границу рабочего буфера.
 
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
@@ -639,7 +640,9 @@ Save As переносит C1 и D с полной проверкой содер
 требует согласия на точный набор пропусков. Протокол worker публикует manifest
 атомарно после permission. R1 возвращает структурированную ошибку при исключении
 из callback отмены в проверке C1 и освобождает файловые ресурсы перед повтором Save.
-В Debug и Release прошли сборка, QML-lint и по 1003 production-сценария с учётом
+R2 сверяет длину и байты временного manifest через открытый handle `QSaveFile`
+до Ready. Повторный Save учитывает это чтение и рабочий буфер в счётчиках.
+В Debug и Release прошли сборка, QML-lint и по 1006 production-сценариев с учётом
 отдельных прогонов C:/F:.
 [Контракт Save v2](docs/project-manifest-v2-format.md#подготовка-save-v2) ·
 [Release-замеры Save](docs/reports/task-06/density-build-benchmark.md#save--save-as-v2-в-065-t3).

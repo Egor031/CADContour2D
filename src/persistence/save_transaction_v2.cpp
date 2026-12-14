@@ -634,6 +634,40 @@ struct SaveTransactionV2::Impl {
         return saved;
     }
 
+    void verifyReplacementManifest(HANDLE handle, const QByteArray &encoded)
+    {
+        LARGE_INTEGER size{};
+        if (!GetFileSizeEx(handle, &size))
+            fail(SaveErrorCode::FileIO, "Cannot determine the staged replacement manifest size", GetLastError());
+        if (size.QuadPart != encoded.size())
+            fail(SaveErrorCode::FileIO, "The staged replacement manifest size differs from encoded bytes");
+
+        // QSaveFile has no read mode. Borrow its native handle and restore the position before commit.
+        LARGE_INTEGER position{};
+        const LARGE_INTEGER start{};
+        if (!SetFilePointerEx(handle, start, &position, FILE_CURRENT)
+            || !SetFilePointerEx(handle, start, nullptr, FILE_BEGIN))
+            fail(SaveErrorCode::FileIO, "Cannot seek the staged replacement manifest", GetLastError());
+
+        std::array<char, readbackBufferBytes> buffer;
+        for (qsizetype offset = 0; offset < encoded.size();) {
+            if (callbacks.cancelled && callbacks.cancelled())
+                fail(SaveErrorCode::Cancelled, "Staged replacement manifest readback cancelled");
+            const auto count = static_cast<DWORD>(std::min<qsizetype>(encoded.size() - offset, buffer.size()));
+            DWORD received = 0;
+            if (!ReadFile(handle, buffer.data(), count, &received, nullptr))
+                fail(SaveErrorCode::FileIO, "Cannot read the staged replacement manifest", GetLastError());
+            addManifestRead(received);
+            if (received != count)
+                fail(SaveErrorCode::FileIO, "Short read of the staged replacement manifest", ERROR_HANDLE_EOF);
+            if (std::memcmp(buffer.data(), encoded.constData() + offset, count) != 0)
+                fail(SaveErrorCode::FileIO, "The staged replacement manifest differs from encoded bytes");
+            offset += received;
+        }
+        if (!SetFilePointerEx(handle, position, nullptr, FILE_BEGIN))
+            fail(SaveErrorCode::FileIO, "Cannot restore the staged replacement manifest position", GetLastError());
+    }
+
     void stageManifest(const QByteArray &encoded)
     {
         step(SavePhase::ManifestWrite);
@@ -648,9 +682,11 @@ struct SaveTransactionV2::Impl {
             observeHandles(1);
             replacement = detail::stageManifestReplacement(target);
             if (!replacement) fail(SaveErrorCode::FileIO, "Cannot open the atomic manifest replacement staging file");
-            checkManifestVolume(cache::file::nativeHandle(*replacement), bytes);
+            const auto handle = cache::file::nativeHandle(*replacement);
+            checkManifestVolume(handle, bytes);
             if (write(*replacement, encoded.constData(), encoded.size()) != encoded.size() || !replacement->flush())
                 fail(SaveErrorCode::FileIO, "Cannot stage the atomic manifest replacement");
+            verifyReplacementManifest(handle, encoded);
         } else {
             observeHandles(2); // sealing replaces the writer with a read guard via a transient handle
             auto staged = cache::StagedFile::createProtected(target);
@@ -693,9 +729,9 @@ struct SaveTransactionV2::Impl {
     {
         if (transfer.stagedBytes > input.limits.maxStagingBytes || bytes > input.limits.maxStagingBytes - transfer.stagedBytes)
             fail(SaveErrorCode::ResourceUnavailable, "Manifest exceeds the remaining staging byte budget");
-        if (!reuse && bytes > std::numeric_limits<std::uint64_t>::max() - readbackBufferBytes)
+        if (bytes > std::numeric_limits<std::uint64_t>::max() - readbackBufferBytes)
             fail(SaveErrorCode::ResourceUnavailable, "Manifest readback buffer size overflow");
-        observeWorking(bytes + (reuse ? 0 : readbackBufferBytes));
+        observeWorking(bytes + readbackBufferBytes);
     }
 
     void checkManifestVolume(void *handle, std::uint64_t bytes)

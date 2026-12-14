@@ -7,6 +7,7 @@
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QDirIterator>
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
@@ -269,6 +270,65 @@ void expect257Counts(const DensityBinding &binding)
     EXPECT_EQ(reader.metrics().payloadCalls, readCalls);
 }
 
+constexpr qsizetype manifestReadbackChunk = 4096;
+
+QStringList saveDirectoryInventory(const QString &manifest)
+{
+    const QDir root(QFileInfo(manifest).absolutePath());
+    QDirIterator entries(root.path(), QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot,
+        QDirIterator::Subdirectories);
+    QStringList names;
+    while (entries.hasNext()) names.push_back(root.relativeFilePath(entries.next()));
+    names.sort();
+    return names;
+}
+
+qint64 expectManifestWriteFault(SaveInputV2 request, QByteArrayView token, QByteArrayView alteredToken,
+                               bool lastPartialChunk = false)
+{
+    EXPECT_EQ(token.size(), alteredToken.size());
+    SavePhase phase = SavePhase::Target;
+    int manifestWrites = 0;
+    qsizetype tokenOffset = -1;
+    qint64 requestedBytes = 0;
+    qint64 writtenBytes = 0;
+    SaveTransactionV2TestAccess::Hooks hooks;
+    hooks.phase = [&](SavePhase next) { phase = next; };
+    hooks.write = [&](QIODevice &device, const char *data, qint64 size) {
+        if (phase != SavePhase::ManifestWrite) return device.write(data, size);
+        ++manifestWrites;
+        requestedBytes = size;
+        QByteArray altered(data, size);
+        tokenOffset = altered.indexOf(token);
+        EXPECT_GE(tokenOffset, 0);
+        if (tokenOffset >= 0) {
+            EXPECT_EQ(altered.lastIndexOf(token), tokenOffset);
+            std::copy(alteredToken.begin(), alteredToken.end(), altered.begin() + tokenOffset);
+        }
+        writtenBytes = device.write(altered);
+        return writtenBytes;
+    };
+    auto outcome = SaveTransactionV2TestAccess::prepare(std::move(request), {}, std::move(hooks));
+    EXPECT_EQ(manifestWrites, 1);
+    EXPECT_GT(requestedBytes, 0);
+    EXPECT_EQ(writtenBytes, requestedBytes);
+    if (lastPartialChunk) {
+        EXPECT_GE(tokenOffset, manifestReadbackChunk);
+        EXPECT_NE(requestedBytes % manifestReadbackChunk, 0);
+        EXPECT_EQ(tokenOffset / manifestReadbackChunk, (requestedBytes - 1) / manifestReadbackChunk);
+    }
+    const auto *failed = std::get_if<SaveErrorV2>(&outcome);
+    EXPECT_NE(failed, nullptr) << "Inexact staging bytes must prevent Ready";
+    if (failed) {
+        EXPECT_EQ(failed->error.code, SaveErrorCode::FileIO);
+        EXPECT_EQ(failed->error.phase, SavePhase::ManifestWrite);
+        EXPECT_TRUE(QByteArray(failed->error.detail.data()).contains("stag"));
+        EXPECT_FALSE(failed->dataset);
+        EXPECT_FALSE(failed->unavailable);
+    }
+    return writtenBytes;
+}
+
 TEST_F(SaveV2, FirstSaveCopiesMixedRootsAndOpensTheMovedProject)
 {
     ASSERT_NO_FATAL_FAILURE(addMap(1));
@@ -423,6 +483,183 @@ TEST_F(SaveV2, MetadataRepeatReusesBothDatasetKindsAndAppendCopiesOnlyTheNewMap)
     ASSERT_TRUE(manifestSuccess(reopened));
     ASSERT_EQ(reopened.value().densityMaps.size(), 3u);
     EXPECT_EQ(readBytes(densityPath(reopened.value().densityMaps[2].binding)), readBytes(mapSource(2)));
+}
+
+TEST_F(SaveV2, ReplacementManifestRejectsInexactReadbackAndRetries)
+{
+    // Source provenance is metadata. Pad it to exercise the final partial readback chunk.
+    std::wstring paddedSource = L"C:\\";
+    const std::wstring directory(128, L'a');
+    for (int i = 0; i < 32; ++i) paddedSource.append(directory).push_back(L'\\');
+    dataset_.sourcePath = paddedSource.append(L"readback-tail.xyz");
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    auto outcome = SaveTransactionV2::prepare(input(target(), 0, 0.25));
+    auto first = takeReady(outcome);
+    ASSERT_TRUE(first);
+    const auto initial = first->prepared();
+    const auto initialReceipt = first->commit(true);
+    ASSERT_EQ(initialReceipt.publication, SavePublication::Persisted);
+    ASSERT_EQ(initialReceipt.evidence, initial);
+    first.reset();
+
+    const auto previousManifest = readBytes(initial->manifestPath);
+    ASSERT_EQ(sha256(previousManifest), initial->manifestDigest);
+    const auto inventory = saveDirectoryInventory(initial->manifestPath);
+    ASSERT_FALSE(inventory.empty());
+    ASSERT_EQ(initial->density.size(), 1u);
+    const std::array datasets{cachePath_, mapSource(0), pathOf(initial->pointCache.cachePath()),
+        densityPath(initial->density[0].binding)};
+    std::array<QByteArray, datasets.size()> originalBytes;
+    std::ranges::transform(datasets, originalBytes.begin(), readBytes);
+    const auto expectOriginal = [&] {
+        EXPECT_EQ(readBytes(initial->manifestPath), previousManifest);
+        EXPECT_EQ(saveDirectoryInventory(initial->manifestPath), inventory);
+        for (std::size_t i = 0; i < datasets.size(); ++i) {
+            EXPECT_EQ(readBytes(datasets[i]), originalBytes[i]);
+            expectUnleased(datasets[i]);
+        }
+    };
+
+    const auto readbackBytes = expectManifestWriteFault(repeat(initial, 0, 0.5), R"("cell": "0.5")", R"("cell": "0.6")");
+    ASSERT_GT(readbackBytes, manifestReadbackChunk);
+    expectOriginal();
+    EXPECT_EQ(expectManifestWriteFault(repeat(initial, 0, 0.5), "readback-tail.xyz", "readback-tale.xyz", true),
+        readbackBytes);
+    expectOriginal();
+
+    bool manifestWritten = false;
+    int afterWritePolls = 0;
+    SaveTransactionV2TestAccess::Hooks hooks;
+    SavePhase phase = SavePhase::Target;
+    hooks.phase = [&](SavePhase next) { phase = next; };
+    hooks.write = [&](QIODevice &device, const char *data, qint64 bytes) {
+        const auto written = device.write(data, bytes);
+        if (phase == SavePhase::ManifestWrite) manifestWritten = written == bytes;
+        return written;
+    };
+    {
+        auto cancelled = SaveTransactionV2TestAccess::prepare(repeat(initial, 0, 0.5),
+            {[&] { return manifestWritten && ++afterWritePolls == 2; }, {}}, std::move(hooks));
+        EXPECT_TRUE(manifestWritten);
+        EXPECT_EQ(afterWritePolls, 2);
+        const auto *error = std::get_if<SaveErrorV2>(&cancelled);
+        EXPECT_NE(error, nullptr) << "Cancellation between readback chunks must prevent Ready";
+        if (error) {
+            EXPECT_EQ(error->error.code, SaveErrorCode::Cancelled);
+            EXPECT_EQ(error->error.phase, SavePhase::ManifestWrite);
+            EXPECT_FALSE(error->dataset);
+            EXPECT_FALSE(error->unavailable);
+        }
+    }
+    expectOriginal();
+
+    const auto retry = repeat(initial, 0, 0.5);
+    outcome = SaveTransactionV2::prepare(retry);
+    auto ready = takeReady(outcome);
+    ASSERT_TRUE(ready);
+    EXPECT_EQ(readBytes(initial->manifestPath), previousManifest);
+    const auto prepared = ready->prepared();
+    const auto receipt = ready->commit(true);
+    ASSERT_EQ(receipt.publication, SavePublication::Persisted);
+    ASSERT_EQ(receipt.evidence, prepared);
+    EXPECT_FALSE(receipt.error);
+    EXPECT_FALSE(receipt.cleanupWarning);
+    ready.reset();
+
+    const auto disk = readBytes(receipt.evidence->manifestPath);
+    EXPECT_EQ(disk.size(), readbackBytes);
+    EXPECT_EQ(sha256(disk), prepared->manifestDigest);
+    EXPECT_EQ(receipt.metrics.manifestReadBytes, static_cast<std::uint64_t>(2 * previousManifest.size() + disk.size()));
+    EXPECT_EQ(receipt.metrics.manifestWriteBytes, static_cast<std::uint64_t>(disk.size()));
+    EXPECT_GE(receipt.metrics.peakWorkingBytes, static_cast<std::uint64_t>(readbackBytes + manifestReadbackChunk));
+    EXPECT_LE(receipt.metrics.peakWorkingBytes, retry.limits.maxWorkingBytes);
+    EXPECT_LE(receipt.metrics.peakOpenFiles, retry.limits.maxOpenFiles);
+    RecordProperty("old_manifest_bytes", std::to_string(previousManifest.size()));
+    RecordProperty("staged_manifest_bytes", std::to_string(disk.size()));
+    RecordProperty("manifest_read_bytes", std::to_string(receipt.metrics.manifestReadBytes));
+    RecordProperty("manifest_write_bytes", std::to_string(receipt.metrics.manifestWriteBytes));
+    RecordProperty("peak_working_bytes", std::to_string(receipt.metrics.peakWorkingBytes));
+    RecordProperty("peak_open_files", std::to_string(receipt.metrics.peakOpenFiles));
+    for (const auto &metrics : {receipt.metrics.pointCache, receipt.metrics.density}) {
+        EXPECT_GT(metrics.probeReadBytes, 0u);
+        EXPECT_EQ(metrics.copies, 0u);
+        EXPECT_EQ(metrics.copyReadBytes, 0u);
+        EXPECT_EQ(metrics.copyWriteBytes, 0u);
+        EXPECT_EQ(metrics.verifyReadBytes, 0u);
+        EXPECT_EQ(metrics.decodedKeys, 0u);
+        EXPECT_EQ(metrics.pointPages, 0u);
+    }
+    const auto opened = loadProjectV2(receipt.evidence->manifestPath, openLimits);
+    ASSERT_TRUE(manifestSuccess(opened));
+    const auto &loaded = opened.value();
+    EXPECT_EQ(loaded.manifestDigest, sha256(disk));
+    EXPECT_EQ(loaded.snapshot.project.cell, 0.5);
+    EXPECT_EQ(loaded.snapshot.project.storageId, initial->snapshot.project.storageId);
+    EXPECT_EQ(loaded.snapshot.project.projectId, projectId_);
+    EXPECT_EQ(loaded.snapshot.project.snapshotId, prepared->snapshot.project.snapshotId);
+    EXPECT_NE(loaded.snapshot.project.snapshotId, initial->snapshot.project.snapshotId);
+    EXPECT_EQ(loaded.snapshot.activeDensityMapId, initial->snapshot.activeDensityMapId);
+    EXPECT_EQ(loaded.pointCache.cacheId, metadata_.id);
+    EXPECT_EQ(loaded.pointCacheIdentity, initial->pointCacheIdentity);
+    ASSERT_EQ(loaded.densityMaps.size(), 1u);
+    EXPECT_EQ(loaded.densityMaps.front().id, initial->density.front().id);
+    EXPECT_EQ(loaded.densityMaps.front().availability.identity, initial->density.front().identity);
+    EXPECT_EQ(saveDirectoryInventory(prepared->manifestPath), inventory);
+    for (std::size_t i = 0; i < datasets.size(); ++i) EXPECT_EQ(readBytes(datasets[i]), originalBytes[i]);
+
+    outcome = SaveTransactionV2::prepare(repeat(receipt.evidence, 0, 0.75));
+    auto again = takeReady(outcome);
+    ASSERT_TRUE(again);
+    EXPECT_EQ(readBytes(prepared->manifestPath), disk);
+    EXPECT_EQ(again->commit(true).publication, SavePublication::Persisted);
+}
+
+TEST_F(SaveV2, FirstSaveRejectsInexactManifestReadback)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    const auto cache = readBytes(cachePath_);
+    const auto map = readBytes(mapSource(0));
+    EXPECT_GT(expectManifestWriteFault(input(target(), 0, 0.5), R"("cell": "0.5")", R"("cell": "0.6")"), 0);
+    EXPECT_FALSE(QFileInfo::exists(target()));
+    EXPECT_EQ(readBytes(cachePath_), cache);
+    EXPECT_EQ(readBytes(mapSource(0)), map);
+    expectUnleased(cachePath_);
+    expectUnleased(mapSource(0));
+}
+
+TEST_F(SaveV2, ReplacementManifestReadbackRespectsWorkingBudget)
+{
+    auto outcome = SaveTransactionV2::prepare(input(target(), {}, 0.25));
+    auto first = takeReady(outcome);
+    ASSERT_TRUE(first);
+    const auto initial = first->prepared();
+    ASSERT_EQ(first->commit(true).publication, SavePublication::Persisted);
+    first.reset();
+    // A repeat may carry a missing saved cache. Avoid its reader budget dominating this boundary.
+    ASSERT_TRUE(QFile::rename(pathOf(initial->pointCache.cachePath()), area_.filePath(QStringLiteral("moved.pc2dcache"))));
+    const auto previousManifest = readBytes(initial->manifestPath);
+    const auto workingBytes = static_cast<std::uint64_t>(previousManifest.size() + manifestReadbackChunk);
+    auto retry = repeat(initial, {}, 0.25);
+    retry.limits.maxWorkingBytes = workingBytes - 1;
+    {
+        auto constrained = SaveTransactionV2::prepare(retry);
+        const auto *error = std::get_if<SaveErrorV2>(&constrained);
+        EXPECT_NE(error, nullptr) << "The encoded manifest and live readback buffer must both fit";
+        if (error) {
+            EXPECT_EQ(error->error.code, SaveErrorCode::ResourceUnavailable);
+            EXPECT_EQ(error->error.phase, SavePhase::ManifestPrepare);
+        }
+    }
+    EXPECT_EQ(readBytes(initial->manifestPath), previousManifest);
+    retry.limits.maxWorkingBytes = workingBytes;
+    outcome = SaveTransactionV2::prepare(retry);
+    auto ready = takeReady(outcome);
+    ASSERT_TRUE(ready);
+    const auto receipt = ready->commit(true);
+    ASSERT_EQ(receipt.publication, SavePublication::Persisted);
+    EXPECT_EQ(receipt.metrics.pointCache.probeReadBytes, 0u);
+    EXPECT_EQ(receipt.metrics.manifestWriteBytes, static_cast<std::uint64_t>(previousManifest.size()));
+    EXPECT_EQ(receipt.metrics.peakWorkingBytes, workingBytes);
 }
 
 TEST_F(SaveV2, EmptyCatalogAndNoActiveChoiceRoundTrip)
