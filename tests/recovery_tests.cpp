@@ -8,6 +8,7 @@
 #include <QJsonObject>
 #include <QProcess>
 #include <QSaveFile>
+#include <QScopeGuard>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -499,6 +500,49 @@ TEST_F(Recovery, ConfirmedDiscardIsDurable)
     ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller); return controller->shutdownState() == ShutdownState::Ready; }));
     EXPECT_EQ(candidate().session, RecoverySessionState::Rejected);
 }
+TEST_F(Recovery, ConfirmedShutdownDiscardAppliesToFirstPermittedAutosave)
+{
+    ASSERT_FALSE(controller->recoveryRecord());
+    auto entered = std::make_shared<Event>();
+    auto proceed = std::make_shared<Event>();
+    const auto unblock = qScopeGuard([&] { proceed->set(); });
+    OperationRunnerTestAccess::beforeOwnershipFinalization(OperationTestAccess::runner(*controller),
+        [entered, proceed](PublicationDecision) { entered->set(); proceed->wait(); });
+
+    ASSERT_EQ(controller->autosave().outcome, CommandOutcome::Applied);
+    const auto autosaveId = controller->operation().id;
+    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller); return entered->isSet(); }));
+    ASSERT_EQ(controller->operation().decision, PublicationDecision::Accept);
+    ASSERT_FALSE(controller->recoveryRecord());
+    auto before = discoverRecovery(root());
+    ASSERT_TRUE(before);
+    EXPECT_TRUE(before.value().empty());
+
+    std::optional<OperationStatus> autosaveStatus;
+    const auto observeAutosave = QObject::connect(controller.get(), &ProjectController::operationChanged,
+        controller.get(), [&] {
+            const auto &operation = controller->operation();
+            if (operation.id == autosaveId && !operation.active) {
+                autosaveStatus = operation.status;
+                EXPECT_EQ(controller->shutdownState(), ShutdownState::Closing);
+            }
+        });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(observeAutosave); });
+    ASSERT_EQ(controller->requestShutdown(true).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->shutdownState(), ShutdownState::Closing);
+    proceed->set();
+    ASSERT_TRUE(spinUntil([&] {
+        OperationTestAccess::poll(*controller);
+        return controller->shutdownState() == ShutdownState::Ready;
+    }));
+    EXPECT_EQ(autosaveStatus, OperationStatus::Succeeded);
+    EXPECT_EQ(controller->operation().kind, OperationKind::CloseRecovery);
+    EXPECT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    ASSERT_TRUE(controller->recoveryRecord());
+    const auto rejected = candidate();
+    EXPECT_EQ(rejected.sessionId, controller->recoveryRecord()->sessionId);
+    EXPECT_EQ(rejected.session, RecoverySessionState::Rejected);
+}
 TEST_F(Recovery, ShutdownDuringWriteCancelsNewSnapshotAndPreservesPrevious)
 {
     autosave(); const auto oldCell = controller->recoveryRecord()->state->snapshot.cell; controller->setCell(.5);
@@ -747,6 +791,86 @@ TEST_F(Recovery, CatalogRestorePublishesClosedLifecycleOnlyAfterOwnerPermission)
     EXPECT_EQ(controller->activeDensityMapId(), b);
     EXPECT_FALSE(controller->canUndo() || controller->canRedo());
     EXPECT_EQ(bytes(savedPath), explicitBefore);
+}
+
+TEST_F(Recovery, CatalogRestoreWithoutReceiptSurvivesDiscardShutdownAndDestruction)
+{
+    ASSERT_EQ(controller->setCell(.125).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_EQ(controller->densityMaps().size(), 1);
+    const auto selected = controller->densityMaps().front().description;
+    ASSERT_EQ(controller->selectDensityMap(selected->id).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    ASSERT_TRUE(controller->recoveryRecord());
+    const auto incomingPath = recordPath();
+    const auto incomingCache = controller->project()->dataset()->cachePath();
+    const auto incomingProjectId = controller->project()->projectId();
+    restart();
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    const auto incoming = controller->recoveryCandidates().front();
+    ASSERT_EQ(incoming.session, RecoverySessionState::Closed);
+    ASSERT_TRUE(incoming.record && incoming.record->catalogState);
+    const auto closedBytes = bytes(incomingPath);
+    ASSERT_FALSE(closedBytes.isEmpty());
+
+    ASSERT_EQ(controller->importAscXyz({source, {8ULL << 20, 64ULL << 20, 8}}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(*controller);
+    ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    ASSERT_TRUE(controller->recoveryRecord());
+    const auto visibleId = controller->recoveryRecord()->sessionId;
+    ASSERT_NE(visibleId, incoming.sessionId);
+    const auto *visible = controller->project();
+
+    auto published = std::make_shared<Event>();
+    auto proceed = std::make_shared<Event>();
+    const auto unblock = qScopeGuard([&] { proceed->set(); });
+    OperationRunnerTestAccess::configure(OperationTestAccess::runner(*controller), {}, false, {},
+        [published, proceed](PublicationDecision) { published->set(); proceed->wait(); });
+    RecoveryRequest request{incoming};
+    request.replacementConfirmed = true;
+    ASSERT_EQ(controller->restoreRecovery(std::move(request)).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller); return published->isSet(); }));
+    ASSERT_EQ(controller->operation().decision, PublicationDecision::Accept);
+    ASSERT_TRUE(controller->operation().active);
+    EXPECT_EQ(controller->project(), visible);
+    const auto openBytes = bytes(incomingPath);
+    ASSERT_FALSE(openBytes.isEmpty());
+    ASSERT_NE(openBytes, closedBytes);
+    auto duringCommit = discoverCatalogRecovery(root());
+    ASSERT_TRUE(duringCommit);
+    const auto pending = std::ranges::find(duringCommit.value(), incoming.sessionId, &RecoveryCandidate::sessionId);
+    ASSERT_NE(pending, duringCommit.value().end());
+    ASSERT_TRUE(pending->record);
+    EXPECT_EQ(pending->record->disposition, RecoveryDisposition::Open);
+
+    ASSERT_EQ(controller->requestShutdown(true).outcome, CommandOutcome::Applied);
+    EXPECT_EQ(controller->shutdownState(), ShutdownState::Closing);
+    EXPECT_EQ(controller->project(), visible);
+    // Destroy before polling the Restore receipt after native completion.
+    proceed->set();
+    restart();
+
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    const auto found = controller->recoveryCandidates();
+    ASSERT_EQ(found.size(), 2);
+    const auto rejected = std::ranges::find(found, visibleId, &RecoveryCandidate::sessionId);
+    const auto interrupted = std::ranges::find(found, incoming.sessionId, &RecoveryCandidate::sessionId);
+    ASSERT_NE(rejected, found.end());
+    ASSERT_NE(interrupted, found.end());
+    EXPECT_EQ(rejected->session, RecoverySessionState::Rejected);
+    EXPECT_EQ(interrupted->session, RecoverySessionState::Interrupted);
+    EXPECT_EQ(bytes(incomingPath), openBytes);
+    ASSERT_NO_FATAL_FAILURE(restore(*interrupted));
+    EXPECT_EQ(controller->project()->projectId(), incomingProjectId);
+    EXPECT_DOUBLE_EQ(controller->project()->cell(), .125);
+    EXPECT_EQ(controller->project()->dataset()->cachePath(), incomingCache);
+    EXPECT_EQ(controller->activeDensityMapId(), selected->id);
+    ASSERT_EQ(controller->densityMaps().size(), 1);
+    EXPECT_EQ(controller->densityMaps().front().description->path, selected->path);
 }
 
 TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)

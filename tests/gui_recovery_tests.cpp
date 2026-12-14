@@ -11,10 +11,15 @@
 #include <QQuickWindow>
 #include <QQuickItem>
 #include <QQmlApplicationEngine>
+#include <QScopeGuard>
 #include <QTemporaryDir>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <tuple>
+
+#define NOMINMAX
+#include <Windows.h>
 
 using namespace cadcontour;
 using namespace cadcontour::test;
@@ -573,6 +578,321 @@ TEST_P(PermittedRecoveryClosing, CloseAfterAcceptFinishesPermittedRecoveryAndReq
     persisted(candidate, RecoverySessionState::Rejected);
 }
 INSTANTIATE_TEST_SUITE_P(PermittedLifecycleRoutes, PermittedRecoveryClosing, testing::Range(0, 6));
+
+class CatalogRestoreExit : public RecoveryGui {
+protected:
+    enum class Exit { Discard, Preserve, CommitFailure, StalePrompt };
+
+    void seedCatalog(RecoveryCandidate &candidate)
+    {
+        QUuid id;
+        const auto root = RecoveryTestAccess::root(controller);
+        {
+            ProjectController producer(storage);
+            ASSERT_NO_FATAL_FAILURE(import(producer, source("incoming.xyz")));
+            ASSERT_EQ(producer.setCell(.125).outcome, CommandOutcome::Applied);
+            ASSERT_EQ(producer.startDensityBuild().outcome, CommandOutcome::Applied);
+            ASSERT_NO_FATAL_FAILURE(settle(producer));
+            ASSERT_EQ(producer.operation().status, OperationStatus::Succeeded);
+            ASSERT_EQ(producer.densityMaps().size(), 1);
+            ASSERT_EQ(producer.selectDensityMap(producer.densityMaps().front().description->id).outcome,
+                CommandOutcome::Applied);
+            ASSERT_EQ(producer.autosave().outcome, CommandOutcome::Applied);
+            ASSERT_NO_FATAL_FAILURE(settle(producer));
+            ASSERT_EQ(producer.operation().status, OperationStatus::Succeeded);
+            ASSERT_TRUE(producer.recoveryRecord() && producer.recoveryRecord()->catalogState);
+            id = producer.recoveryRecord()->sessionId;
+        }
+        const auto found = discoverProjectRecovery(root);
+        ASSERT_TRUE(found);
+        ASSERT_EQ(found.value().size(), 1);
+        candidate = found.value().front();
+        ASSERT_EQ(candidate.sessionId, id);
+        ASSERT_EQ(candidate.session, RecoverySessionState::Closed);
+        ASSERT_TRUE(candidate.record && candidate.record->catalogState);
+        ASSERT_FALSE(candidate.record->catalogState->baseline);
+    }
+
+    void exerciseExit(Exit exit)
+    {
+        RecoveryCandidate incoming;
+        ASSERT_NO_FATAL_FAILURE(seedCatalog(incoming));
+        const auto &catalog = *incoming.record->catalogState;
+        const auto *snapshot = std::get_if<ProjectSnapshotV2>(&catalog.snapshot);
+        ASSERT_TRUE(snapshot && snapshot->activeDensityMapId && catalog.bindings.size() == 2);
+        const auto incomingPath = recordPath(incoming);
+        const auto closedBytes = bytes(incomingPath);
+        ASSERT_FALSE(closedBytes.isEmpty());
+        std::vector<std::pair<QString, QByteArray>> datasetDigests;
+        for (const auto &binding : catalog.bindings) {
+            const auto path = QDir(binding.root).filePath(binding.relativePath);
+            const auto data = bytes(path);
+            ASSERT_FALSE(data.isEmpty());
+            datasetDigests.emplace_back(path, QCryptographicHash::hash(data, QCryptographicHash::Sha256));
+        }
+
+        ASSERT_NO_FATAL_FAILURE(import(controller, source("current.xyz")));
+        const auto explicitPath = area.filePath("current/project.pc2dproj");
+        ASSERT_EQ(controller.saveProject({explicitPath}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(controller));
+        const auto *baseline = controller.savedProject();
+        ASSERT_TRUE(baseline);
+        const auto explicitBytes = bytes(explicitPath);
+        ASSERT_FALSE(explicitBytes.isEmpty());
+        ASSERT_EQ(controller.setCell(2).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(controller.setCell(3).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(autosave(controller));
+        const auto currentId = controller.recoveryRecord()->sessionId;
+        const auto identity = model.runtimeIdentity();
+        ASSERT_NE(currentId, incoming.sessionId);
+        const auto verifyCurrent = [&] {
+            EXPECT_EQ(model.runtimeIdentity(), identity);
+            EXPECT_DOUBLE_EQ(model.cell(), 2.);
+            EXPECT_TRUE(model.dirty());
+            EXPECT_TRUE(model.canUndo());
+            EXPECT_TRUE(model.canRedo());
+            EXPECT_EQ(controller.savedProject(), baseline);
+        };
+        verifyCurrent();
+
+        model.showRecovery();
+        ASSERT_NO_FATAL_FAILURE(idle());
+        ASSERT_EQ(model.workflowPrompt(), "recovery");
+        select(incoming);
+        ASSERT_EQ(model.workflowPrompt(), "replaceRecovery");
+        answer("confirm");
+        ASSERT_EQ(model.workflowPrompt(), "dirty");
+
+        struct Barriers {
+            Event beforeCommit, commit, afterCommit, join;
+            Event retiringOld, releaseOld, retiringRestored, releaseRestored;
+        };
+        auto barriers = std::make_shared<Barriers>();
+        const auto release = qScopeGuard([&] {
+            barriers->commit.set();
+            barriers->join.set();
+            barriers->releaseOld.set();
+            barriers->releaseRestored.set();
+        });
+        auto &runner = OperationTestAccess::runner(controller);
+        OperationRunnerTestAccess::configure(runner, {}, false, {}, [barriers](PublicationDecision) {
+            barriers->afterCommit.set();
+            barriers->join.wait();
+        });
+        OperationRunnerTestAccess::beforeOwnershipFinalization(runner, [barriers](PublicationDecision) {
+            barriers->beforeCommit.set();
+            barriers->commit.wait();
+        });
+        answer("discard"); // replacement decision; Exit will get its own token
+        const auto restoreId = controller.operation().id;
+        ASSERT_EQ(controller.operation().kind, OperationKind::RestoreRecovery);
+        auto context = OperationRunnerTestAccess::context(runner);
+        ASSERT_TRUE(context);
+        ASSERT_TRUE(spinUntil([&] {
+            OperationTestAccess::poll(controller);
+            return barriers->beforeCommit.isSet();
+        }));
+        ASSERT_EQ(controller.operation().decision, PublicationDecision::Accept);
+        verifyCurrent();
+        EXPECT_EQ(bytes(incomingPath), closedBytes);
+
+        QString staleToken;
+        if (exit == Exit::Preserve) {
+            ASSERT_EQ(controller.requestShutdown(false).outcome, CommandOutcome::Applied);
+        } else {
+            ASSERT_FALSE(model.requestClose());
+            ASSERT_EQ(model.workflowPrompt(), "dirty");
+            verifyCurrent();
+            if (exit == Exit::StalePrompt) staleToken = model.workflowToken();
+            else answer("discard");
+        }
+        const auto untilJoin = exit == Exit::StalePrompt ? ShutdownState::Open : ShutdownState::Closing;
+        ASSERT_EQ(controller.shutdownState(), untilJoin);
+        EXPECT_FALSE(context->nativeCompletion.finished());
+        EXPECT_EQ(bytes(incomingPath), closedBytes);
+
+        const bool failCommit = exit == Exit::CommitFailure;
+        HANDLE blocker = INVALID_HANDLE_VALUE;
+        const auto unblockFile = qScopeGuard([&] { if (blocker != INVALID_HANDLE_VALUE) CloseHandle(blocker); });
+        if (failCommit) {
+            blocker = CreateFileW(incomingPath.toStdWString().c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                nullptr, OPEN_EXISTING, 0, nullptr);
+            ASSERT_NE(blocker, INVALID_HANDLE_VALUE) << GetLastError();
+        }
+        int adoptions = 0;
+        bool restoreFinished = false;
+        std::vector<OperationId> closed;
+        QObject observer;
+        QObject::connect(&controller, &ProjectController::stateChanged, &observer, [&] {
+            if (model.runtimeIdentity() == identity) return;
+            ++adoptions;
+            EXPECT_TRUE(context && context->nativeCompletion.finished());
+            EXPECT_FALSE(runner.busy());
+        });
+        QObject::connect(&controller, &ProjectController::operationChanged, &observer, [&] {
+            const auto &op = controller.operation();
+            if (op.active) return;
+            if (op.kind == OperationKind::CloseRecovery && (closed.empty() || closed.back() != op.id)) {
+                EXPECT_NE(op.id, restoreId);
+                EXPECT_EQ(op.status, OperationStatus::Succeeded);
+                closed.push_back(op.id);
+            } else if (!restoreFinished && op.id == restoreId && op.kind == OperationKind::RestoreRecovery) {
+                restoreFinished = true;
+                EXPECT_EQ(controller.shutdownState(), untilJoin);
+                EXPECT_EQ(op.decision, PublicationDecision::Accept);
+                EXPECT_TRUE(context->nativeCompletion.finished());
+                if (failCommit) {
+                    EXPECT_EQ(op.status, OperationStatus::Failed);
+                    ASSERT_TRUE(op.failure && op.failure->recoveryError);
+                    EXPECT_EQ(op.failure->recoveryError->code, ErrorCode::FileIO);
+                    verifyCurrent();
+                } else {
+                    EXPECT_EQ(op.status, OperationStatus::Succeeded);
+                    EXPECT_NE(model.runtimeIdentity(), identity);
+                    EXPECT_DOUBLE_EQ(model.cell(), .125);
+                    EXPECT_EQ(controller.activeDensityMapId(), snapshot->activeDensityMapId);
+                }
+            }
+        });
+
+        barriers->commit.set();
+        ASSERT_TRUE(spinUntil([&] {
+            OperationTestAccess::poll(controller);
+            return barriers->afterCommit.isSet();
+        }));
+        EXPECT_EQ(controller.operation().id, restoreId);
+        EXPECT_TRUE(controller.operation().active);
+        EXPECT_EQ(controller.shutdownState(), untilJoin);
+        EXPECT_FALSE(context->nativeCompletion.finished());
+        EXPECT_EQ(adoptions, 0);
+        verifyCurrent();
+        const auto afterCommitBytes = bytes(incomingPath);
+        if (failCommit) EXPECT_EQ(afterCommitBytes, closedBytes);
+        else {
+            const auto published = decodeRecoveryV3(afterCommitBytes, incoming.sessionId, RecoveryLimits{});
+            ASSERT_TRUE(published);
+            EXPECT_EQ(published.value()->disposition, RecoveryDisposition::Open);
+        }
+        if (exit == Exit::StalePrompt) {
+            OperationRunnerTestAccess::beforeOwnershipFinalization(runner, [barriers](PublicationDecision) {
+                barriers->retiringOld.set();
+                barriers->releaseOld.wait();
+            });
+        }
+        barriers->join.set();
+        ASSERT_TRUE(spinUntil([&] {
+            OperationTestAccess::poll(controller);
+            return restoreFinished;
+        }));
+        if (blocker != INVALID_HANDLE_VALUE) {
+            EXPECT_TRUE(CloseHandle(blocker));
+            blocker = INVALID_HANDLE_VALUE;
+        }
+        // The observed worker context can itself retain the candidate's recovery lease.
+        context.reset();
+        ASSERT_EQ(adoptions, failCommit ? 0 : 1);
+
+        if (exit == Exit::StalePrompt) {
+            ASSERT_FALSE(staleToken.isEmpty());
+            model.answerWorkflow(staleToken, "discard");
+            EXPECT_EQ(controller.shutdownState(), ShutdownState::Open);
+            EXPECT_FALSE(model.workflowPending());
+            ASSERT_TRUE(spinUntil([&] {
+                OperationTestAccess::poll(controller);
+                return barriers->retiringOld.isSet();
+            }));
+            ASSERT_EQ(controller.operation().kind, OperationKind::CloseRecovery);
+            ASSERT_TRUE(controller.operation().active);
+            ASSERT_EQ(controller.operation().decision, PublicationDecision::Accept);
+            const auto oldCloseId = controller.operation().id;
+            OperationRunnerTestAccess::beforeOwnershipFinalization(runner, [barriers](PublicationDecision) {
+                barriers->retiringRestored.set();
+                barriers->releaseRestored.wait();
+            });
+            ASSERT_FALSE(model.requestClose());
+            ASSERT_EQ(model.workflowPrompt(), "dirty");
+            EXPECT_NE(model.workflowToken(), staleToken);
+            answer("discard");
+            ASSERT_EQ(controller.shutdownState(), ShutdownState::Closing);
+            ASSERT_EQ(controller.operation().id, oldCloseId);
+            ASSERT_EQ(controller.operation().decision, PublicationDecision::Accept);
+            barriers->releaseOld.set();
+            ASSERT_TRUE(spinUntil([&] {
+                OperationTestAccess::poll(controller);
+                return barriers->retiringRestored.isSet() || controller.shutdownState() == ShutdownState::Ready;
+            }));
+            ASSERT_EQ(controller.shutdownState(), ShutdownState::Closing);
+            ASSERT_EQ(closed, std::vector<OperationId>{oldCloseId});
+            ASSERT_EQ(controller.operation().kind, OperationKind::CloseRecovery);
+            ASSERT_TRUE(controller.operation().active);
+            ASSERT_NE(controller.operation().id, oldCloseId);
+            barriers->releaseRestored.set();
+        }
+        ASSERT_TRUE(spinUntil([&] {
+            OperationTestAccess::poll(controller);
+            return controller.shutdownState() == ShutdownState::Ready && RecoveryTestAccess::settled(controller);
+        }));
+        EXPECT_EQ(closed.size(), exit == Exit::StalePrompt ? 2 : 1);
+        EXPECT_EQ(bytes(explicitPath), explicitBytes);
+        for (const auto &[path, digest] : datasetDigests)
+            EXPECT_EQ(QCryptographicHash::hash(bytes(path), QCryptographicHash::Sha256), digest);
+
+        ProjectController reopened(storage);
+        ASSERT_EQ(reopened.discoverRecovery().outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(reopened));
+        ASSERT_EQ(reopened.operation().status, OperationStatus::Succeeded);
+        const auto &candidates = reopened.recoveryCandidates();
+        ASSERT_EQ(candidates.size(), 2);
+        const auto old = std::ranges::find(candidates, currentId, &RecoveryCandidate::sessionId);
+        const auto restored = std::ranges::find(candidates, incoming.sessionId, &RecoveryCandidate::sessionId);
+        ASSERT_NE(old, candidates.end());
+        ASSERT_NE(restored, candidates.end());
+        ASSERT_TRUE(old->record && restored->record && restored->record->catalogState);
+        const bool discardOld = exit == Exit::Discard || failCommit;
+        EXPECT_EQ(old->session, discardOld ? RecoverySessionState::Rejected : RecoverySessionState::Closed);
+        EXPECT_EQ(old->record->disposition, discardOld ? RecoveryDisposition::Rejected : RecoveryDisposition::Closed);
+        if (exit == Exit::StalePrompt) {
+            EXPECT_EQ(restored->session, RecoverySessionState::Rejected);
+            EXPECT_EQ(restored->record->disposition, RecoveryDisposition::Rejected);
+            return;
+        }
+        ASSERT_EQ(restored->session, RecoverySessionState::Closed);
+        EXPECT_EQ(restored->record->disposition, RecoveryDisposition::Closed);
+        if (failCommit) {
+            EXPECT_EQ(bytes(incomingPath), closedBytes);
+            EXPECT_EQ(restored->record->digest, incoming.record->digest);
+        }
+        EXPECT_TRUE(matchesRecoveryPublication(*restored->record->catalogState, catalog));
+        ASSERT_EQ(reopened.restoreRecovery({*restored}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(reopened));
+        ASSERT_EQ(reopened.operation().status, OperationStatus::Succeeded);
+        ASSERT_TRUE(reopened.project() && reopened.recoveryRecord() && reopened.recoveryRecord()->catalogState);
+        EXPECT_DOUBLE_EQ(reopened.project()->cell(), .125);
+        ASSERT_EQ(reopened.densityMaps().size(), 1);
+        EXPECT_EQ(reopened.activeDensityMapId(), snapshot->activeDensityMapId);
+        EXPECT_TRUE(matchesRecoveryPublication(*reopened.recoveryRecord()->catalogState, catalog));
+        ASSERT_TRUE(reopened.project()->dataset() && reopened.densityMaps().front().description);
+        for (const auto &binding : catalog.bindings) {
+            const auto &actual = std::holds_alternative<cache::CacheId>(binding.id)
+                ? reopened.project()->dataset()->cachePath() : reopened.densityMaps().front().description->path;
+            const auto expected = QDir(binding.root).filePath(binding.relativePath);
+            EXPECT_EQ(QDir::cleanPath(QString::fromStdWString(actual.wstring())), QDir::cleanPath(expected));
+        }
+    }
+};
+
+TEST_F(CatalogRestoreExit, DiscardAppliesToSessionVisibleBeforeRestoreReceipt)
+{ exerciseExit(Exit::Discard); }
+
+TEST_F(CatalogRestoreExit, ExitWithoutDiscardPreservesBothSessions)
+{ exerciseExit(Exit::Preserve); }
+
+TEST_F(CatalogRestoreExit, FailedCommitLeavesCandidateClosedAndDiscardsVisibleSession)
+{ exerciseExit(Exit::CommitFailure); }
+
+TEST_F(CatalogRestoreExit, RestoredSessionRequiresFreshExitDiscardToken)
+{ exerciseExit(Exit::StalePrompt); }
 
 class FailedRecoveryReplacement : public RecoveryGui, public testing::WithParamInterface<bool> {};
 TEST_P(FailedRecoveryReplacement, FailureOrCancellationRetainsTheDirtyCurrentSessionAndHistory)

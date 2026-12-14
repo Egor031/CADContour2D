@@ -127,7 +127,7 @@ ProjectController::~ProjectController()
     runner_.drain();
     // Low-level destruction preserves recovery. Marker I/O still uses the same
     // managed runner, with no GUI delivery and no simultaneous native worker.
-    retireRecovery(shutdownDiscard_);
+    retireRecovery();
     if (!retiredRecoveries_.empty()) {
         auto work = [root = recoveryRoot_, retired = std::move(retiredRecoveries_)]
             (const OperationSnapshot &, const WorkerControl &) {
@@ -1429,9 +1429,8 @@ bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lea
 
 void ProjectController::adoptCatalogProject(std::unique_ptr<ProjectSession> &candidate) noexcept
 {
+    retireRecovery();
     session_.swap(candidate);
-    if (candidate && candidate->recovery)
-        retiredRecoveries_.push_back({candidate->recoveryId, std::move(candidate->recoveryLease), false});
     ++lastIdentity_;
     ++contextEpoch_;
 }
@@ -1698,7 +1697,7 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
     finalize_ = {};
     densityBuildSnapshot_.reset();
     if (operation_.kind == OperationKind::CloseRecovery) recoveryClosing_ = false;
-    else if (shutdown_ == ShutdownState::Closing) retireRecovery(shutdownDiscard_);
+    else if (shutdown_ == ShutdownState::Closing) retireRecovery();
     const bool shutdownReady = shutdown_ == ShutdownState::Closing && retiredRecoveries_.empty();
     if (shutdownReady)
         shutdown_ = ShutdownState::Ready;
@@ -1739,19 +1738,24 @@ CommandResult ProjectController::requestShutdown(bool discardConfirmed)
     if (shutdown_ != ShutdownState::Open)
         return CommandResult::noChange();
     shutdown_ = ShutdownState::Closing;
-    shutdownDiscard_ = discardConfirmed;
+    if (session_) session_->discardRecoveryOnShutdown = discardConfirmed;
     autosaveTimer_.stop();
     autosaveSoon_.stop();
     operation_.publicationRevoked = true;
-    if (operation_.active && operation_.decision == PublicationDecision::Pending) {
-        operation_.cancellationRequested = true;
-        operation_.status = OperationStatus::Cancelling;
+    if (operation_.active && operation_.kind == OperationKind::CloseRecovery) {
+        // The worker is retiring earlier sessions. Queue the current one for the next pass.
+        retireRecovery();
+    } else {
+        if (operation_.active && operation_.decision == PublicationDecision::Pending) {
+            operation_.cancellationRequested = true;
+            operation_.status = OperationStatus::Cancelling;
+        }
+        runner_.shutdown(); // cancellation, Discard under mutex, unlock, notify before any wait
     }
-    runner_.shutdown(); // cancellation, Discard under mutex, unlock, notify before any wait
     operationDiagnostic("shutdown", operation_, operationClock_.isValid() ? operationClock_.elapsed() : 0);
-    // Save receipts arrive after join but before the operation's terminal transition.
+    // Publication receipts arrive after join, before the operation's terminal transition.
     if (!operation_.active && !runner_.busy()) {
-        retireRecovery(discardConfirmed);
+        retireRecovery();
         if (retiredRecoveries_.empty()) shutdown_ = ShutdownState::Ready;
         else QTimer::singleShot(0, this, [this] { finishRecoverySessions(); });
     }
@@ -1985,10 +1989,11 @@ void ProjectController::retireRecovery(bool discardConfirmed)
 {
     if (!session_ || (!session_->recovery && !(operation_.kind == OperationKind::Autosave
         && operation_.active && operation_.decision == PublicationDecision::Accept))) return;
+    const bool discard = discardConfirmed || session_->discardRecoveryOnShutdown;
     for (auto &r : retiredRecoveries_) if (r.id == session_->recoveryId) {
-        r.discard = r.discard || discardConfirmed; return;
+        r.discard = r.discard || discard; return;
     }
-    retiredRecoveries_.push_back({session_->recoveryId, std::move(session_->recoveryLease), discardConfirmed});
+    retiredRecoveries_.push_back({session_->recoveryId, std::move(session_->recoveryLease), discard});
 }
 
 void ProjectController::finishRecoverySessions()

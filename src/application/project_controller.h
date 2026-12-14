@@ -186,6 +186,7 @@ private:
         std::shared_ptr<const persistence::RecoveryLease> recoveryLease;
         std::shared_ptr<const persistence::RecoveryRecord> recoverySaveAsSource;
         bool recoveryConflict = false;
+        bool discardRecoveryOnShutdown = false;
         std::optional<PendingPartialSaveAs> partialSaveAs;
     };
     struct VerificationState {
@@ -235,7 +236,7 @@ private:
     void processRecoveryReceipt(OperationId id, std::shared_ptr<const persistence::RecoveryRecord> record,
         std::shared_ptr<const persistence::RecoveryLease> lease, persistence::RecoveryReceipt receipt);
     void acceptRecoverySaveAs() noexcept;
-    void retireRecovery(bool discardConfirmed);
+    void retireRecovery(bool discardConfirmed = false);
     void finishRecoverySessions();
     bool preemptAutosave();
 
@@ -251,7 +252,6 @@ private:
     };
     std::vector<RetiredRecovery> retiredRecoveries_;
     std::shared_ptr<const std::vector<persistence::RecoveryCandidate>> recoveryCandidates_;
-    bool shutdownDiscard_ = false;
     bool recoveryClosing_ = false;
     std::function<persistence::Result<std::unique_ptr<persistence::RecoveryTransaction>>(
         QString, persistence::RecoveryRecord, std::shared_ptr<const persistence::RecoveryLease>,

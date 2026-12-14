@@ -1755,9 +1755,14 @@ failure/Undo/restart не снимают требование. Новый bindin
 `rejectRecovery(candidate)` фиксирует Rejected через permission/receipt; при ошибке
 candidate сохраняется. `closeProject(discardConfirmed=false)` и
 `requestShutdown(discardConfirmed=false)` сохраняют recovery. Только явный `true`
-фиксирует подтверждённый Discard. При Close/замене/shutdown lifecycle metadata
-маркируется Closed/Rejected в том же worker после завершения предыдущей операции.
-Shutdown Ready ждёт и этот worker; destructor fallback drain не требует GUI callbacks.
+фиксирует подтверждённый Discard для текущего runtime-сеанса, включая его первый
+снимок, если разрешённый Autosave публикует его во время закрытия. Если разрешённый
+Restore каталога принимается по receipt после начала shutdown, Discard остаётся
+решением для прежнего сеанса. Входящий снимок при штатном завершении становится
+Closed и доступен для повторного восстановления. При Close/замене/shutdown worker
+маркирует lifecycle metadata как Closed/Rejected после завершения предыдущей
+операции. Shutdown Ready ждёт завершения этих записей. Destructor fallback drain
+не требует GUI callbacks.
 Это ограниченный lifecycle I/O, не отменяемый общим shutdown cancellation. Ошибка
 маркировки сохраняет recovery и может оставить Interrupted. Низкоуровневый shutdown
 сохраняет последний опубликованный snapshot, не делает принудительного Save правок.
