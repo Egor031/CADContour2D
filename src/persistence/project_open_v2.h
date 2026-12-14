@@ -60,6 +60,17 @@ struct LoadedProjectV2 {
     std::uint32_t peakOpenFiles = 0;
 };
 
+struct DatasetLocationV2 {
+    QString root;
+    QString relativePath;
+    bool operator==(const DatasetLocationV2 &) const = default;
+};
+
+// Probes physical locations for a codec-validated snapshot. Locations are in catalog
+// order. Manifest slots and the active ID stay intact; manifest receipt fields are empty.
+Result<LoadedProjectV2> prepareProjectV2(ProjectSnapshotV2 snapshot, const DatasetLocationV2 &pointCache,
+    std::span<const DatasetLocationV2> densityMaps, OpenV2Limits limits, const density::Cancel &cancel = {});
+
 // Worker-only read-only preparation. No live dataset files or index/codec buffers in the result.
 Result<LoadedProjectV2> loadProjectV2(const QString &manifestPath, OpenV2Limits limits,
     const density::Cancel &cancel = {});

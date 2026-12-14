@@ -1683,6 +1683,15 @@ binary64; форматы `.pc2dproj` и Point Cache v1 не изменены. Ph
 admission (включая прочитанные explicit baselines), каждый manifest —
 прежними 4 MiB/4096 tokens/depth 32. Это admission budgets metadata, не размер облака.
 
+В 06.5-T4 для headless Autosave и Recovery доступен отдельный envelope 3. Он
+хранит каталог и выбор версии в logical snapshot, а рабочие пути C1 и каждой D —
+в таблице по типизированным ID. Snapshot состояния и explicit baseline независимо
+выбирают manifest v1 или v2. Discovery читает оба старых envelope без записи.
+Headless Restore использует ограниченные проверки Open v2 по рабочим привязкам,
+отдельно возвращает пригодный explicit baseline и сохраняет sticky provenance
+при конфликте. Протокол lease, lock, expected digest и permission/receipt общий
+с 05.4. [Формат, сравнение и бюджеты](project-recovery-v3-format.md).
+
 Worker готовит QSaveFile с direct-write fallback=false, выполняет write/flush и ждёт
 Ready permission. Controller проверяет OperationId/context epoch/runtime identity;
 после Accept worker делает atomic commit. Только persisted receipt становится

@@ -63,6 +63,7 @@ add_library(cadcontour_persistence STATIC
     src/persistence/project_open_v2.h src/persistence/project_open_v2.cpp
     src/persistence/project_open_v2_test_access.h
     src/persistence/recovery_store.h src/persistence/recovery_store.cpp
+    src/persistence/recovery_record_v3.h src/persistence/recovery_record_v3.cpp
 )
 set_target_properties(cadcontour_persistence PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(cadcontour_persistence PUBLIC cadcontour_cache cadcontour_density)

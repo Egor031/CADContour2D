@@ -116,7 +116,7 @@ Result<std::unique_ptr<QFile>> openLeasedFile(const QString &path)
 }
 
 Result<DatasetFileIdentity> verifyBinding(HANDLE handle, const QString &root,
-    const QString &relative, const QString &expectedAbsolute, QString *canonicalPath)
+    const QString &relative, const QString &expectedAbsolute, QString *canonicalPath, std::uint32_t *peakOpenFiles)
 {
     const auto identity = observeDatasetFileIdentity(handle);
     if (!identity) return identity.error();
@@ -140,6 +140,7 @@ Result<DatasetFileIdentity> verifyBinding(HANDLE handle, const QString &root,
         const auto code = GetLastError();
         return filesystemError(QStringLiteral("Cannot observe the dataset at its expected name"), code, QStringLiteral("path"));
     }
+    if (peakOpenFiles) *peakOpenFiles = 2;
     const auto namedIdentity = observeDatasetFileIdentity(named.handle);
     if (!namedIdentity) return namedIdentity.error();
     if (identity.value() != namedIdentity.value())
@@ -162,6 +163,34 @@ using detail::canonicalDirectory;
 using detail::openLeasedFile;
 using detail::verifyBinding;
 
+Result<ResolvedDatasetPath> resolvePhysicalLocation(const QString &root, const QString &relative)
+{
+    if (auto valid = validateDatasetRoot(root); !valid) return valid.error();
+    const auto separator = root.endsWith(u'/') ? 0 : 1;
+    if (relative.size() > 32767 - root.size() - separator)
+        return unsafePath(QStringLiteral("Dataset path exceeds the Windows path length limit"));
+    if (auto valid = validateDatasetPath(relative); !valid) return valid.error();
+
+    // A formerly canonical directory can acquire a junction at any parent.
+    // Start below the drive or share root; SMB share roots have no usable attributes.
+    qsizetype start = 3;
+    if (root.startsWith(u"//")) {
+        const auto shareEnd = root.indexOf(u'/', root.indexOf(u'/', 2) + 1);
+        start = shareEnd < 0 ? root.size() : shareEnd + 1;
+    }
+    for (auto end = root.indexOf(u'/', start); end >= 0; end = root.indexOf(u'/', end + 1)) {
+        const auto name = cache::file::nativeWindowsPath(root.first(end));
+        const auto attributes = GetFileAttributesW(name.c_str());
+        if (attributes == INVALID_FILE_ATTRIBUTES) {
+            const auto code = GetLastError();
+            return filesystemError(QStringLiteral("Cannot inspect dataset root parent"), code, QStringLiteral("path"));
+        }
+        if (!(attributes & FILE_ATTRIBUTE_DIRECTORY) || (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+            return unsafePath(QStringLiteral("Dataset root crosses a reparse point or non-directory"));
+    }
+    return resolveDatasetPathAtCanonicalRoot(root, relative);
+}
+
 DensityReaderOpen unavailable(DensityReaderOpen outcome, Error error)
 {
     outcome.availability.access = missingFileError(error.systemCode) ? DatasetAccess::Missing
@@ -178,11 +207,11 @@ DensityReaderOpen unreadable(DensityReaderOpen outcome, density::Error error, Da
 }
 
 Result<DensityReaderOpen> openDensity(const DensityBinding &binding, density::TileBudgets budgets,
-    const density::Cancel &cancel, const Hook &hook)
+    const density::Cancel &cancel, const Hook &hook, std::uint32_t *peakOpenFiles = nullptr)
 try {
     if (cancel && cancel()) return cancelled();
     DensityReaderOpen outcome;
-    const auto path = resolveDatasetPathAtCanonicalRoot(binding.root, binding.relativePath);
+    const auto path = resolvePhysicalLocation(binding.root, binding.relativePath);
     auto pathFailure = [&](Error error) -> Result<DensityReaderOpen> {
         if (error.code == ErrorCode::ResourceExhausted) return error;
         return unavailable(std::move(outcome), std::move(error));
@@ -202,10 +231,11 @@ try {
         return pathFailure(std::move(*failure));
     auto device = openLeasedFile(absolute);
     if (!device) return pathFailure(device.error());
+    if (peakOpenFiles && !*peakOpenFiles) *peakOpenFiles = 1;
     const auto handle = cache::file::nativeHandle(*device.value());
     if (auto failure = injected(DensityCheckPoint::BeforeIdentity))
         return pathFailure(std::move(*failure));
-    const auto observed = verifyBinding(handle, binding.root, binding.relativePath, absolute);
+    const auto observed = verifyBinding(handle, binding.root, binding.relativePath, absolute, nullptr, peakOpenFiles);
     if (!observed) return pathFailure(observed.error());
     if (binding.formatVersion != density::tileFormatVersion || binding.tileSide != density::tileSide)
         return unreadable(std::move(outcome), {density::ErrorCode::UnsupportedVersion, density::Phase::Header,
@@ -253,8 +283,9 @@ QUuid uuid(DensityMapId id)
     return QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), id.bytes.size()));
 }
 
-Result<CacheAvailability> probePointCache(const QString &root, const DatasetDescriptor &descriptor,
-    cache::ResourceLimits limits, const density::Cancel &cancel, std::optional<DatasetFileIdentity> &observed)
+Result<CacheAvailability> probePointCache(const DatasetLocationV2 &binding, const cache::CacheMetadata &metadata,
+    cache::ResourceLimits limits, const density::Cancel &cancel, std::optional<DatasetFileIdentity> &observed,
+    std::uint32_t &peakOpenFiles)
 {
     CacheAvailability availability;
     auto unavailableCache = [&](Error error) -> Result<CacheAvailability> {
@@ -264,7 +295,7 @@ Result<CacheAvailability> probePointCache(const QString &root, const DatasetDesc
         availability.pathError = std::move(error);
         return availability;
     };
-    const auto path = resolveDatasetPathAtCanonicalRoot(root, descriptor.relativePath);
+    const auto path = resolvePhysicalLocation(binding.root, binding.relativePath);
     if (!path) return unavailableCache(path.error());
     if (!path.value().exists) {
         availability.access = CacheAccess::Missing;
@@ -273,8 +304,9 @@ Result<CacheAvailability> probePointCache(const QString &root, const DatasetDesc
     const auto &absolute = path.value().absolutePath;
     auto device = openLeasedFile(absolute);
     if (!device) return unavailableCache(device.error());
+    if (!peakOpenFiles) peakOpenFiles = 1;
     const auto handle = cache::file::nativeHandle(*device.value());
-    const auto identity = verifyBinding(handle, root, descriptor.relativePath, absolute);
+    const auto identity = verifyBinding(handle, binding.root, binding.relativePath, absolute, nullptr, &peakOpenFiles);
     if (!identity) return unavailableCache(identity.error());
     auto callback = &cancel;
     const auto pathLengthUtf16 = static_cast<std::uint64_t>(absolute.size());
@@ -296,9 +328,9 @@ Result<CacheAvailability> probePointCache(const QString &root, const DatasetDesc
         return availability;
     }
     availability.reads = reader.value()->statistics();
-    const auto repeated = verifyBinding(handle, root, descriptor.relativePath, absolute);
+    const auto repeated = verifyBinding(handle, binding.root, binding.relativePath, absolute);
     if (!repeated) return unavailableCache(repeated.error());
-    if (identity.value() != repeated.value() || !detail::pointCacheMetadataMatches(reader.value()->metadata(), descriptor.metadata)) {
+    if (identity.value() != repeated.value() || !detail::pointCacheMetadataMatches(reader.value()->metadata(), metadata)) {
         availability.cacheError = cache::makeError(cache::ErrorCode::CorruptCache, cache::Phase::CacheRead,
             cache::Operation::Decode, QStringLiteral("Point Cache identity or metadata differs from the binding"));
         availability.access = CacheAccess::Corrupt;
@@ -334,33 +366,25 @@ Result<ProjectSnapshotV2> readSnapshot(const QString &root, const QString &name,
     return snapshot;
 }
 
-Result<LoadedProjectV2> prepare(const QString &path, OpenV2Limits limits,
-    const density::Cancel &cancel, const Hook &hook)
-try {
+bool hasDatasetBudget(const OpenV2Limits &limits)
+{
+    return limits.pointCache.maxOpenFiles >= 2 && limits.pointCache.memoryBytes;
+}
+
+Error datasetBudgetExceeded()
+{
+    return {ErrorCode::BudgetExceeded, {}, QStringLiteral("Project preparation requires a reader budget and two file handles")};
+}
+
+Result<LoadedProjectV2> prepareDatasets(LoadedProjectV2 loaded, const DatasetLocationV2 &pointCacheLocation,
+    std::span<const DatasetLocationV2> densityLocations, OpenV2Limits limits, const density::Cancel &cancel,
+    const Hook &hook)
+{
     if (cancel && cancel()) return cancelled();
-    if (limits.pointCache.maxOpenFiles < 2 || !limits.pointCache.memoryBytes)
-        return Error{ErrorCode::BudgetExceeded, {}, QStringLiteral("Open v2 requires a reader budget and two file handles")};
-    const QFileInfo selected(path);
-    if (!selected.isAbsolute() || selected.suffix().compare(u"pc2dproj", Qt::CaseInsensitive) != 0
-        || !validateDatasetPath(selected.fileName()))
-        return unsafePath(QStringLiteral("Expected an absolute .pc2dproj path"));
-    auto root = canonicalDirectory(selected.absolutePath());
-    if (!root) return root.error();
-    auto manifest = resolveDatasetPathAtCanonicalRoot(root.value(), selected.fileName());
-    if (!manifest) return manifest.error();
-    if (!manifest.value().exists) return missingPath();
-    LoadedProjectV2 loaded;
-    loaded.root = std::move(root.value());
-    loaded.manifestPath = manifest.value().absolutePath;
-    loaded.peakOpenFiles = 2; // manifest lease and one temporary observation of its current name
-    auto snapshot = readSnapshot(loaded.root, selected.fileName(), loaded.manifestPath, limits.manifest,
-        loaded.manifestDigest); // closes the manifest before checking any dataset
-    if (!snapshot) return snapshot.error();
-    loaded.snapshot = std::move(snapshot.value());
-    if (cancel && cancel()) return cancelled();
-    loaded.pointCache = detail::bindPointCache(loaded.snapshot.project, loaded.root);
-    auto pointCache = probePointCache(loaded.root, loaded.snapshot.project.datasets.front(),
-        limits.pointCache, cancel, loaded.pointCacheIdentity);
+    loaded.pointCache = detail::bindPointCache(loaded.snapshot.project, pointCacheLocation.root,
+        pointCacheLocation.relativePath);
+    auto pointCache = probePointCache(pointCacheLocation, loaded.snapshot.project.datasets.front().metadata,
+        limits.pointCache, cancel, loaded.pointCacheIdentity, loaded.peakOpenFiles);
     if (!pointCache) return pointCache.error();
     loaded.pointCacheAvailability = std::move(pointCache.value());
     if (cancel && cancel()) return cancelled();
@@ -370,9 +394,13 @@ try {
     for (const auto &descriptor : loaded.snapshot.densityDatasets)
         descriptors.insert(uuid(descriptor.id), &descriptor);
     loaded.densityMaps.reserve(loaded.snapshot.densityMaps.size());
-    for (const auto &map : loaded.snapshot.densityMaps) {
+    for (std::size_t n = 0; n < loaded.snapshot.densityMaps.size(); ++n) {
         if (cancel && cancel()) return cancelled();
-        const auto &descriptor = *descriptors.value(uuid(map.id)); // codec checks that every ID has exactly one descriptor
+        const auto &map = loaded.snapshot.densityMaps[n];
+        const auto *descriptor = descriptors.value(uuid(map.id));
+        if (!descriptor || descriptor->fingerprint.envelopeSha256.size() != 32)
+            return Error{ErrorCode::InconsistentState, mapField(map.id),
+                QStringLiteral("Expected a Density Map descriptor with a complete fingerprint")};
         std::uint64_t spent = 0;
         auto grid = RasterGrid::create({map.bounds.minX, map.bounds.minY}, {map.bounds.maxX, map.bounds.maxY},
             map.cell, {limits.maxBoundaryComparisons - loaded.boundaryComparisons, cancel}, &spent);
@@ -390,11 +418,13 @@ try {
             return Error{ErrorCode::InconsistentState, mapField(map.id),
                 QStringLiteral("Derived RasterGrid dimensions differ from the manifest")};
 
-        DensityBinding binding{loaded.root, descriptor.relativePath, descriptor.formatVersion, map.tileSide,
-            {map.width, map.height}, {descriptor.fingerprint.fileSize}};
-        std::memcpy(binding.fingerprint.envelopeSha256.data(), descriptor.fingerprint.envelopeSha256.constData(),
+        const auto location = densityLocations.empty() ? DatasetLocationV2{loaded.root, descriptor->relativePath}
+                                                       : densityLocations[n];
+        DensityBinding binding{location.root, location.relativePath, descriptor->formatVersion, map.tileSide,
+            {map.width, map.height}, {descriptor->fingerprint.fileSize}};
+        std::memcpy(binding.fingerprint.envelopeSha256.data(), descriptor->fingerprint.envelopeSha256.constData(),
             binding.fingerprint.envelopeSha256.size());
-        auto opened = openDensity(binding, limits.density, cancel, hook);
+        auto opened = openDensity(binding, limits.density, cancel, hook, &loaded.peakOpenFiles);
         if (!opened) {
             auto error = opened.error();
             if (error.code != ErrorCode::Cancelled) error.field = mapField(map.id);
@@ -406,6 +436,32 @@ try {
     }
     if (cancel && cancel()) return cancelled();
     return loaded;
+}
+
+Result<LoadedProjectV2> prepareOpen(const QString &path, OpenV2Limits limits,
+    const density::Cancel &cancel, const Hook &hook)
+try {
+    if (cancel && cancel()) return cancelled();
+    if (!hasDatasetBudget(limits)) return datasetBudgetExceeded();
+    const QFileInfo selected(path);
+    if (!selected.isAbsolute() || selected.suffix().compare(u"pc2dproj", Qt::CaseInsensitive) != 0
+        || !validateDatasetPath(selected.fileName()))
+        return unsafePath(QStringLiteral("Expected an absolute .pc2dproj path"));
+    auto root = canonicalDirectory(selected.absolutePath());
+    if (!root) return root.error();
+    auto manifest = resolveDatasetPathAtCanonicalRoot(root.value(), selected.fileName());
+    if (!manifest) return manifest.error();
+    if (!manifest.value().exists) return missingPath();
+    LoadedProjectV2 loaded;
+    loaded.root = std::move(root.value());
+    loaded.manifestPath = manifest.value().absolutePath;
+    loaded.peakOpenFiles = 2; // manifest lease and one temporary observation of its current name
+    auto snapshot = readSnapshot(loaded.root, selected.fileName(), loaded.manifestPath, limits.manifest,
+        loaded.manifestDigest); // closes the manifest before checking any dataset
+    if (!snapshot) return snapshot.error();
+    loaded.snapshot = std::move(snapshot.value());
+    const DatasetLocationV2 pointCache{loaded.root, loaded.snapshot.project.datasets.front().relativePath};
+    return prepareDatasets(std::move(loaded), pointCache, {}, limits, cancel, hook);
 } catch (const std::bad_alloc &) { return resource(); }
 
 } // namespace
@@ -424,15 +480,27 @@ Result<DensityReaderOpen> openDensityReader(const DensityBinding &binding, densi
     return openDensity(binding, budgets, cancel, {});
 }
 
+Result<LoadedProjectV2> prepareProjectV2(ProjectSnapshotV2 snapshot, const DatasetLocationV2 &pointCache,
+    std::span<const DatasetLocationV2> densityMaps, OpenV2Limits limits, const density::Cancel &cancel)
+try {
+    if (cancel && cancel()) return cancelled();
+    if (!hasDatasetBudget(limits)) return datasetBudgetExceeded();
+    if (snapshot.project.datasets.size() != 1 || snapshot.densityMaps.size() != densityMaps.size())
+        return Error{ErrorCode::InconsistentState, {}, QStringLiteral("Physical bindings do not match the project catalog")};
+    LoadedProjectV2 loaded;
+    loaded.snapshot = std::move(snapshot);
+    return prepareDatasets(std::move(loaded), pointCache, densityMaps, limits, cancel, {});
+} catch (const std::bad_alloc &) { return resource(); }
+
 Result<LoadedProjectV2> loadProjectV2(const QString &manifestPath, OpenV2Limits limits, const density::Cancel &cancel)
 {
-    return prepare(manifestPath, limits, cancel, {});
+    return prepareOpen(manifestPath, limits, cancel, {});
 }
 
 Result<LoadedProjectV2> ProjectOpenV2TestAccess::loadProject(const QString &path, OpenV2Limits limits,
     const density::Cancel &cancel, const Hook &hook)
 {
-    return prepare(path, limits, cancel, hook);
+    return prepareOpen(path, limits, cancel, hook);
 }
 
 Result<DensityReaderOpen> ProjectOpenV2TestAccess::openReader(const DensityBinding &binding, density::TileBudgets budgets,

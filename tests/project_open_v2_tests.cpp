@@ -751,6 +751,65 @@ void createJunction(const QString &link, const QString &target)
     ASSERT_EQ(command.exitCode(), 0) << command.readAllStandardError().toStdString();
 }
 
+TEST_F(ProjectOpenV2, PreparedCatalogUsesPhysicalLocationsAndRejectsJunctionAboveRoot)
+{
+    ASSERT_NO_FATAL_FAILURE(makeMeasured(fourPoints, {1, 2}));
+    const DatasetLocationV2 cache{area_.filePath(QStringLiteral("cache-attempt")), QStringLiteral("cache.pc2dcache")};
+    const auto secondParent = area_.filePath(QStringLiteral("other-attempts"));
+    const std::array maps{
+        DatasetLocationV2{area_.filePath(QStringLiteral("first-attempt")), QStringLiteral("density.d")},
+        DatasetLocationV2{QDir(secondParent).filePath(QStringLiteral("second-attempt")), QStringLiteral("density.d")}};
+    ASSERT_TRUE(QDir().mkpath(cache.root));
+    ASSERT_TRUE(QDir().mkpath(maps[0].root));
+    ASSERT_TRUE(QDir().mkpath(maps[1].root));
+    ASSERT_TRUE(QFile::rename(cachePath(), QDir(cache.root).filePath(cache.relativePath)));
+    ASSERT_TRUE(QFile::rename(densityPath(0), QDir(maps[0].root).filePath(maps[0].relativePath)));
+    ASSERT_TRUE(QFile::rename(densityPath(1), QDir(maps[1].root).filePath(maps[1].relativePath)));
+    ASSERT_TRUE(QFile::remove(manifest_));
+    snapshot_.activeDensityMapId = snapshot_.densityMaps.back().id;
+    std::ranges::reverse(snapshot_.densityDatasets);
+
+    auto result = prepareProjectV2(snapshot_, cache, maps, openLimits);
+    ASSERT_TRUE(succeeded(result));
+    const auto &loaded = result.value();
+    EXPECT_TRUE(loaded.manifestDigest.isEmpty());
+    EXPECT_TRUE(loaded.manifestPath.isEmpty());
+    EXPECT_EQ(loaded.snapshot.project.datasets.front().relativePath, snapshot_.project.datasets.front().relativePath);
+    EXPECT_EQ(loaded.snapshot.activeDensityMapId, snapshot_.activeDensityMapId);
+    EXPECT_EQ(loaded.pointCacheAvailability.access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(loaded.pointCacheAvailability.reads.readBytes, 73728u);
+    EXPECT_EQ(loaded.pointCacheAvailability.reads.pointPages, 0u);
+    EXPECT_EQ(loaded.peakOpenFiles, 2u);
+    EXPECT_EQ(loaded.pointCache.cachePath(), std::filesystem::path(QDir(cache.root).filePath(cache.relativePath).toStdWString()));
+    ASSERT_EQ(loaded.densityMaps.size(), maps.size());
+    for (std::size_t n = 0; n < maps.size(); ++n) {
+        EXPECT_EQ(loaded.densityMaps[n].id, snapshot_.densityMaps[n].id);
+        EXPECT_EQ(loaded.densityMaps[n].binding.root, maps[n].root);
+        EXPECT_EQ(loaded.densityMaps[n].binding.relativePath, maps[n].relativePath);
+        expectMetadataReads(loaded.densityMaps[n].availability, 1);
+        expectUnleased(QDir(maps[n].root).filePath(maps[n].relativePath));
+    }
+    expectCounts(loaded.densityMaps[0].binding, {3, 2}, {2, 1, 0, 0, 0, 1});
+    expectCounts(loaded.densityMaps[1].binding, {2, 1}, {3, 1});
+
+    const auto outside = area_.filePath(QStringLiteral("outside-parent"));
+    ASSERT_TRUE(QDir().rename(secondParent, outside));
+    ASSERT_NO_FATAL_FAILURE(createJunction(secondParent, outside));
+    const auto removeJunction = qScopeGuard([&] {
+        EXPECT_TRUE(RemoveDirectoryW(cache::file::nativeWindowsPath(secondParent).c_str()));
+    });
+    result = prepareProjectV2(snapshot_, cache, maps, openLimits);
+    ASSERT_TRUE(succeeded(result));
+    EXPECT_EQ(result.value().snapshot.activeDensityMapId, snapshot_.activeDensityMapId);
+    expectMetadataReads(result.value().densityMaps[0].availability, 1);
+    const auto &unsafe = result.value().densityMaps[1];
+    expectUnavailable(unsafe.availability, DatasetAccess::UnsafePath);
+    EXPECT_EQ(unsafe.binding.root, maps[1].root);
+    EXPECT_EQ(unsafe.availability.reads.envelopeCalls, 0u);
+    ASSERT_TRUE(unsafe.availability.pathError);
+    EXPECT_TRUE(unsafe.availability.pathError->detail.contains(QStringLiteral("Dataset root crosses")));
+}
+
 TEST_F(ProjectOpenV2, JunctionEscapeIsUnsafeEvenWithMissingLeaf)
 {
     ASSERT_NO_FATAL_FAILURE(makeMeasured(fourPoints, {2}));

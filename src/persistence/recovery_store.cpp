@@ -1,13 +1,16 @@
 #include "recovery_store.h"
+#include "project_open_details.h"
 
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFileInfo>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QHash>
 
 #define NOMINMAX
 #include <Windows.h>
+#include <io.h>
 
 #include <algorithm>
 #include <limits>
@@ -16,6 +19,10 @@ namespace cadcontour::persistence {
 namespace {
 Error error(ErrorCode code, const QString &text) { return {code, QStringLiteral("recovery"), text.left(256)}; }
 [[noreturn]] void fail(const QString &text) { throw error(ErrorCode::FileIO, text); }
+void checkCancellation(const density::Cancel &cancel)
+{
+    if (cancel && cancel()) throw error(ErrorCode::Cancelled, QStringLiteral("Recovery cancelled"));
+}
 QString markerName(QUuid session)
 { return QStringLiteral("Global\\CADContour2D-Recovery-") + session.toString(QUuid::WithoutBraces); }
 QByteArray hash(const QByteArray &bytes) { return QCryptographicHash::hash(bytes, QCryptographicHash::Sha256); }
@@ -80,13 +87,13 @@ QString pathText(const QByteArray &bytes)
 }
 std::shared_ptr<const RecoveryRecord> decode(const QByteArray &bytes, QUuid expected, RecoveryLimits limits)
 {
-    const auto parts = bytes.split('\n');
-    const bool legacy = parts[0] == "PC2D-RECOVERY 1";
-    if (!legacy && parts[0] != "PC2D-RECOVERY 2")
+    const bool legacy = bytes.startsWith("PC2D-RECOVERY 1\n");
+    if (!legacy && !bytes.startsWith("PC2D-RECOVERY 2\n"))
         throw error(ErrorCode::UnsupportedVersion, QStringLiteral("Unsupported recovery format/version"));
     const auto checksumLine = legacy ? 9 : 10;
-    if (parts.size() != checksumLine + 2 || !parts.back().isEmpty())
+    if (bytes.count('\n') != checksumLine + 1 || !bytes.endsWith('\n'))
         throw error(ErrorCode::InvalidValue, QStringLiteral("Incomplete recovery envelope"));
+    const auto parts = bytes.split('\n');
     if (parts[1] != expected.toString(QUuid::WithoutBraces).toLatin1()
         || expected.isNull() || parts[checksumLine].size() != 64
         || hash(bytes.left(bytes.size() - 65)).toHex() != parts[checksumLine])
@@ -134,23 +141,52 @@ std::shared_ptr<const RecoveryRecord> decode(const QByteArray &bytes, QUuid expe
     r->digest = hash(bytes);
     return r;
 }
-std::shared_ptr<const RecoveryRecord> readRecord(const QString &root, QUuid id, RecoveryLimits limits,
-    std::uint64_t *remainingBytes = nullptr)
+QByteArray readRecoveryMetadata(QFile &file, std::uint64_t maxBytes, std::uint64_t *remainingBytes,
+    const density::Cancel &cancel)
 {
-    if (remainingBytes) limits.maxRecordBytes = (std::min)(limits.maxRecordBytes, *remainingBytes);
+    checkCancellation(cancel);
+    const auto size = file.size();
+    if (size < 0) fail(QStringLiteral("Cannot determine recovery metadata size"));
+    if (std::uint64_t(size) > maxBytes || size > (std::numeric_limits<qsizetype>::max)() - 1) {
+        auto exceeded = error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery metadata exceeds per-file budget"));
+        exceeded.admissionBudgetExceeded = true;
+        throw exceeded;
+    }
+    if (remainingBytes && std::uint64_t(size) > *remainingBytes)
+        throw error(ErrorCode::BudgetExceeded, QStringLiteral("Recovery metadata exceeds remaining aggregate byte budget"));
+    QByteArray bytes(static_cast<qsizetype>(size), Qt::Uninitialized);
+    qint64 offset = 0;
+    while (offset < size) {
+        checkCancellation(cancel);
+        const auto count = file.read(bytes.data() + offset, (std::min)(size - offset, qint64(16384)));
+        if (count <= 0) fail(QStringLiteral("Incomplete recovery metadata read"));
+        if (remainingBytes) *remainingBytes -= std::uint64_t(count);
+        offset += count;
+    }
+    if (file.size() != size || !file.atEnd()) fail(QStringLiteral("Recovery metadata changed while reading"));
+    checkCancellation(cancel);
+    return bytes;
+}
+
+std::shared_ptr<const RecoveryRecord> readRecord(const QString &root, QUuid id, RecoveryLimits limits,
+    std::uint64_t *remainingBytes = nullptr, bool catalog = true, const density::Cancel &cancel = {})
+{
+    checkCancellation(cancel);
     auto path = resolveDatasetPath(root, recoveryFileName(id));
     if (!path) throw path.error();
     if (!path.value().exists) fail(QStringLiteral("Recovery record is missing"));
     QFile file(path.value().absolutePath);
-    if (!file.open(QIODevice::ReadOnly)) fail(file.errorString());
-    if (!limits.maxRecordBytes || limits.maxRecordBytes >= std::uint64_t(std::numeric_limits<qint64>::max())
-        || file.size() < 0 || std::uint64_t(file.size()) > limits.maxRecordBytes)
-        throw error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery record exceeds admission budget"));
-    const auto bytes = file.read(qint64(limits.maxRecordBytes) + 1);
-    if (remainingBytes) *remainingBytes -= (std::min)(*remainingBytes, std::uint64_t(bytes.size()));
-    if (file.error() != QFileDevice::NoError || !file.atEnd()) fail(file.errorString());
-    if (std::uint64_t(bytes.size()) > limits.maxRecordBytes)
-        throw error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery record grew beyond budget"));
+    if (!file.open(QIODevice::ReadOnly | QIODevice::Unbuffered)) {
+        if (catalog && file.error() == QFileDevice::ResourceError)
+            throw error(ErrorCode::ResourceExhausted, file.errorString());
+        fail(file.errorString());
+    }
+    const auto bytes = readRecoveryMetadata(file, limits.maxRecordBytes, remainingBytes, cancel);
+    if (catalog && bytes.startsWith("PC2D-RECOVERY 3\n")) {
+        auto decoded = decodeRecoveryV3(bytes, id, limits, cancel);
+        if (!decoded) throw decoded.error();
+        return std::move(decoded.value());
+    }
     return decode(bytes, id, limits);
 }
 std::shared_ptr<const SavedProject> explicitNow(const RecoveryRecord &record, RecoveryLimits limits,
@@ -185,10 +221,141 @@ RecoveryRelation relation(const RecoveryRecord &r, const std::shared_ptr<const S
     if (equal(*r.state, *now)) return RecoveryRelation::MatchesExplicit;
     return r.baseline->manifestDigest == now->manifestDigest ? RecoveryRelation::Modified : RecoveryRelation::Conflict;
 }
+
+std::shared_ptr<const RecoveryRecord> catalogRecord(std::shared_ptr<const RecoveryRecord> record)
+{
+    if (record->catalogState) return record;
+    auto converted = std::make_shared<RecoveryRecord>(*record);
+    const auto &legacy = *record->state;
+    RecoveryStateV3 state;
+    state.snapshot = legacy.snapshot;
+    state.bindings.push_back({legacy.snapshot.pointCacheId, directory(legacy),
+        QString::fromStdWString(legacy.content.location->relativeCachePath.generic_wstring())});
+    if (record->baseline) {
+        const auto &baseline = *record->baseline;
+        state.baseline = RecoveryBaseline{baseline.snapshot, baseline.manifestPath, baseline.manifestDigest};
+    }
+    converted->state.reset();
+    converted->baseline.reset();
+    converted->catalogState = std::make_shared<const RecoveryStateV3>(std::move(state));
+    return converted;
+}
+
+bool abortMetadataRead(const Error &e)
+{
+    return e.code == ErrorCode::ResourceExhausted || e.code == ErrorCode::BudgetExceeded
+        || e.code == ErrorCode::Cancelled;
+}
+
+std::shared_ptr<const RecoveryBaseline> catalogExplicitNow(const RecoveryRecord &record, RecoveryLimits limits,
+    std::uint64_t &remainingBytes, const density::Cancel &cancel)
+{
+    const auto &state = *record.catalogState;
+    // Neither an unchanged nor a later explicit save can supply a baseline after conflict.
+    if (record.requiresSaveAs || !state.baseline) return {};
+    try {
+        checkCancellation(cancel);
+        const QFileInfo path(state.baseline->manifestPath);
+        const auto root = path.absolutePath();
+        const auto leaf = path.fileName();
+        if (!validateRecoveryAbsolutePath(state.baseline->manifestPath)
+            || path.suffix().compare(u"pc2dproj", Qt::CaseInsensitive) != 0) return {};
+        auto canonical = detail::canonicalDirectory(root);
+        if (!canonical) throw canonical.error();
+        if (canonical.value().compare(root, Qt::CaseInsensitive) != 0) return {};
+        const auto resolved = resolveDatasetPathAtCanonicalRoot(root, leaf);
+        if (!resolved) throw resolved.error();
+        if (!resolved.value().exists) return {};
+        auto opened = detail::openLeasedFile(resolved.value().absolutePath);
+        if (!opened) throw opened.error();
+        auto &file = *opened.value();
+        const auto handle = reinterpret_cast<HANDLE>(_get_osfhandle(file.handle()));
+        QString exactPath;
+        const auto identity = detail::verifyBinding(handle, root, leaf, resolved.value().absolutePath, &exactPath);
+        if (!identity) throw identity.error();
+        const auto bytes = readRecoveryMetadata(file, limits.manifest.maxBytes, &remainingBytes, cancel);
+        auto snapshot = decodeRecoverySnapshot(bytes, limits.manifest);
+        if (!snapshot) throw snapshot.error();
+        const auto after = detail::verifyBinding(handle, root, leaf, resolved.value().absolutePath);
+        if (!after) throw after.error();
+        if (after.value() != identity.value()) return {};
+        checkCancellation(cancel);
+        return std::make_shared<const RecoveryBaseline>(RecoveryBaseline{
+            std::move(snapshot.value()), std::move(exactPath), hash(bytes)});
+    } catch (const Error &e) {
+        if (abortMetadataRead(e)) throw;
+        return {}; // explicit path, codec or file errors produce a conservative Conflict
+    }
+}
+
+RecoveryRelation catalogRelation(const RecoveryRecord &record, const std::shared_ptr<const RecoveryBaseline> &now)
+{
+    const auto &state = *record.catalogState;
+    if (record.requiresSaveAs) return RecoveryRelation::Conflict;
+    if (!state.baseline) return RecoveryRelation::Unsaved;
+    if (!now) return RecoveryRelation::Conflict;
+    if (matchesRecoveryContent(state.snapshot, now->snapshot)) return RecoveryRelation::MatchesExplicit;
+    return state.baseline->manifestDigest == now->manifestDigest ? RecoveryRelation::Modified : RecoveryRelation::Conflict;
+}
+
+QUuid uuid(const DensityMapId &id)
+{
+    return QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), id.bytes.size()));
+}
+
+Result<LoadedProjectV2> prepareCatalogProject(const RecoveryStateV3 &state, OpenV2Limits limits,
+    const density::Cancel &cancel)
+{
+    ProjectSnapshotV2 snapshot;
+    if (const auto *v2 = std::get_if<ProjectSnapshotV2>(&state.snapshot)) snapshot = *v2;
+    else snapshot.project = std::get<ProjectSnapshot>(state.snapshot);
+    DatasetLocationV2 pointCache;
+    QHash<QUuid, DatasetLocationV2> density;
+    density.reserve(static_cast<qsizetype>(snapshot.densityMaps.size()));
+    for (const auto &binding : state.bindings) {
+        checkCancellation(cancel);
+        if (const auto *id = std::get_if<DensityMapId>(&binding.id))
+            density.insert(uuid(*id), {binding.root, binding.relativePath});
+        else pointCache = {binding.root, binding.relativePath};
+    }
+    std::vector<DatasetLocationV2> maps;
+    maps.reserve(snapshot.densityMaps.size());
+    for (const auto &map : snapshot.densityMaps) maps.push_back(density.value(uuid(map.id)));
+    return prepareProjectV2(std::move(snapshot), pointCache, maps, limits, cancel);
+}
 Error memoryError() { return error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery allocation failed")); }
 } // namespace
 
 QString recoveryFileName(QUuid id) { return id.toString(QUuid::WithoutBraces) + QStringLiteral(".pc2drecovery"); }
+
+Result<RecoveryStateV3> captureCatalogRecovery(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    bool retainV2, ManifestLimits limits, std::optional<RecoveryBaseline> baseline)
+try {
+    RecoveryStateV3 capture;
+    if (retainV2 || !state.densityMaps().empty()) {
+        auto snapshot = captureSnapshotV2(state, storageId, snapshotId, limits);
+        if (!snapshot) return snapshot.error();
+        capture.snapshot = std::move(snapshot.value());
+    } else {
+        auto snapshot = captureSnapshot(state, storageId, snapshotId);
+        if (!snapshot) return snapshot.error();
+        capture.snapshot = std::move(snapshot.value());
+    }
+    const auto &dataset = *state.dataset();
+    if (!dataset.location) return error(ErrorCode::InvalidReference, QStringLiteral("Missing working cache location"));
+    capture.bindings.reserve(state.densityMaps().size() + 1);
+    const auto &location = *dataset.location;
+    capture.bindings.push_back({dataset.cacheId, QString::fromStdWString(location.storageDirectory.generic_wstring()),
+        QString::fromStdWString(location.relativeCachePath.generic_wstring())});
+    for (const auto &entry : state.densityMaps()) {
+        const auto &map = *entry.description; // captureSnapshotV2 validated the description and fingerprint
+        capture.bindings.push_back({map.id, QString::fromStdWString(map.path.parent_path().generic_wstring()),
+            QString::fromStdWString(map.path.filename().generic_wstring())});
+    }
+    capture.baseline = std::move(baseline);
+    return capture;
+} catch (const std::bad_alloc &) { return memoryError(); }
+
 RecoveryLease::~RecoveryLease() { if (handle_) CloseHandle(handle_); }
 Result<std::shared_ptr<const RecoveryLease>> RecoveryLease::acquire(QUuid session)
 {
@@ -241,8 +408,10 @@ Result<std::unique_ptr<RecoveryTransaction>> RecoveryTransaction::prepareImpl(QS
 {
     try {
         auto p = std::make_unique<Impl>(); p->root = std::move(root); p->limits = limits; p->hooks = std::move(hooks);
+        const bool catalog = bool(record.catalogState);
         auto check = [&] { if (cancelled && cancelled())
-            throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery cancelled before publication")); };
+            throw error(catalog ? ErrorCode::Cancelled : ErrorCode::InvalidValue,
+                QStringLiteral("Recovery cancelled before publication")); };
         p->step(RecoveryPhase::Target); check();
         if (!absolutePath(p->root) || !QDir().mkpath(p->root)) fail(QStringLiteral("Cannot create recovery directory"));
         p->root = QFileInfo(p->root).canonicalFilePath();
@@ -250,17 +419,38 @@ Result<std::unique_ptr<RecoveryTransaction>> RecoveryTransaction::prepareImpl(QS
             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
         if (p->directory == INVALID_HANDLE_VALUE) fail(QStringLiteral("Cannot retain recovery directory"));
         const auto name = recoveryFileName(record.sessionId);
-        auto path = resolveDatasetPath(p->root, name);
         auto lockPath = resolveDatasetPath(p->root, name + QStringLiteral(".lock"));
-        if (!path) throw path.error();
         if (!lockPath) throw lockPath.error();
         p->lock = std::make_unique<QLockFile>(lockPath.value().absolutePath);
         p->lock->setStaleLockTime(0);
+        p->step(RecoveryPhase::BeforeLock); check();
         if (!p->lock->tryLock(0)) fail(QStringLiteral("Recovery record is locked"));
+        auto path = resolveDatasetPath(p->root, name);
+        if (!path) throw path.error();
         if (record.digest.isEmpty()) {
             if (path.value().exists) throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery destination already exists"));
-        } else if (readRecord(p->root, record.sessionId, limits)->digest != record.digest)
-            throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery record changed since discovery"));
+        } else {
+            const auto prior = readRecord(p->root, record.sessionId, limits, nullptr, true,
+                catalog ? cancelled : density::Cancel{});
+            if (prior->digest != record.digest)
+                throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery record changed since discovery"));
+            if (prior->catalogState && !record.catalogState)
+                throw error(ErrorCode::UnsupportedVersion, QStringLiteral("Cannot replace catalog recovery with a legacy record"));
+            if (catalog && prior->requiresSaveAs) {
+                const auto existing = catalogRecord(prior);
+                const auto &previous = *existing->catalogState->baseline;
+                const auto &provenance = record.catalogState->baseline;
+                if (!record.requiresSaveAs || !provenance || provenance->manifestPath != previous.manifestPath
+                    || provenance->manifestDigest != previous.manifestDigest)
+                    throw error(ErrorCode::InconsistentState, QStringLiteral("Recovery conflict requires an explicit Save As receipt"));
+                const auto oldSnapshot = encodeRecoverySnapshot(previous.snapshot, limits.manifest);
+                if (!oldSnapshot) throw oldSnapshot.error();
+                const auto newSnapshot = encodeRecoverySnapshot(provenance->snapshot, limits.manifest);
+                if (!newSnapshot) throw newSnapshot.error();
+                if (oldSnapshot.value() != newSnapshot.value())
+                    throw error(ErrorCode::InconsistentState, QStringLiteral("Recovery conflict baseline snapshot changed"));
+            }
+        }
         if (lease && lease->sessionId() != record.sessionId)
             throw error(ErrorCode::InvalidValue, QStringLiteral("Mismatched recovery owner"));
         if (!lease) {
@@ -269,7 +459,15 @@ Result<std::unique_ptr<RecoveryTransaction>> RecoveryTransaction::prepareImpl(QS
             lease = std::move(acquired.value());
         }
         p->owner = std::move(lease);
-        auto bytes = encode(record, limits);
+        QByteArray bytes;
+        if (record.catalogState) {
+            auto encoded = encodeRecoveryV3(record, limits, cancelled);
+            if (!encoded) throw encoded.error();
+            bytes = std::move(encoded.value());
+            record.catalogState = std::make_shared<const RecoveryStateV3>(*record.catalogState);
+        } else {
+            bytes = encode(record, limits);
+        }
         record.digest = hash(bytes);
         p->record = std::make_shared<const RecoveryRecord>(std::move(record));
         p->step(RecoveryPhase::Open); check();
@@ -303,14 +501,16 @@ RecoveryReceipt RecoveryTransaction::commit() noexcept
     return receipt;
 }
 
-Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, RecoveryLimits limits,
-    cache::CacheReader::CancelCheck cancel, void *context)
+namespace {
+Result<std::vector<RecoveryCandidate>> discover(const QString &root, RecoveryLimits limits, bool catalog,
+    const density::Cancel &cancel)
 {
     try {
         if (!limits.maxRecords || !limits.maxDiscoveryBytes || !absolutePath(root))
             return error(ErrorCode::InvalidReference, QStringLiteral("Invalid recovery discovery root/budget"));
-        auto checkpoint = [&] { if (cancel && cancel(context))
-            throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery discovery cancelled")); };
+        auto checkpoint = [&] { if (cancel && cancel())
+            throw error(catalog ? ErrorCode::Cancelled : ErrorCode::InvalidValue,
+                QStringLiteral("Recovery discovery cancelled")); };
         checkpoint();
         std::vector<RecoveryCandidate> found;
         const auto attributes = GetFileAttributesW(QDir::toNativeSeparators(root).toStdWString().c_str());
@@ -334,22 +534,34 @@ Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, Rec
             checkpoint();
             if (found.size() >= limits.maxRecords) return error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery discovery record budget exhausted"));
             const auto recordBytes = (std::uint64_t(data.nFileSizeHigh) << 32) | data.nFileSizeLow;
-            if (recordBytes > remainingBytes) return error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery discovery byte budget exhausted"));
+            if (!catalog && recordBytes > remainingBytes)
+                return error(ErrorCode::ResourceExhausted, QStringLiteral("Recovery discovery byte budget exhausted"));
             const auto name = QString::fromWCharArray(data.cFileName);
             RecoveryCandidate c; c.sessionId = QUuid(QFileInfo(name).completeBaseName());
             try {
                 if (c.sessionId.isNull() || name != recoveryFileName(c.sessionId))
                     throw error(ErrorCode::InvalidReference, QStringLiteral("Invalid recovery filename"));
-                c.record = readRecord(root, c.sessionId, limits, &remainingBytes);
+                c.record = readRecord(root, c.sessionId, limits, &remainingBytes, catalog,
+                    catalog ? cancel : density::Cancel{});
                 auto active = RecoveryLease::active(c.sessionId);
                 if (!active) throw active.error();
                 c.session = active.value() ? RecoverySessionState::Active
                     : c.record->disposition == RecoveryDisposition::Closed ? RecoverySessionState::Closed
                     : c.record->disposition == RecoveryDisposition::Rejected ? RecoverySessionState::Rejected
                                                                           : RecoverySessionState::Interrupted;
-                checkpoint();
-                c.relation = relation(*c.record, explicitNow(*c.record, limits, &remainingBytes));
-            } catch (const Error &e) { c.error = e; c.session = RecoverySessionState::Invalid; }
+                if (catalog) {
+                    c.record = catalogRecord(std::move(c.record));
+                    const auto now = catalogExplicitNow(*c.record, limits, remainingBytes, cancel);
+                    c.relation = catalogRelation(*c.record, now);
+                } else {
+                    checkpoint();
+                    c.relation = relation(*c.record, explicitNow(*c.record, limits, &remainingBytes));
+                }
+            } catch (const Error &e) {
+                if (catalog && abortMetadataRead(e) && !e.admissionBudgetExceeded) throw;
+                c.error = e;
+                c.session = RecoverySessionState::Invalid;
+            }
             found.push_back(std::move(c));
             if (!FindNextFileW(search.value, &data)) {
                 const auto code = GetLastError();
@@ -357,17 +569,32 @@ Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, Rec
                 break;
             }
         }
+        checkpoint();
         return found;
     } catch (const Error &e) { return e; }
     catch (const std::bad_alloc &) { return memoryError(); }
 }
+} // namespace
+
+Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, RecoveryLimits limits,
+    cache::CacheReader::CancelCheck cancel, void *context)
+{
+    return discover(root, limits, false, [cancel, context] { return cancel && cancel(context); });
+}
+
+Result<std::vector<RecoveryCandidate>> discoverCatalogRecovery(const QString &root, RecoveryLimits limits,
+    const density::Cancel &cancel)
+{
+    return discover(root, limits, true, cancel);
+}
+
 Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCandidate &candidate,
     RecoveryLimits limits, cache::ResourceLimits readerLimits, cache::CacheReader::CancelCheck cancel, void *context)
 {
     try {
         auto lease = RecoveryLease::acquire(candidate.sessionId);
         if (!lease) return lease.error();
-        auto r = readRecord(root, candidate.sessionId, limits);
+        auto r = readRecord(root, candidate.sessionId, limits, nullptr, false);
         if (!candidate.record || r->digest != candidate.record->digest || r->disposition == RecoveryDisposition::Rejected)
             return error(ErrorCode::InvalidValue, QStringLiteral("Stale or rejected recovery candidate"));
         auto now = explicitNow(*r, limits);
@@ -404,9 +631,52 @@ Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCand
     } catch (const Error &e) { return e; }
     catch (const std::bad_alloc &) { return memoryError(); }
 }
+
+Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
+    RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel)
+{
+    try {
+        checkCancellation(cancel);
+        if (openLimits.pointCache.maxOpenFiles < 2 || !openLimits.pointCache.memoryBytes)
+            return error(ErrorCode::BudgetExceeded, QStringLiteral("Catalog recovery requires a reader budget and two file handles"));
+        auto lease = RecoveryLease::acquire(candidate.sessionId);
+        if (!lease) return lease.error();
+        auto remainingBytes = limits.maxDiscoveryBytes;
+        auto record = readRecord(root, candidate.sessionId, limits, &remainingBytes, true, cancel);
+        if (!candidate.record || record->digest != candidate.record->digest
+            || record->disposition == RecoveryDisposition::Rejected)
+            return error(ErrorCode::InvalidValue, QStringLiteral("Stale or rejected recovery candidate"));
+
+        record = catalogRecord(std::move(record));
+        auto now = catalogExplicitNow(*record, limits, remainingBytes, cancel);
+        const auto kind = catalogRelation(*record, now);
+        const bool conflict = kind == RecoveryRelation::Conflict;
+        auto loaded = prepareCatalogProject(*record->catalogState, openLimits, cancel);
+        if (!loaded) return loaded.error();
+        checkCancellation(cancel);
+        bool cleanupWarning = false;
+        if (record->disposition == RecoveryDisposition::Closed || (conflict && !record->requiresSaveAs)) {
+            auto reopened = *record;
+            reopened.disposition = RecoveryDisposition::Open;
+            reopened.requiresSaveAs = conflict;
+            auto transaction = RecoveryTransaction::prepare(root, std::move(reopened), lease.value(), limits, cancel);
+            if (!transaction) return transaction.error();
+            const auto receipt = transaction.value()->commit();
+            if (!receipt.published) return *receipt.error;
+            cleanupWarning = receipt.cleanupWarning;
+            record = transaction.value()->prepared();
+        }
+        if (kind != RecoveryRelation::MatchesExplicit && kind != RecoveryRelation::Modified) now.reset();
+        return RestoredCatalogRecovery{std::move(loaded.value()), std::move(now), std::move(record),
+            std::move(lease.value()), conflict, cleanupWarning};
+    } catch (const Error &e) { return e; }
+    catch (const std::bad_alloc &) { return memoryError(); }
+}
+
 Status rejectRecovery(const QString &root, const RecoveryCandidate &candidate, RecoveryLimits limits)
 {
-    if (!candidate.record) return error(ErrorCode::InvalidValue, QStringLiteral("Invalid recovery candidate"));
+    if (!candidate.record || candidate.record->sessionId != candidate.sessionId)
+        return error(ErrorCode::InvalidValue, QStringLiteral("Invalid recovery candidate"));
     auto record = *candidate.record; record.disposition = RecoveryDisposition::Rejected;
     auto transaction = RecoveryTransaction::prepare(root, std::move(record), {}, limits);
     if (!transaction) return transaction.error();

@@ -281,6 +281,13 @@ open_tests --parallel 4`, `ctest --preset <preset> -R "^Persistence[.]SaveV2[.]"
 и повтор Save. Проверки R2 покрывают искажение байтов временного manifest,
 отмену между блоками чтения, повтор Save и точную границу рабочего буфера.
 
+Для headless Recovery каталога (06.5-T4) в `windows-debug` и `windows-release`
+проверены `cmake --build --preset <preset> --target cadcontour_persistence
+persistence_tests recovery_tests --parallel 4` и `ctest --preset <preset>
+-R "^(Persistence[.]RecoveryV3|RecoveryApplication)[.]" --no-tests=error
+--output-on-failure`. В каждом пресете прошли 15 новых и 68 legacy-проверок,
+включая аварийное завершение до и после публикации.
+
 Текущая проверка GUI 05.5A использует `cmake --build --preset <preset> --target all
 all_qmllint --parallel 4`, `ctest --preset <preset> -R FileGui --output-on-failure`
 и полный `ctest --preset <preset> -L production --output-on-failure` для
@@ -646,6 +653,15 @@ R2 сверяет длину и байты временного manifest чер�
 отдельных прогонов C:/F:.
 [Контракт Save v2](docs/project-manifest-v2-format.md#подготовка-save-v2) ·
 [Release-замеры Save](docs/reports/task-06/density-build-benchmark.md#save--save-as-v2-в-065-t3).
+
+**06.5-T4 — headless Autosave и Recovery каталога.** Envelope 3 сохраняет
+порядок карт, рабочий ID и отдельные физические привязки C1 и каждой D.
+Discovery читает метаданные, а Restore проверяет доступность каждого dataset
+по его рабочей привязке. При конфликте сохраняется требование Save As.
+В Debug и Release прошли сборка, QML-lint, `cache_reader_integration` и по
+1026 различных production-сценариев с учётом отдельных прогонов C:/F:.
+Штатный C++ workflow подключается в 06.5-T5.
+[Формат, сравнение и бюджеты](docs/project-recovery-v3-format.md).
 
 Ниже — исторические итоги экспериментов и принятых задач.
 

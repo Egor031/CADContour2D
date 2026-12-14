@@ -513,7 +513,11 @@ Structured error различает снимок, отмену, ресурс, п
   [Save/Save As v2](project-manifest-v2-format.md#подготовка-save-v2) переносит
   недостающие immutable datasets, проверяет их содержимое, согласует точный набор
   пропусков и публикует manifest по worker-протоколу permission/receipt.
-  Рабочие Save/Open/Autosave/Recovery используют v1 до подключения в 06.5-T5.
+- **Реализовано в 06.5-T4:** [headless Autosave/Recovery](project-recovery-v3-format.md)
+  сохраняют каталог, выбор и физические привязки в envelope 3. Discovery
+  сверяет логическое содержимое и точный digest явного сохранения.
+  Restore независимо проверяет доступность C1 и каждой D и сохраняет sticky Save As
+  при конфликте. Штатный C++ workflow переключается на новые пути в 06.5-T5.
 - **Завершение:** round-trip всех версий и active choice без rasterization;
   атомарная публикация и failure/cancel сохраняют прежний save, поздние правки
   и recovery. Missing Point Cache не блокирует готовые карты, ROI и обычный Save

@@ -62,6 +62,23 @@ Status validateDatasetPath(const QString &path)
     return std::monostate{};
 }
 
+Status validateDatasetRoot(const QString &root)
+{
+    if (root.size() < 3 || root.size() > 32767 || QDir::cleanPath(root) != root)
+        return invalid(QStringLiteral("Expected an absolute canonical dataset root"));
+    if (root.startsWith(u"//")) {
+        const auto share = root.indexOf(u'/', 2);
+        if (share <= 2 || share == root.size() - 1)
+            return invalid(QStringLiteral("Expected both server and share in the dataset root"));
+        return validateDatasetPath(root.sliced(2));
+    }
+    const auto drive = root[0].unicode();
+    if (!((drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z'))
+        || root[1] != u':' || root[2] != u'/')
+        return invalid(QStringLiteral("Expected an absolute drive or UNC dataset root"));
+    return root.size() == 3 ? Status(std::monostate{}) : validateDatasetPath(root.sliced(3));
+}
+
 namespace {
 Result<ResolvedDatasetPath> inspectDescendants(QString current, const QString &relative, bool extended)
 {

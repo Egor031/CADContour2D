@@ -1,6 +1,8 @@
 #pragma once
 
 #include "project_open.h"
+#include "project_open_v2.h"
+#include "recovery_record_v3.h"
 
 #include <functional>
 
@@ -38,6 +40,7 @@ struct RecoveryRecord {
     std::shared_ptr<const SavedProject> baseline;
     QByteArray digest;
     bool requiresSaveAs = false; // established conflict; baseline is provenance, not a saved state
+    std::shared_ptr<const RecoveryStateV3> catalogState;
 };
 struct RecoveryCandidate {
     QUuid sessionId;
@@ -53,6 +56,19 @@ struct RestoredRecovery {
     std::shared_ptr<const RecoveryLease> lease;
     bool conflict = false;
 };
+struct RestoredCatalogRecovery {
+    LoadedProjectV2 project; // effective catalog and per-dataset availability
+    std::shared_ptr<const RecoveryBaseline> baseline; // current explicit metadata, only if usable
+    std::shared_ptr<const RecoveryRecord> source; // retains the exact state schema and original provenance
+    std::shared_ptr<const RecoveryLease> lease;
+    bool conflict = false;
+    bool cleanupWarning = false;
+};
+
+// Metadata-only capture of accepted state and immutable working references.
+// Retain the selected v2 schema even when the catalog is empty.
+Result<RecoveryStateV3> captureCatalogRecovery(const ProjectState &state, QUuid storageId, QUuid snapshotId,
+    bool retainV2, ManifestLimits limits, std::optional<RecoveryBaseline> baseline = {});
 
 // All functions below perform bounded metadata I/O and belong on the managed worker.
 // Discovery never claims, accepts, rejects, removes or probes datasets.
@@ -61,12 +77,16 @@ Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, Rec
 Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCandidate &candidate,
     RecoveryLimits limits, cache::ResourceLimits readerLimits,
     cache::CacheReader::CancelCheck cancel = nullptr, void *context = nullptr);
+Result<std::vector<RecoveryCandidate>> discoverCatalogRecovery(const QString &root, RecoveryLimits limits = {},
+    const density::Cancel &cancel = {});
+Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
+    RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel = {});
 Status rejectRecovery(const QString &root, const RecoveryCandidate &candidate, RecoveryLimits limits = {});
 Status closeRecovery(const QString &root, QUuid session, RecoveryLimits limits = {},
     std::shared_ptr<const RecoveryLease> lease = {}, bool discardConfirmed = false);
 QString recoveryFileName(QUuid session);
 
-enum class RecoveryPhase { Target, Open, Write, Flush, BeforeCommit, Published, Cleanup };
+enum class RecoveryPhase { Target, BeforeLock, Open, Write, Flush, BeforeCommit, Published, Cleanup };
 struct RecoveryReceipt {
     bool published = false;
     bool cleanupWarning = false;

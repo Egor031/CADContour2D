@@ -7,6 +7,8 @@ namespace cadcontour::persistence {
 QString pointCacheRelativePath(QUuid storageId, const cache::CacheId &cacheId);
 QString densityRelativePath(QUuid storageId, DensityMapId id);
 Status validateDatasetPath(const QString &relativePath);
+// Lexical only; accepts normalized absolute drive paths and UNC shares.
+Status validateDatasetRoot(const QString &root);
 
 struct ResolvedDatasetPath {
     QString absolutePath;

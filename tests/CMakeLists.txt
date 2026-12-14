@@ -45,7 +45,7 @@ add_dependencies(save_tests save_crash_probe)
 gtest_discover_tests(save_tests DISCOVERY_MODE PRE_TEST TEST_PREFIX SaveApplication.
     PROPERTIES LABELS production TIMEOUT 90)
 
-add_executable(persistence_tests persistence_tests.cpp project_open_v2_tests.cpp save_transaction_v2_tests.cpp)
+add_executable(persistence_tests persistence_tests.cpp project_open_v2_tests.cpp save_transaction_v2_tests.cpp recovery_v3_tests.cpp)
 set_target_properties(persistence_tests PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(persistence_tests PRIVATE cadcontour_persistence cadcontour_io GTest::gtest_main)
 target_compile_options(persistence_tests PRIVATE /W4 /permissive- /fp:precise /utf-8)
@@ -53,9 +53,14 @@ add_executable(save_v2_crash_probe save_v2_crash_probe.cpp)
 set_target_properties(save_v2_crash_probe PROPERTIES AUTOMOC OFF AUTOUIC OFF)
 target_link_libraries(save_v2_crash_probe PRIVATE cadcontour_persistence)
 target_compile_options(save_v2_crash_probe PRIVATE /W4 /permissive- /fp:precise /utf-8)
+add_executable(recovery_v3_crash_probe recovery_v3_crash_probe.cpp)
+set_target_properties(recovery_v3_crash_probe PROPERTIES AUTOMOC OFF AUTOUIC OFF)
+target_link_libraries(recovery_v3_crash_probe PRIVATE cadcontour_persistence)
+target_compile_options(recovery_v3_crash_probe PRIVATE /W4 /permissive- /fp:precise /utf-8)
 target_compile_definitions(persistence_tests PRIVATE OPEN_V2_TEST_WORKSPACE="${CMAKE_BINARY_DIR}"
-    SAVE_V2_CRASH_PROBE_EXE="$<TARGET_FILE:save_v2_crash_probe>")
-add_dependencies(persistence_tests save_v2_crash_probe)
+    SAVE_V2_CRASH_PROBE_EXE="$<TARGET_FILE:save_v2_crash_probe>"
+    RECOVERY_V3_CRASH_PROBE_EXE="$<TARGET_FILE:recovery_v3_crash_probe>")
+add_dependencies(persistence_tests save_v2_crash_probe recovery_v3_crash_probe)
 foreach(manifest_test_target IN ITEMS persistence_tests open_tests recovery_tests)
     target_compile_definitions(${manifest_test_target} PRIVATE
         MANIFEST_TEST_FIXTURES="${CMAKE_CURRENT_SOURCE_DIR}/fixtures/persistence")

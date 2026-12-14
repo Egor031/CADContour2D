@@ -161,12 +161,13 @@ Result<std::shared_ptr<const SavedProject>> bindProjectSnapshot(ProjectSnapshot 
     return std::shared_ptr<const SavedProject>(std::move(saved));
 }
 
-ImportedDataset detail::bindPointCache(const ProjectSnapshot &s, const QString &root)
+ImportedDataset detail::bindPointCache(const ProjectSnapshot &s, const QString &root, const QString &physicalRelativePath)
 {
     const auto &d = s.datasets.at(0);
+    const auto &relative = physicalRelativePath.isEmpty() ? d.relativePath : physicalRelativePath;
     return ImportedDataset{d.metadata.id,
         std::make_shared<const DatasetLocation>(DatasetLocation{
-            s.storageId.toString(QUuid::WithoutBraces).toStdString(), root.toStdWString(), d.relativePath.toStdWString()}),
+            s.storageId.toString(QUuid::WithoutBraces).toStdString(), root.toStdWString(), relative.toStdWString()}),
         s.source.path.toStdWString(), s.source.bytes, s.source.lines, d.metadata.pointCount,
         {d.metadata.bounds.minX, d.metadata.bounds.minY}, {d.metadata.bounds.maxX, d.metadata.bounds.maxY}, d.metadata.hasNonZeroZ};
 }
