@@ -532,6 +532,8 @@ TEST_F(DensityControllerSelection, OpeningSameProjectIdReplacesSessionAndInvalid
     const auto retained = controller.activeDensityMap();
     const auto oldId = controller.project()->projectId();
     const auto oldSession = controller.project()->runtimeIdentity();
+    *OperationTestAccess::densityRoughState(controller, a->id) = {};
+    *OperationTestAccess::densityRoughState(controller, b->id) = {};
     ASSERT_EQ(controller.saveProject({manifest}).outcome, CommandOutcome::Applied);
     ASSERT_TRUE(finish(controller));
     ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
@@ -547,8 +549,12 @@ TEST_F(DensityControllerSelection, OpeningSameProjectIdReplacesSessionAndInvalid
     ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
     EXPECT_EQ(controller.project()->projectId(), oldId);
     EXPECT_NE(controller.project()->runtimeIdentity(), oldSession);
-    EXPECT_TRUE(controller.densityMaps().empty());
-    expectSelection({}, 1, 0, 0);
+    ASSERT_EQ(controller.densityMaps().size(), 2u);
+    EXPECT_EQ(controller.activeDensityMapId(), a->id);
+    EXPECT_EQ(controller.densityMaps()[1].description->id, b->id);
+    EXPECT_FALSE(controller.canUndo());
+    EXPECT_FALSE(controller.canRedo());
+    EXPECT_DOUBLE_EQ(controller.project()->cell(), 1);
     EXPECT_FALSE(Access::preciseStarted(controller));
     expectStale(controller.answerPreciseReset(*pending.confirmation, true));
     ASSERT_EQ(retained, a);

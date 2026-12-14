@@ -75,4 +75,8 @@ Result<LoadedProjectV2> prepareProjectV2(ProjectSnapshotV2 snapshot, const Datas
 Result<LoadedProjectV2> loadProjectV2(const QString &manifestPath, OpenV2Limits limits,
     const density::Cancel &cancel = {});
 
+using VersionedLoadedProject = std::variant<LoadedProject, LoadedProjectV2>;
+Result<VersionedLoadedProject> loadVersionedProject(const QString &manifestPath, OpenV2Limits limits,
+    const density::Cancel &cancel = {});
+
 } // namespace cadcontour::persistence

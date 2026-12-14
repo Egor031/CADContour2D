@@ -1,6 +1,7 @@
 #pragma once
 
 #include "application/project_controller.h"
+#include "persistence/save_transaction_v2_test_access.h"
 
 namespace cadcontour::persistence {
 class SaveTransactionTestAccess {
@@ -28,6 +29,12 @@ public:
             (auto input, auto callbacks) {
                 return persistence::SaveTransactionTestAccess::prepare(std::move(input), std::move(callbacks), phase, write, commit);
             };
+    }
+    static void configureV2(ProjectController &controller, persistence::SaveTransactionV2TestAccess::Hooks hooks)
+    {
+        controller.saveV2Prepare_ = [hooks = std::move(hooks)](auto input, auto callbacks) {
+            return persistence::SaveTransactionV2TestAccess::prepare(std::move(input), std::move(callbacks), hooks);
+        };
     }
     static std::shared_ptr<const persistence::SavedProject> saved(ProjectController &controller)
     { return controller.session_->saved; }

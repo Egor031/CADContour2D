@@ -575,6 +575,7 @@ QString ProjectViewModel::operationText() const
         ? QStringLiteral("Импорт завершён. Point Cache готов.") : QStringLiteral("Операция завершена.");
     case OperationStatus::Cancelled: return QStringLiteral("Операция отменена. Результат не применён.");
     case OperationStatus::Discarded: return QStringLiteral("Входные данные изменились. Результат не применён.");
+    case OperationStatus::ConfirmationRequired: return QStringLiteral("Требуется подтверждение частичного сохранения.");
     case OperationStatus::Failed: {
         if (operation.failure && operation.failure->importError)
             return importFailureText(*operation.failure->importError);

@@ -4,6 +4,7 @@
 #include "density/density_build.h"
 #include "io/asc_xyz_importer.h"
 #include "persistence/save_transaction.h"
+#include "persistence/save_transaction_v2.h"
 #include "persistence/project_open.h"
 #include "persistence/recovery_store.h"
 
@@ -35,7 +36,7 @@ enum class OperationPhase { Preparing, Computing, Parsing, BuildingCache, Finali
 enum class WorkerStatus { Succeeded, Cancelled, Failed };
 enum class PublicationDecision { Pending, Accept, Discard };
 enum class OperationStatus { Idle, Starting, Running, Cancelling, Finishing,
-                             Succeeded, Cancelled, Failed, Discarded };
+                             Succeeded, Cancelled, Failed, Discarded, ConfirmationRequired };
 enum class ShutdownState { Open, Closing, Ready };
 enum class FailureCategory { InvalidInput, ResourceUnavailable, ExecutionFailure };
 enum class FailureReason { PreparationFailed, LaunchFailed, NativeObservationFailed, OutOfMemory, StandardException,
@@ -58,6 +59,7 @@ struct OperationFailure {
     std::optional<std::uint32_t> systemCode;
     std::optional<cache::Error> importError; // preserves parser/cache category, phase and source location
     std::optional<persistence::SaveError> saveError;
+    std::optional<persistence::SaveErrorV2> saveErrorV2;
     std::optional<persistence::Error> openError;
     std::optional<persistence::Error> recoveryError;
     std::optional<density::BuildError> densityError;
@@ -157,9 +159,13 @@ struct WorkerOutcome {
     std::unique_ptr<VerificationProduct> product;
     std::unique_ptr<WorkerImportProduct> imported;
     std::unique_ptr<persistence::SaveTransaction> save;
+    std::unique_ptr<persistence::SaveTransactionV2> saveV2;
+    std::shared_ptr<const persistence::SaveAsConsentV2> saveAsOffer;
     std::shared_ptr<const persistence::LoadedProject> loaded;
+    std::shared_ptr<const persistence::LoadedProjectV2> loadedCatalog;
     std::unique_ptr<persistence::RecoveryTransaction> recovery;
     std::shared_ptr<const persistence::RestoredRecovery> restored;
+    std::shared_ptr<const persistence::RestoredCatalogRecovery> restoredCatalog;
     std::shared_ptr<const std::vector<persistence::RecoveryCandidate>> discovered;
     std::unique_ptr<WorkerDensityProduct> density;
     static WorkerOutcome success(std::unique_ptr<VerificationProduct> product) noexcept;
@@ -179,10 +185,14 @@ struct ReadyOutcome {
     std::unique_ptr<VerificationProduct> product;
     std::optional<ImportReadyProduct> imported;
     std::shared_ptr<const persistence::SavedProject> save;
+    std::shared_ptr<const persistence::SavedProjectV2> saveV2;
+    std::shared_ptr<const persistence::SaveAsConsentV2> saveAsOffer;
     std::shared_ptr<const persistence::LoadedProject> loaded;
+    std::shared_ptr<const persistence::LoadedProjectV2> loadedCatalog;
     std::shared_ptr<const persistence::RecoveryRecord> recovery;
     std::shared_ptr<const persistence::RecoveryLease> recoveryLease;
     std::shared_ptr<const persistence::RestoredRecovery> restored;
+    std::shared_ptr<const persistence::RestoredCatalogRecovery> restoredCatalog;
     std::shared_ptr<const std::vector<persistence::RecoveryCandidate>> discovered;
     std::optional<DensityReadyProduct> density;
 };
@@ -202,6 +212,11 @@ struct OperationState {
     bool cleanupWarning = false;
     std::optional<OperationFailure> cleanupFailure; // Build release diagnostics, independent of status/failure
     std::optional<density::BuildMetrics> densityBuildMetrics; // accepted Build of this operation
+    std::optional<density::IoMetrics> densityProbeReads;
+    std::uint32_t catalogPeakOpenFiles = 0;
+    std::uint64_t catalogBoundaryComparisons = 0;
+    std::optional<persistence::SaveV2Metrics> saveV2Metrics; // v2 publication attempt completed
+    bool saveAsRequired = false; // first in-place v2 Save could not carry its captured datasets
     std::optional<std::uint32_t> completionObservationError;
 };
 

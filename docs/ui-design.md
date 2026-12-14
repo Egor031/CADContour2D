@@ -318,7 +318,7 @@ Save As с недоступными datasets требует явного под�
 с достоверными references и диагностикой; фиктивные datasets не создаются.
 Corrupt tiles не показываются как нулевые; LOD/cache не заменяют аналитические данные.
 Эти будущие правила требуют реализации и versioned extension по
-[architecture.md, §28.4](architecture.md#284-будущее-расширение-density-persistence-065). Недоступность source ASC/XYZ при
+[architecture.md, §28.4](architecture.md#284-density-persistence-065). Недоступность source ASC/XYZ при
 доступном cache сама по себе не мешает работе.
 
 Ограниченная повторная проверка доступности не называется полной проверкой

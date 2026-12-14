@@ -3,6 +3,7 @@
 #include "core/project_state.h"
 #include "density_build_operation.h"
 #include "import_operation.h"
+#include "persistence/save_transaction_v2.h"
 
 #include <QObject>
 #include <QElapsedTimer>
@@ -14,9 +15,18 @@
 
 namespace cadcontour {
 
+persistence::OpenV2Limits applicationOpenV2Limits(persistence::ManifestLimits manifest,
+    cache::ResourceLimits pointCache) noexcept;
+
 struct SaveRequest {
     QString manifestPath; // first Save and Save As require an absolute path
     persistence::ManifestLimits limits{4ULL << 20, 4096, 32};
+    std::optional<persistence::SaveV2Limits> catalogLimits;
+};
+
+struct PartialSaveAsRequest {
+    QUuid token;
+    persistence::SaveAsConsentV2 consent;
 };
 
 struct OpenRequest {
@@ -66,12 +76,23 @@ public:
     CommandResult answerPreciseReset(const PreciseResetRequest &request, bool confirmed);
     CommandResult saveProject(SaveRequest request = {});
     CommandResult saveProjectAs(SaveRequest request);
+    std::shared_ptr<const PartialSaveAsRequest> pendingPartialSaveAs() const noexcept;
+    CommandResult answerPartialSaveAs(QUuid token, bool confirmed);
     CommandResult openProject(OpenRequest request);
     CommandResult recheckPointCache(cache::ResourceLimits limits = {1ULL << 20, 0, 2});
+    CommandResult recheckDatasets(persistence::OpenV2Limits limits);
     const persistence::CacheAvailability *pointCacheAvailability() const noexcept;
+    const persistence::DensityAvailability *densityAvailability(DensityMapId id) const noexcept;
+    // Explicit dataset I/O. Call on the owner thread to capture the binding, or use
+    // retained immutable descriptions with the headless reader on a worker.
+    persistence::Result<persistence::DensityReaderOpen> openDensityMapReader(DensityMapId id,
+        density::TileBudgets budgets, const density::Cancel &cancel = {}) const;
+    bool canEditCell() const noexcept;
     bool isDirty() const noexcept;
     const persistence::SavedProject *savedProject() const noexcept;
     const persistence::SavedProject *unconfirmedSave() const noexcept;
+    const persistence::SavedProjectV2 *savedProjectV2() const noexcept;
+    const persistence::SavedProjectV2 *unconfirmedSaveV2() const noexcept;
     CommandResult autosave(); // timer tick: Busy is skipped, never queued
     CommandResult discoverRecovery(persistence::RecoveryLimits limits = {});
     const std::vector<persistence::RecoveryCandidate> &recoveryCandidates() const noexcept;
@@ -134,6 +155,12 @@ private:
     // One owner for stage content and its own edit history. A stage may be
     // started before any geometry has been produced.
     struct PreciseStageState { virtual ~PreciseStageState() = default; };
+    struct PendingPartialSaveAs {
+        std::shared_ptr<const PartialSaveAsRequest> offer;
+        std::shared_ptr<const persistence::SaveInputV2> capture;
+        OperationStamp stamp;
+        OperationId intent;
+    };
     // DatasetLocation retains accepted files across session/controller destruction.
     struct ProjectSession {
         explicit ProjectSession(ProjectState value) : state(std::move(value)) {}
@@ -146,12 +173,17 @@ private:
         std::shared_ptr<const persistence::SavedProject> unconfirmed;
         // Effective dataset observation from Open/Restore/Recheck or a persisted Save receipt.
         std::shared_ptr<const persistence::SavedProject> datasetBinding;
+        bool catalogSchema = false;
+        std::shared_ptr<const persistence::SavedProjectV2> catalogSaved, catalogUnconfirmed;
+        std::vector<persistence::DensityAvailability> densityObservations;
         std::shared_ptr<const persistence::CacheAvailability> availability =
             std::make_shared<const persistence::CacheAvailability>();
         QUuid recoveryId = QUuid::createUuid();
         std::shared_ptr<const persistence::RecoveryRecord> recovery;
         std::shared_ptr<const persistence::RecoveryLease> recoveryLease;
+        std::shared_ptr<const persistence::RecoveryRecord> recoverySaveAsSource;
         bool recoveryConflict = false;
+        std::optional<PendingPartialSaveAs> partialSaveAs;
     };
     struct VerificationState {
         std::uint64_t generation = 0;
@@ -177,10 +209,18 @@ private:
                             std::optional<DensityBuildSnapshot> densitySnapshot = {});
     CommandResult startImport(ImportRequest request, io::ZHandler handler);
     CommandResult startSave(SaveRequest request, bool saveAs);
+    CommandResult startSaveV2(SaveRequest request, bool saveAs);
+    CommandResult launchSaveV2(std::shared_ptr<const persistence::SaveInputV2> capture,
+                               std::shared_ptr<const PartialSaveAsRequest> confirmed = {});
+    void prepareSaveV2Adoption(const persistence::SavedProjectV2 &prepared);
+    void processSaveV2Receipt(OperationId id, persistence::SaveCommitResultV2 receipt);
     bool cacheAvailable() const noexcept;
     void processSaveReceipt(OperationId id, std::shared_ptr<const persistence::SavedProject> prepared,
                             persistence::SaveCommitResult receipt);
     std::unique_ptr<ProjectSession> prepareImport(const ImportReadyProduct &product);
+    static std::shared_ptr<const persistence::SavedProject> projectV2Summary(const persistence::SavedProjectV2 &project);
+    bool acceptCatalogOpen(OperationId id, ReadyProductLease &lease,
+        const persistence::LoadedProjectV2 &loaded, const persistence::RestoredCatalogRecovery *restored);
     void invalidateOperation(bool logInvalidation = true);
     bool applicable(OperationId id) const noexcept;
     bool acceptDensityBuild(OperationId id, ReadyProductLease &lease);
@@ -190,6 +230,7 @@ private:
     void notifyNonZeroZConfirmation();
     void processRecoveryReceipt(OperationId id, std::shared_ptr<const persistence::RecoveryRecord> record,
         std::shared_ptr<const persistence::RecoveryLease> lease, persistence::RecoveryReceipt receipt);
+    void acceptRecoverySaveAs() noexcept;
     void retireRecovery(bool discardConfirmed);
     void finishRecoverySessions();
     bool preemptAutosave();
@@ -222,6 +263,20 @@ private:
     std::function<void(WorkerOutcome &, const OperationSnapshot &, const WorkerControl &)> densityWorkHook_;
     std::function<persistence::SaveResult<std::unique_ptr<persistence::SaveTransaction>>(
         persistence::SaveInput, persistence::SaveCallbacks)> savePrepare_;
+    std::function<persistence::SavePreparationV2(persistence::SaveInputV2, persistence::SaveCallbacks)> saveV2Prepare_;
+    struct SaveV2Adoption {
+        struct Map {
+            std::shared_ptr<const DensityMapDescription> before;
+            std::shared_ptr<const DensityMapDescription> published;
+            persistence::DensityAvailability availability;
+        };
+        std::shared_ptr<const persistence::SavedProject> summary;
+        std::shared_ptr<const persistence::CacheAvailability> cacheAvailability;
+        std::vector<Map> maps;
+    };
+    std::shared_ptr<const persistence::SaveInputV2> saveV2Capture_;
+    std::shared_ptr<const PartialSaveAsRequest> saveV2Offer_;
+    std::optional<SaveV2Adoption> saveV2Adoption_;
     std::uint64_t lastIdentity_ = 0;
     bool executing_ = false;
     OperationRunner runner_;

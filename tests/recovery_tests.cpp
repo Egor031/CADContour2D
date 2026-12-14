@@ -10,6 +10,7 @@
 #include <QSaveFile>
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <bit>
 #include <cmath>
 #include <tuple>
@@ -25,6 +26,19 @@ QByteArray bytes(const QString &path)
 { QFile file(path); if (!file.open(QIODevice::ReadOnly)) return {}; return file.readAll(); }
 void write(const QString &path, const QByteArray &data)
 { QFile file(path); ASSERT_TRUE(file.open(QIODevice::WriteOnly)); ASSERT_EQ(file.write(data), data.size()); }
+
+class FileGuard {
+public:
+    FileGuard(const std::filesystem::path &path, DWORD sharing)
+        : handle_(CreateFileW(path.c_str(), GENERIC_READ, sharing, nullptr, OPEN_EXISTING, 0, nullptr)) {}
+    ~FileGuard() { if (valid()) CloseHandle(handle_); }
+    bool valid() const { return handle_ != INVALID_HANDLE_VALUE; }
+    FileGuard(const FileGuard &) = delete;
+    FileGuard &operator=(const FileGuard &) = delete;
+private:
+    HANDLE handle_;
+};
+
 class Recovery : public testing::Test {
 protected:
     QTemporaryDir area;
@@ -76,6 +90,18 @@ protected:
     }
     void fault(std::shared_ptr<RecoveryTransactionTestAccess::Hooks> hooks)
     { RecoveryTestAccess::configure(*controller, std::move(hooks)); }
+    void buildMap()
+    {
+        ASSERT_EQ(controller->startDensityBuild().outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finish(*controller));
+        ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    }
+    void discoverProjects()
+    {
+        ASSERT_EQ(controller->discoverRecovery().outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finish(*controller));
+        ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    }
 };
 
 TEST_F(Recovery, FirstImportAutomaticallyPublishesAfterNativeCompletion)
@@ -567,6 +593,275 @@ TEST_F(Recovery, AutosaveAndDiscoveryDoNotOpenCacheOrSourceOrCopyDatasets)
     while (it.hasNext()) { it.next(); ++caches; } EXPECT_EQ(caches, 1);
 }
 
+TEST_F(Recovery, CatalogRecoveryKeepsLegacyExplicitBaselineAndWorkingFiles)
+{
+    ASSERT_NO_FATAL_FAILURE(save());
+    const auto legacyDigest = controller->savedProject()->manifestDigest;
+    const auto cachePath = controller->project()->dataset()->cachePath();
+    const auto cacheBytes = bytes(QString::fromStdWString(cachePath.wstring()));
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_EQ(controller->densityMaps().size(), 2);
+    const auto a = controller->densityMaps()[0].description;
+    const auto b = controller->densityMaps()[1].description;
+    ASSERT_NE(a->id, b->id);
+    ASSERT_EQ(controller->selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(QFile::remove(source));
+    QString path;
+    {
+        FileGuard cache(cachePath, 0), densityA(a->path, 0), densityB(b->path, 0);
+        ASSERT_TRUE(cache.valid() && densityA.valid() && densityB.valid());
+        ASSERT_NO_FATAL_FAILURE(autosave());
+        path = recordPath();
+        EXPECT_TRUE(bytes(path).startsWith("PC2D-RECOVERY 3\n"));
+        EXPECT_EQ(controller->autosave().outcome, CommandOutcome::NoChange);
+        ASSERT_TRUE(controller->isDirty());
+        EXPECT_EQ(controller->savedProject()->manifestDigest, legacyDigest);
+        ASSERT_NO_FATAL_FAILURE(discoverProjects());
+        ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+        const auto &active = controller->recoveryCandidates().front();
+        EXPECT_EQ(active.session, RecoverySessionState::Active);
+        EXPECT_EQ(active.relation, RecoveryRelation::Modified);
+        ASSERT_TRUE(active.record && active.record->catalogState && active.record->catalogState->baseline);
+        const auto &snapshot = *active.record->catalogState;
+        EXPECT_EQ(snapshot.bindings.size(), 3);
+        EXPECT_TRUE(std::holds_alternative<ProjectSnapshot>(snapshot.baseline->snapshot));
+        EXPECT_EQ(snapshot.baseline->manifestDigest, legacyDigest);
+    }
+    restart();
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    const auto closed = controller->recoveryCandidates().front();
+    EXPECT_EQ(closed.session, RecoverySessionState::Closed);
+    ASSERT_NO_FATAL_FAILURE(restore(closed));
+    EXPECT_EQ(controller->recoveryRecord()->disposition, RecoveryDisposition::Open);
+    EXPECT_EQ(controller->project()->dataset()->cachePath(), cachePath);
+    EXPECT_EQ(controller->pointCacheAvailability()->reads.pointPages, 0);
+    ASSERT_EQ(controller->densityMaps().size(), 2);
+    EXPECT_EQ(controller->densityMaps()[0].description->id, a->id);
+    EXPECT_EQ(controller->densityMaps()[0].description->path, a->path);
+    EXPECT_EQ(controller->densityMaps()[1].description->id, b->id);
+    EXPECT_EQ(controller->densityMaps()[1].description->path, b->path);
+    EXPECT_EQ(controller->activeDensityMapId(), b->id);
+    EXPECT_FALSE(controller->canUndo());
+    EXPECT_TRUE(controller->isDirty());
+    ASSERT_TRUE(controller->savedProject());
+    EXPECT_EQ(controller->savedProject()->manifestDigest, legacyDigest);
+    ASSERT_EQ(controller->saveProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(*controller);
+    EXPECT_FALSE(controller->isDirty());
+    EXPECT_EQ(controller->project()->dataset()->cachePath(), cachePath);
+    EXPECT_EQ(bytes(QString::fromStdWString(cachePath.wstring())), cacheBytes);
+    auto explicitV2 = decodeManifestV2(bytes(savedPath), RecoveryLimits{}.manifest);
+    ASSERT_TRUE(explicitV2) << explicitV2.error().detail.toStdString();
+    EXPECT_EQ(explicitV2.value().densityMaps.size(), 2);
+    EXPECT_EQ(explicitV2.value().activeDensityMapId, b->id);
+}
+
+TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
+{
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_NO_FATAL_FAILURE(save());
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    const auto active = controller->densityMaps().back().description->id;
+    ASSERT_EQ(controller->selectDensityMap(active).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto path = recordPath();
+    restart();
+    ProjectController other(area.path() + QStringLiteral("/other"));
+    ASSERT_EQ(other.openProject({savedPath}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(other));
+    ASSERT_EQ(other.operation().status, OperationStatus::Succeeded);
+    ASSERT_EQ(other.setCell(.25).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(other.saveProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(other));
+    ASSERT_EQ(other.operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(other);
+    const auto independent = bytes(savedPath);
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    EXPECT_EQ(controller->recoveryCandidates().front().relation, RecoveryRelation::Conflict);
+    ASSERT_NO_FATAL_FAILURE(restore(controller->recoveryCandidates().front()));
+    ASSERT_TRUE(controller->recoveryRequiresSaveAs());
+    EXPECT_FALSE(controller->savedProject());
+    EXPECT_EQ(controller->activeDensityMapId(), active);
+    EXPECT_EQ(controller->saveProject().outcome, CommandOutcome::Rejected);
+    const auto originalSticky = bytes(path);
+    const auto target = area.path() + QStringLiteral("/new explicit/копия.pc2dproj");
+    ASSERT_EQ(controller->saveProjectAs({target}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(*controller);
+    EXPECT_FALSE(controller->recoveryRequiresSaveAs());
+    ASSERT_TRUE(controller->savedProject());
+    const auto targetDigest = controller->savedProject()->manifestDigest;
+    const auto exactTarget = bytes(target);
+    EXPECT_EQ(bytes(path), originalSticky);
+    EXPECT_EQ(bytes(savedPath), independent);
+    ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
+    {
+        FileGuard locked(std::filesystem::path(path.toStdWString()), FILE_SHARE_READ);
+        ASSERT_TRUE(locked.valid());
+        ASSERT_EQ(controller->autosave().outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finish(*controller));
+        ASSERT_EQ(controller->operation().status, OperationStatus::Failed);
+        EXPECT_EQ(controller->operation().decision, PublicationDecision::Accept);
+    }
+    ASSERT_TRUE(controller->recoveryRecord()->requiresSaveAs);
+    EXPECT_EQ(bytes(path), originalSticky);
+    EXPECT_EQ(bytes(target), exactTarget);
+    EXPECT_EQ(bytes(savedPath), independent);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto *record = controller->recoveryRecord();
+    ASSERT_TRUE(record && record->catalogState && record->catalogState->baseline);
+    EXPECT_FALSE(record->requiresSaveAs);
+    EXPECT_EQ(record->catalogState->baseline->manifestDigest, targetDigest);
+    EXPECT_EQ(record->catalogState->baseline->manifestPath, target);
+    EXPECT_DOUBLE_EQ(recoveryBaseSnapshot(record->catalogState->snapshot).cell, .5);
+    EXPECT_TRUE(controller->isDirty());
+    EXPECT_TRUE(controller->canUndo());
+    restart();
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    ASSERT_NO_FATAL_FAILURE(restore(controller->recoveryCandidates().front()));
+    EXPECT_FALSE(controller->recoveryRequiresSaveAs());
+    EXPECT_TRUE(controller->isDirty());
+    EXPECT_EQ(controller->activeDensityMapId(), active);
+    ASSERT_EQ(controller->saveProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    EXPECT_FALSE(controller->isDirty());
+    EXPECT_EQ(bytes(savedPath), independent);
+}
+
+TEST_F(Recovery, CatalogRestoreKeepsIndependentBindingsWhenOneMapIsCorrupt)
+{
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_NO_FATAL_FAILURE(save());
+    ASSERT_NO_FATAL_FAILURE(buildMap());
+    ASSERT_EQ(controller->densityMaps().size(), 2);
+    const auto a = controller->densityMaps()[0].description;
+    const auto b = controller->densityMaps()[1].description;
+    ASSERT_EQ(controller->selectDensityMap(b->id).outcome, CommandOutcome::Applied);
+    const auto explicitCache = controller->project()->dataset()->cachePath();
+    ASSERT_NE(a->path.parent_path(), b->path.parent_path());
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto recordFile = recordPath();
+    restart();
+    const auto workingRoot = area.path() + QStringLiteral("/independent C1");
+    ASSERT_TRUE(QDir().mkpath(workingRoot));
+    const auto cacheLeaf = QString::fromStdWString(explicitCache.filename().wstring());
+    const auto workingCache = QDir(workingRoot).filePath(cacheLeaf);
+    ASSERT_TRUE(QFile::copy(QString::fromStdWString(explicitCache.wstring()), workingCache));
+    const auto workingMapRoot = area.path() + QStringLiteral("/independent D A");
+    ASSERT_TRUE(QDir().mkpath(workingMapRoot));
+    const auto aLeaf = QString::fromStdWString(a->path.filename().wstring());
+    const auto explicitA = QString::fromStdWString(a->path.wstring());
+    const auto workingA = QDir(workingMapRoot).filePath(aLeaf);
+    ASSERT_TRUE(QFile::copy(explicitA, workingA));
+    const auto aBytes = bytes(workingA);
+    const auto cacheBytes = bytes(workingCache);
+    ASSERT_FALSE(aBytes.isEmpty());
+    ASSERT_FALSE(cacheBytes.isEmpty());
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    {
+        auto record = *controller->recoveryCandidates().front().record;
+        ASSERT_TRUE(record.catalogState);
+        auto state = std::make_shared<RecoveryStateV3>(*record.catalogState);
+        const auto binding = std::ranges::find_if(state->bindings, [](const auto &item) {
+            return std::holds_alternative<cache::CacheId>(item.id);
+        });
+        ASSERT_NE(binding, state->bindings.end());
+        binding->root = workingRoot;
+        binding->relativePath = cacheLeaf;
+        const auto firstMap = std::ranges::find_if(state->bindings, [&](const auto &item) {
+            const auto *id = std::get_if<DensityMapId>(&item.id);
+            return id && *id == a->id;
+        });
+        ASSERT_NE(firstMap, state->bindings.end());
+        firstMap->root = workingMapRoot;
+        firstMap->relativePath = aLeaf;
+        record.catalogState = std::move(state);
+        auto rebound = RecoveryTransaction::prepare(root(), std::move(record), {}, {});
+        ASSERT_TRUE(rebound) << rebound.error().detail.toStdString();
+        ASSERT_TRUE(rebound.value()->commit().published);
+    }
+    const auto badPath = QString::fromStdWString(b->path.wstring());
+    const auto original = bytes(badPath);
+    ASSERT_FALSE(original.isEmpty());
+    auto invalid = original;
+    invalid[0] = '!';
+    ASSERT_NO_FATAL_FAILURE(write(badPath, invalid));
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    const auto closed = controller->recoveryCandidates().front();
+    EXPECT_EQ(closed.session, RecoverySessionState::Closed);
+    ASSERT_TRUE(closed.record && closed.record->catalogState && closed.record->catalogState->baseline);
+    EXPECT_TRUE(std::holds_alternative<ProjectSnapshotV2>(closed.record->catalogState->baseline->snapshot));
+
+    RecoveryTestAccess::acceptance(*controller, [&] { controller->cancelOperation(); });
+    ASSERT_EQ(controller->restoreRecovery({closed}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    EXPECT_EQ(controller->operation().status, OperationStatus::Cancelled);
+    EXPECT_FALSE(controller->project());
+    RecoveryTestAccess::acceptance(*controller, {});
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    const auto interrupted = controller->recoveryCandidates().front();
+    EXPECT_EQ(interrupted.session, RecoverySessionState::Interrupted);
+    EXPECT_NE(interrupted.record->digest, closed.record->digest);
+    EXPECT_TRUE(matchesRecoveryPublication(*closed.record->catalogState, *interrupted.record->catalogState));
+    ASSERT_NO_FATAL_FAILURE(restore(interrupted));
+    ASSERT_EQ(controller->densityMaps().size(), 2);
+    EXPECT_EQ(controller->activeDensityMapId(), b->id);
+    EXPECT_EQ(controller->project()->dataset()->cachePath(), std::filesystem::path(workingCache.toStdWString()));
+    ASSERT_TRUE(controller->savedProject());
+    EXPECT_EQ(controller->savedProject()->content.cachePath(), explicitCache);
+    EXPECT_EQ(controller->densityMaps()[0].description->path, std::filesystem::path(workingA.toStdWString()));
+    EXPECT_EQ(controller->densityMaps()[1].description->path, b->path);
+    ASSERT_TRUE(controller->densityAvailability(a->id));
+    ASSERT_TRUE(controller->densityAvailability(b->id));
+    EXPECT_EQ(controller->densityAvailability(a->id)->access, CacheAccess::AvailableLimited);
+    EXPECT_NE(controller->densityAvailability(b->id)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller->pointCacheAvailability()->reads.pointPages, 0);
+    ASSERT_NO_FATAL_FAILURE(write(badPath, original));
+    ASSERT_EQ(controller->recheckPointCache().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    EXPECT_EQ(controller->densityAvailability(b->id)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller->activeDensityMapId(), b->id);
+    EXPECT_TRUE(controller->isDirty());
+
+    ASSERT_EQ(controller->saveProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(*controller));
+    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    RecoveryTestAccess::timers(*controller);
+    ASSERT_TRUE(controller->operation().saveV2Metrics);
+    EXPECT_EQ(controller->operation().saveV2Metrics->pointCache.copies, 0u);
+    EXPECT_EQ(controller->operation().saveV2Metrics->density.copies, 1u);
+    EXPECT_FALSE(controller->isDirty());
+    EXPECT_EQ(controller->activeDensityMapId(), b->id);
+    EXPECT_EQ(controller->project()->dataset()->cachePath(), explicitCache);
+    EXPECT_EQ(controller->densityMaps()[0].description->path, a->path);
+    EXPECT_NE(controller->densityMaps()[1].description->path, b->path);
+    EXPECT_EQ(bytes(QString::fromStdWString(controller->densityMaps()[1].description->path.wstring())), original);
+    EXPECT_EQ(bytes(explicitA), aBytes);
+    EXPECT_EQ(bytes(workingA), aBytes);
+    EXPECT_EQ(bytes(QString::fromStdWString(explicitCache.wstring())), cacheBytes);
+    EXPECT_EQ(bytes(workingCache), cacheBytes);
+
+    ASSERT_EQ(controller->closeProject(true).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller); return RecoveryTestAccess::settled(*controller); }));
+    ASSERT_NO_FATAL_FAILURE(discoverProjects());
+    ASSERT_EQ(controller->recoveryCandidates().size(), 1);
+    EXPECT_EQ(controller->recoveryCandidates().front().session, RecoverySessionState::Rejected);
+    EXPECT_TRUE(bytes(recordFile).startsWith("PC2D-RECOVERY 3\n"));
+    EXPECT_EQ(bytes(badPath), original);
+}
+
 class RecoveryInvalid : public Recovery, public testing::WithParamInterface<int> {};
 TEST_P(RecoveryInvalid, InvalidRecordsAreReportedWithoutMutation)
 {
@@ -609,21 +904,31 @@ TEST_P(RecoveryCrash, ProcessTerminationPreservesOnlyCompletePublishedSnapshot)
     ASSERT_TRUE(child.waitForStarted());
     ASSERT_TRUE(spinUntil([&] { return QFile::exists(marker) || child.state() == QProcess::NotRunning; }));
     ASSERT_TRUE(QFile::exists(marker)) << child.readAllStandardError().constData();
-    auto live = discoverRecovery(area.path() + "/imports/recovery"); ASSERT_TRUE(live); ASSERT_EQ(live.value().size(), 1);
+    const auto root = area.path() + "/imports/recovery";
+    const bool catalog = GetParam().startsWith(QStringLiteral("catalog-"));
+    auto live = discoverProjectRecovery(root); ASSERT_TRUE(live); ASSERT_EQ(live.value().size(), 1);
     EXPECT_EQ(live.value()[0].session, RecoverySessionState::Active);
-    EXPECT_FALSE(persistence::restoreRecovery(area.path() + "/imports/recovery", live.value()[0], {}, {1ULL << 20, 0, 2}));
-    child.kill(); ASSERT_TRUE(child.waitForFinished(10000));
-    auto found = discoverRecovery(area.path() + "/imports/recovery"); ASSERT_TRUE(found); ASSERT_EQ(found.value().size(), 1);
-    EXPECT_EQ(found.value()[0].session, RecoverySessionState::Interrupted);
     ProjectController controller(area.path() + "/imports");
+    ASSERT_EQ(controller.restoreRecovery({live.value()[0]}).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(controller));
+    EXPECT_EQ(controller.operation().status, OperationStatus::Failed);
+    child.kill(); ASSERT_TRUE(child.waitForFinished(10000));
+    auto found = discoverProjectRecovery(root); ASSERT_TRUE(found); ASSERT_EQ(found.value().size(), 1);
+    EXPECT_EQ(found.value()[0].session, RecoverySessionState::Interrupted);
     controller.restoreRecovery({found.value()[0]}); ASSERT_TRUE(finish(controller));
     ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
-    EXPECT_DOUBLE_EQ(controller.project()->cell(), GetParam() == u"published" ? .125 : 1);
+    EXPECT_DOUBLE_EQ(controller.project()->cell(), GetParam().endsWith(QStringLiteral("published")) ? .125 : 1);
     EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
     EXPECT_EQ(controller.pointCacheAvailability()->reads.pointPages, 0);
+    if (catalog) {
+        ASSERT_TRUE(controller.recoveryRecord()->catalogState);
+        ASSERT_EQ(controller.densityMaps().size(), 2);
+        EXPECT_EQ(controller.activeDensityMapId(), controller.densityMaps().back().description->id);
+    }
 }
 INSTANTIATE_TEST_SUITE_P(Phases, RecoveryCrash, testing::Values(QStringLiteral("before"), QStringLiteral("write"),
-    QStringLiteral("published"), QStringLiteral("active")));
+    QStringLiteral("published"), QStringLiteral("active"), QStringLiteral("catalog-before"),
+    QStringLiteral("catalog-write"), QStringLiteral("catalog-published")));
 TEST(RecoveryCrash, CrashAfterAcceptBeforeNextSnapshotRetainsSourceRecordAndDatasets)
 {
     QTemporaryDir area; ASSERT_TRUE(area.isValid()); const auto marker = area.path() + "/ready";

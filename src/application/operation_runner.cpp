@@ -242,14 +242,16 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
             outcome = control.cancelled() && snapshot.kind != OperationKind::CloseRecovery
                 ? WorkerOutcome::cancelled() : work(snapshot, control);
         }
-        const auto products = int(bool(outcome.product)) + int(bool(outcome.imported)) + int(bool(outcome.save))
-            + int(bool(outcome.loaded)) + int(bool(outcome.recovery)) + int(bool(outcome.restored))
-            + int(bool(outcome.discovered)) + int(bool(outcome.density));
+        const auto saveProducts = int(bool(outcome.save)) + int(bool(outcome.saveV2)) + int(bool(outcome.saveAsOffer));
+        const auto products = int(bool(outcome.product)) + int(bool(outcome.imported)) + saveProducts
+            + int(bool(outcome.loaded)) + int(bool(outcome.loadedCatalog)) + int(bool(outcome.recovery)) + int(bool(outcome.restored))
+            + int(bool(outcome.restoredCatalog)) + int(bool(outcome.discovered)) + int(bool(outcome.density));
         if (outcome.status == WorkerStatus::Succeeded && (products != (snapshot.kind == OperationKind::CloseRecovery ? 0 : 1)
-            || (snapshot.kind == OperationKind::Save) != bool(outcome.save)
-            || (snapshot.kind == OperationKind::Open || snapshot.kind == OperationKind::RecheckCache) != bool(outcome.loaded)
+            || (snapshot.kind == OperationKind::Save) != (saveProducts == 1)
+            || (snapshot.kind == OperationKind::Open || snapshot.kind == OperationKind::RecheckCache)
+                != bool(outcome.loaded || outcome.loadedCatalog)
             || (snapshot.kind == OperationKind::Autosave || snapshot.kind == OperationKind::RejectRecovery) != bool(outcome.recovery)
-            || (snapshot.kind == OperationKind::RestoreRecovery) != bool(outcome.restored)
+            || (snapshot.kind == OperationKind::RestoreRecovery) != (outcome.restored || outcome.restoredCatalog)
             || (snapshot.kind == OperationKind::DiscoverRecovery) != bool(outcome.discovered)
             || (snapshot.kind == OperationKind::BuildDensity) != bool(outcome.density)
             || (outcome.imported && !validImportTransport(*outcome.imported))
@@ -276,16 +278,22 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
             context->outcome.imported = outcome.imported->ready;
         if (outcome.save)
             context->outcome.save = outcome.save->prepared();
+        if (outcome.saveV2)
+            context->outcome.saveV2 = outcome.saveV2->prepared();
+        context->outcome.saveAsOffer = std::move(outcome.saveAsOffer);
         context->outcome.loaded = std::move(outcome.loaded);
+        context->outcome.loadedCatalog = std::move(outcome.loadedCatalog);
         if (outcome.recovery) {
             context->outcome.recovery = outcome.recovery->prepared();
             context->outcome.recoveryLease = outcome.recovery->lease();
         }
         context->outcome.restored = std::move(outcome.restored);
+        context->outcome.restoredCatalog = std::move(outcome.restoredCatalog);
         context->outcome.discovered = std::move(outcome.discovered);
         if (outcome.density)
             context->outcome.density = outcome.density->ready;
-        context->cleanupWarning = context->cleanupWarning || densityWarning;
+        context->cleanupWarning = context->cleanupWarning || densityWarning
+            || (context->outcome.restoredCatalog && context->outcome.restoredCatalog->cleanupWarning);
         context->ready = true;
         if (context->zRequest) { // also clear a request if a test hook/worker threw
             context->zRequest.reset();
@@ -357,6 +365,24 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
             context->outcome.failure = failure;
         }
     }
+    if (outcome.saveV2) {
+        // Even when permission is denied, release staging and locks on this thread.
+        auto receipt = outcome.saveV2->commit(decision == PublicationDecision::Accept);
+        std::lock_guard lock(context->mutex);
+        context->cleanupWarning = context->cleanupWarning || receipt.cleanupWarning;
+        if (decision == PublicationDecision::Accept && receipt.publication != persistence::SavePublication::Persisted) {
+            context->outcome.status = WorkerStatus::Failed;
+            auto failure = OperationFailure::make(FailureReason::SaveFailed, OperationPhase::Finalizing);
+            failure.saveErrorV2 = receipt.error;
+            if (receipt.error) {
+                failure.saveError = receipt.error->error;
+                failure.detail = receipt.error->error.detail;
+                failure.systemCode = receipt.error->error.systemCode;
+            }
+            context->outcome.failure = failure;
+        }
+        context->saveV2Receipt = std::move(receipt);
+    }
     if (decision == PublicationDecision::Accept && outcome.recovery) {
         const auto receipt = outcome.recovery->commit();
         std::lock_guard lock(context->mutex);
@@ -371,6 +397,7 @@ void OperationRunner::execute(const std::shared_ptr<detail::OperationContext> &c
     }
     outcome.recovery.reset();
     outcome.save.reset();
+    outcome.saveV2.reset();
     outcome.imported.reset();
     // Product destruction and all scratch/capture cleanup run outside the mutex, on worker.
     context->outcome.product.reset();
@@ -526,6 +553,8 @@ void OperationRunner::poll()
     context_.reset();
     if (context->saveReceipt)
         emit saveFinished(id, context->outcome.save, *context->saveReceipt);
+    if (context->saveV2Receipt)
+        emit saveV2Finished(id, *context->saveV2Receipt);
     if (context->recoveryReceipt)
         emit recoveryFinished(id, context->outcome.recovery, context->outcome.recoveryLease, *context->recoveryReceipt);
     emit released(id, status, failure, warning);

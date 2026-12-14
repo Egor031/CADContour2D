@@ -14,6 +14,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <utility>
 
 namespace cadcontour::persistence {
 namespace {
@@ -349,8 +350,9 @@ try {
         QString::fromStdWString(location.relativeCachePath.generic_wstring())});
     for (const auto &entry : state.densityMaps()) {
         const auto &map = *entry.description; // captureSnapshotV2 validated the description and fingerprint
-        capture.bindings.push_back({map.id, QString::fromStdWString(map.path.parent_path().generic_wstring()),
-            QString::fromStdWString(map.path.filename().generic_wstring())});
+        const auto physical = map.fileLocation();
+        capture.bindings.push_back({map.id, QString::fromStdWString(physical.root.generic_wstring()),
+            QString::fromStdWString(physical.relativePath.generic_wstring())});
     }
     capture.baseline = std::move(baseline);
     return capture;
@@ -427,8 +429,10 @@ Result<std::unique_ptr<RecoveryTransaction>> RecoveryTransaction::prepareImpl(QS
         if (!p->lock->tryLock(0)) fail(QStringLiteral("Recovery record is locked"));
         auto path = resolveDatasetPath(p->root, name);
         if (!path) throw path.error();
+        const auto evidence = std::exchange(record.saveAsEvidence, {});
         if (record.digest.isEmpty()) {
             if (path.value().exists) throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery destination already exists"));
+            if (evidence) throw error(ErrorCode::InvalidValue, QStringLiteral("Save As evidence requires a prior recovery record"));
         } else {
             const auto prior = readRecord(p->root, record.sessionId, limits, nullptr, true,
                 catalog ? cancelled : density::Cancel{});
@@ -436,7 +440,14 @@ Result<std::unique_ptr<RecoveryTransaction>> RecoveryTransaction::prepareImpl(QS
                 throw error(ErrorCode::InvalidValue, QStringLiteral("Recovery record changed since discovery"));
             if (prior->catalogState && !record.catalogState)
                 throw error(ErrorCode::UnsupportedVersion, QStringLiteral("Cannot replace catalog recovery with a legacy record"));
-            if (catalog && prior->requiresSaveAs) {
+            if (evidence) {
+                if (!catalog || !prior->requiresSaveAs || !lease || record.requiresSaveAs
+                    || record.disposition != RecoveryDisposition::Open || !record.catalogState->baseline
+                    || evidence->session_ != record.sessionId || evidence->before_ != prior->digest
+                    || evidence->path_ != record.catalogState->baseline->manifestPath
+                    || evidence->digest_ != record.catalogState->baseline->manifestDigest)
+                    throw error(ErrorCode::InconsistentState, QStringLiteral("Save As evidence does not match the recovery publication"));
+            } else if (catalog && prior->requiresSaveAs) {
                 const auto existing = catalogRecord(prior);
                 const auto &previous = *existing->catalogState->baseline;
                 const auto &provenance = record.catalogState->baseline;
@@ -502,10 +513,13 @@ RecoveryReceipt RecoveryTransaction::commit() noexcept
 }
 
 namespace {
-Result<std::vector<RecoveryCandidate>> discover(const QString &root, RecoveryLimits limits, bool catalog,
+enum class DiscoveryFormat { Legacy, Catalog, Mixed };
+
+Result<std::vector<RecoveryCandidate>> discover(const QString &root, RecoveryLimits limits, DiscoveryFormat format,
     const density::Cancel &cancel)
 {
     try {
+        const bool catalog = format != DiscoveryFormat::Legacy;
         if (!limits.maxRecords || !limits.maxDiscoveryBytes || !absolutePath(root))
             return error(ErrorCode::InvalidReference, QStringLiteral("Invalid recovery discovery root/budget"));
         auto checkpoint = [&] { if (cancel && cancel())
@@ -549,8 +563,9 @@ Result<std::vector<RecoveryCandidate>> discover(const QString &root, RecoveryLim
                     : c.record->disposition == RecoveryDisposition::Closed ? RecoverySessionState::Closed
                     : c.record->disposition == RecoveryDisposition::Rejected ? RecoverySessionState::Rejected
                                                                           : RecoverySessionState::Interrupted;
-                if (catalog) {
+                if (format == DiscoveryFormat::Catalog)
                     c.record = catalogRecord(std::move(c.record));
+                if (c.record->catalogState) {
                     const auto now = catalogExplicitNow(*c.record, limits, remainingBytes, cancel);
                     c.relation = catalogRelation(*c.record, now);
                 } else {
@@ -579,13 +594,19 @@ Result<std::vector<RecoveryCandidate>> discover(const QString &root, RecoveryLim
 Result<std::vector<RecoveryCandidate>> discoverRecovery(const QString &root, RecoveryLimits limits,
     cache::CacheReader::CancelCheck cancel, void *context)
 {
-    return discover(root, limits, false, [cancel, context] { return cancel && cancel(context); });
+    return discover(root, limits, DiscoveryFormat::Legacy, [cancel, context] { return cancel && cancel(context); });
 }
 
 Result<std::vector<RecoveryCandidate>> discoverCatalogRecovery(const QString &root, RecoveryLimits limits,
     const density::Cancel &cancel)
 {
-    return discover(root, limits, true, cancel);
+    return discover(root, limits, DiscoveryFormat::Catalog, cancel);
+}
+
+Result<std::vector<RecoveryCandidate>> discoverProjectRecovery(const QString &root, RecoveryLimits limits,
+    const density::Cancel &cancel)
+{
+    return discover(root, limits, DiscoveryFormat::Mixed, cancel);
 }
 
 Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCandidate &candidate,
@@ -694,7 +715,7 @@ Status closeRecovery(const QString &root, QUuid session, RecoveryLimits limits,
             if (code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND) return std::monostate{};
             fail(QStringLiteral("Cannot inspect closing recovery record (Win32 %1)").arg(code));
         }
-        auto record = *readRecord(root, session, limits);
+        auto record = *readRecord(root, session, limits, nullptr, true);
         if (record.disposition == RecoveryDisposition::Rejected) return std::monostate{};
         if (record.disposition == RecoveryDisposition::Closed && !discardConfirmed) return std::monostate{};
         record.disposition = discardConfirmed ? RecoveryDisposition::Rejected : RecoveryDisposition::Closed;

@@ -3,6 +3,7 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QHash>
 #include <QStandardPaths>
 #include <QUuid>
 
@@ -19,6 +20,7 @@ namespace cadcontour {
 namespace {
 
 WorkerOutcome recoveryFailure(const persistence::Error &error);
+QUuid densityUuid(DensityMapId id);
 
 } // namespace
 
@@ -108,6 +110,7 @@ ProjectController::ProjectController(QString storageRoot, QObject *parent)
     });
     connect(&runner_, &OperationRunner::released, this, &ProjectController::finishOperation);
     connect(&runner_, &OperationRunner::saveFinished, this, &ProjectController::processSaveReceipt);
+    connect(&runner_, &OperationRunner::saveV2Finished, this, &ProjectController::processSaveV2Receipt);
     connect(&runner_, &OperationRunner::recoveryFinished, this, &ProjectController::processRecoveryReceipt);
 }
 
@@ -160,7 +163,30 @@ std::shared_ptr<const DensityMapDescription> ProjectController::activeDensityMap
 
 bool ProjectController::isDirty() const noexcept
 {
-    return session_ && (!session_->saved || !persistence::matchesSavedContent(session_->state, *session_->saved));
+    if (!session_) return false;
+    const auto &s = *session_;
+    if (!s.saved || !persistence::matchesSavedContent(s.state, *s.saved)) return true;
+    const auto &maps = s.state.densityMaps();
+    if (!s.catalogSaved) return !maps.empty();
+    const auto &baseline = *s.catalogSaved;
+    if (s.state.activeDensityMapId() != baseline.snapshot.activeDensityMapId
+        || maps.size() != baseline.snapshot.densityMaps.size() || maps.size() != baseline.density.size()) return true;
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    for (std::size_t n = 0; n < maps.size(); ++n) {
+        const auto &[description, rough] = maps[n];
+        const auto &map = *description;
+        const auto &saved = baseline.snapshot.densityMaps[n];
+        const auto &binding = baseline.density[n].binding;
+        if (map.id != saved.id || map.id != baseline.density[n].id || map.source.cacheId != saved.cacheId
+            || bits(map.grid.cell()) != bits(saved.cell) || map.grid.width() != saved.width || map.grid.height() != saved.height
+            || bits(map.grid.minimum().x) != bits(saved.bounds.minX) || bits(map.grid.minimum().y) != bits(saved.bounds.minY)
+            || bits(map.grid.maximum().x) != bits(saved.bounds.maxX) || bits(map.grid.maximum().y) != bits(saved.bounds.maxY)
+            || map.method != saved.method || map.tileSide != saved.tileSide
+            || map.constructionGroupSide != saved.constructionGroupSide || map.formatVersion != binding.formatVersion
+            || map.fingerprint != binding.fingerprint || rough.outerContour != ResultStatus::Missing
+            || rough.holes != ResultStatus::Missing || rough.holeGroups != ResultStatus::Missing) return true;
+    }
+    return false;
 }
 const persistence::SavedProject *ProjectController::savedProject() const noexcept
 {
@@ -181,32 +207,91 @@ bool ProjectController::cacheAvailable() const noexcept
     return session_ && session_->availability->access == persistence::CacheAccess::AvailableLimited;
 }
 
+bool ProjectController::canEditCell() const noexcept
+{
+    return session_ && (session_->catalogSchema || cacheAvailable());
+}
+
+const persistence::DensityAvailability *ProjectController::densityAvailability(DensityMapId id) const noexcept
+{
+    if (!session_) return nullptr;
+    const auto &maps = session_->state.densityMaps();
+    for (std::size_t n = 0; n < maps.size(); ++n) {
+        if (maps[n].description->id == id) return &session_->densityObservations[n];
+    }
+    return nullptr;
+}
+
+persistence::OpenV2Limits applicationOpenV2Limits(persistence::ManifestLimits manifest,
+    cache::ResourceLimits pointCache) noexcept
+{
+    const auto build = applicationDensityBuildLimits();
+    return {manifest, pointCache, {2 * build.writerIndexBytes, build.writerCodecBytes, build.outputBytes},
+        build.maxBoundaryComparisons};
+}
+
 namespace {
+QString pathString(const std::filesystem::path &path)
+{
+    return QString::fromStdWString(path.generic_wstring());
+}
+
+persistence::DensityBinding densityBinding(const DensityMapDescription &map)
+{
+    const auto location = map.fileLocation();
+    return {pathString(location.root), pathString(location.relativePath), map.formatVersion, map.tileSide,
+        {map.grid.width(), map.grid.height()}, *map.fingerprint};
+}
+
+WorkerOutcome openError(const persistence::Error &error)
+{
+    auto failure = OperationFailure::make(FailureReason::OpenFailed, OperationPhase::Preparing);
+    failure.openError = error;
+    failure.category = error.code == persistence::ErrorCode::ResourceExhausted
+        || error.code == persistence::ErrorCode::BudgetExceeded ? FailureCategory::ResourceUnavailable
+        : error.code == persistence::ErrorCode::FileIO ? FailureCategory::ExecutionFailure : FailureCategory::InvalidInput;
+    return WorkerOutcome::failed(std::move(failure));
+}
+
 OperationWork openWork(OpenRequest request, std::shared_ptr<const persistence::SavedProject> previous = {})
 {
     return [request = std::move(request), previous = std::move(previous)]
         (const OperationSnapshot &, const WorkerControl &control) -> WorkerOutcome {
         control.report({OperationPhase::Preparing, 0, std::nullopt});
-        auto cancel = [](void *context) noexcept { return static_cast<const WorkerControl *>(context)->cancelled(); };
-        auto result = previous ? persistence::recheckPointCache(*previous, request.readerLimits, cancel,
-                                      const_cast<WorkerControl *>(&control))
-            : persistence::loadProject(request.manifestPath, request.limits, request.readerLimits, cancel,
-                                      const_cast<WorkerControl *>(&control));
-        if (control.cancelled()) return WorkerOutcome::cancelled();
-        if (!result) {
-            auto failure = OperationFailure::make(FailureReason::OpenFailed, OperationPhase::Preparing);
-            failure.openError = result.error();
-            failure.category = result.error().code == persistence::ErrorCode::ResourceExhausted
-                ? FailureCategory::ResourceUnavailable
-                : result.error().code == persistence::ErrorCode::FileIO ? FailureCategory::ExecutionFailure
-                                                                       : FailureCategory::InvalidInput;
-            return WorkerOutcome::failed(std::move(failure));
+        if (previous) {
+            auto result = persistence::recheckPointCache(*previous, request.readerLimits,
+                [](void *context) noexcept { return static_cast<const WorkerControl *>(context)->cancelled(); },
+                const_cast<WorkerControl *>(&control));
+            if (control.cancelled()) return WorkerOutcome::cancelled();
+            if (!result) return openError(result.error());
+            control.report({OperationPhase::Finalizing, 0, std::nullopt});
+            return WorkerOutcome::success(std::make_shared<const persistence::LoadedProject>(std::move(result.value())));
         }
+        auto result = persistence::loadVersionedProject(request.manifestPath,
+            applicationOpenV2Limits(request.limits, request.readerLimits), [&] { return control.cancelled(); });
+        if (control.cancelled()) return WorkerOutcome::cancelled();
+        if (!result) return openError(result.error());
         control.report({OperationPhase::Finalizing, 0, std::nullopt});
-        return WorkerOutcome::success(std::make_shared<const persistence::LoadedProject>(std::move(result.value())));
+        if (auto *legacy = std::get_if<persistence::LoadedProject>(&result.value()))
+            return WorkerOutcome::success(std::make_shared<const persistence::LoadedProject>(std::move(*legacy)));
+        auto outcome = WorkerOutcome::success(nullptr);
+        outcome.loadedCatalog = std::make_shared<const persistence::LoadedProjectV2>(
+            std::get<persistence::LoadedProjectV2>(std::move(result.value())));
+        return outcome;
     };
 }
 } // namespace
+
+persistence::Result<persistence::DensityReaderOpen> ProjectController::openDensityMapReader(DensityMapId id,
+    density::TileBudgets budgets, const density::Cancel &cancel) const
+try {
+    const auto map = session_ ? session_->state.densityMap(id) : nullptr;
+    if (!map || !map->fingerprint)
+        return persistence::Error{persistence::ErrorCode::InvalidReference, {}, QStringLiteral("Unknown Density Map binding")};
+    return persistence::openDensityReader(densityBinding(*map), budgets, cancel);
+} catch (const std::bad_alloc &) {
+    return persistence::Error{persistence::ErrorCode::ResourceExhausted, {}, QStringLiteral("Cannot allocate Density Map binding")};
+}
 
 CommandResult ProjectController::openProject(OpenRequest request)
 {
@@ -228,6 +313,11 @@ CommandResult ProjectController::openProject(OpenRequest request)
 
 CommandResult ProjectController::recheckPointCache(cache::ResourceLimits limits)
 {
+    return recheckDatasets(applicationOpenV2Limits({4ULL << 20, 4096, 32}, limits));
+}
+
+CommandResult ProjectController::recheckDatasets(persistence::OpenV2Limits limits)
+{
     const auto entry = checkEntry();
     if (entry.outcome == CommandOutcome::Rejected) return entry;
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
@@ -236,12 +326,40 @@ CommandResult ProjectController::recheckPointCache(cache::ResourceLimits limits)
     const auto binding = session_->datasetBinding ? session_->datasetBinding
         : session_->recovery ? session_->recovery->state : nullptr;
     const auto *dataset = session_->state.dataset();
-    if (!binding || !dataset || !dataset->location || binding->content.location != dataset->location)
+    if (!dataset || !dataset->location || (!session_->catalogSchema
+        && (!binding || binding->content.location != dataset->location)))
         return CommandResult::rejected(CommandError::UnsafeState);
-    if (!limits.memoryBytes || !limits.maxOpenFiles) return CommandResult::rejected(CommandError::InvalidValue);
+    if (!limits.pointCache.memoryBytes || !limits.pointCache.maxOpenFiles)
+        return CommandResult::rejected(CommandError::InvalidValue);
     try {
+        if (session_->catalogSchema) {
+            const auto storage = QUuid(QString::fromStdString(dataset->location->storageId));
+            const auto snapshotId = binding ? binding->snapshot.snapshotId : QUuid::createUuid();
+            auto snapshot = persistence::captureSnapshotV2(session_->state, storage, snapshotId, limits.manifest);
+            if (!snapshot) return CommandResult::rejected(CommandError::ResourceUnavailable);
+            persistence::DatasetLocationV2 cache{pathString(dataset->location->storageDirectory),
+                pathString(dataset->location->relativeCachePath)};
+            std::vector<persistence::DatasetLocationV2> maps;
+            maps.reserve(session_->state.densityMaps().size());
+            for (const auto &map : session_->state.densityMaps()) {
+                const auto location = map.description->fileLocation();
+                maps.push_back({pathString(location.root), pathString(location.relativePath)});
+            }
+            return startWork([snapshot = std::move(snapshot.value()), cache = std::move(cache), maps = std::move(maps), limits]
+                (const OperationSnapshot &, const WorkerControl &control) mutable {
+                    control.report({OperationPhase::Preparing, 0, std::nullopt});
+                    auto checked = persistence::prepareProjectV2(std::move(snapshot), cache, maps, limits,
+                        [&] { return control.cancelled(); });
+                    if (control.cancelled()) return WorkerOutcome::cancelled();
+                    if (!checked) return openError(checked.error());
+                    auto outcome = WorkerOutcome::success(nullptr);
+                    outcome.loadedCatalog = std::make_shared<const persistence::LoadedProjectV2>(std::move(checked.value()));
+                    control.report({OperationPhase::Finalizing, 0, std::nullopt});
+                    return outcome;
+                }, OperationKind::RecheckCache);
+        }
         OpenRequest request;
-        request.readerLimits = limits;
+        request.readerLimits = limits.pointCache;
         return startWork(openWork(std::move(request), binding), OperationKind::RecheckCache);
     } catch (const std::bad_alloc &) {
         return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
@@ -257,7 +375,9 @@ CommandResult ProjectController::startSave(SaveRequest request, bool saveAs)
     if (entry.outcome == CommandOutcome::Rejected) return entry;
     if (!session_) return CommandResult::rejected(CommandError::NoProject);
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
-    if (!cacheAvailable()) return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
+    const bool catalogSave = session_->catalogSchema || (!saveAs && bool(session_->catalogSaved));
+    if (!catalogSave && !cacheAvailable())
+        return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
     if (session_->unconfirmed) return CommandResult::rejected(CommandError::UnsafeState);
     if (session_->recoveryConflict && !saveAs) return CommandResult::rejected(CommandError::UnsafeState);
     if (!session_->state.dataset()) return CommandResult::rejected(CommandError::InvalidValue);
@@ -266,6 +386,8 @@ CommandResult ProjectController::startSave(SaveRequest request, bool saveAs)
         request.manifestPath = session_->saved->manifestPath;
     }
     try {
+        session_->partialSaveAs.reset();
+        if (catalogSave) return startSaveV2(std::move(request), saveAs);
         auto snapshot = persistence::captureSnapshot(session_->state, QUuid::createUuid(), QUuid::createUuid());
         if (!snapshot) return CommandResult::rejected(CommandError::InvalidValue);
         persistence::SaveInput input{std::move(snapshot.value()), *session_->state.dataset(),
@@ -295,6 +417,269 @@ CommandResult ProjectController::startSave(SaveRequest request, bool saveAs)
     }
 }
 
+const persistence::SavedProjectV2 *ProjectController::savedProjectV2() const noexcept
+{ return session_ ? session_->catalogSaved.get() : nullptr; }
+
+const persistence::SavedProjectV2 *ProjectController::unconfirmedSaveV2() const noexcept
+{ return session_ ? session_->catalogUnconfirmed.get() : nullptr; }
+
+std::shared_ptr<const PartialSaveAsRequest> ProjectController::pendingPartialSaveAs() const noexcept
+{
+    if (shutdown_ != ShutdownState::Open || !session_ || !session_->partialSaveAs) return {};
+    const auto &pending = *session_->partialSaveAs;
+    return pending.intent == lastImportContextOperation_ && session_->state.accepts(pending.stamp)
+        ? pending.offer : nullptr;
+}
+
+CommandResult ProjectController::answerPartialSaveAs(QUuid token, bool confirmed)
+{
+    const auto entry = checkEntry();
+    if (entry.outcome == CommandOutcome::Rejected) return entry;
+    const auto offer = pendingPartialSaveAs();
+    if (!offer || offer->token != token) return CommandResult::rejected(CommandError::InvalidValue);
+    if (!confirmed) {
+        session_->partialSaveAs.reset();
+        return CommandResult::noChange();
+    }
+    if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
+    auto capture = std::move(session_->partialSaveAs->capture);
+    session_->partialSaveAs.reset();
+    try { return launchSaveV2(std::move(capture), offer); }
+    catch (const std::bad_alloc &) {
+        return CommandResult::rejected(CommandError::ResourceUnavailable, ErrorDetail::OutOfMemory);
+    }
+}
+
+CommandResult ProjectController::startSaveV2(SaveRequest request, bool saveAs)
+{
+    constexpr auto MiB = std::uint64_t{1} << 20;
+    auto limits = request.catalogLimits.value_or(persistence::SaveV2Limits{
+        applicationOpenV2Limits(request.limits, {16 * MiB, 0, 4}),
+        256 * MiB, std::numeric_limits<std::uint64_t>::max(), 256});
+    auto &session = *session_;
+    const auto &state = session.state;
+    auto snapshot = persistence::captureSnapshotV2(state, QUuid::createUuid(), QUuid::createUuid(),
+                                                    limits.validation.manifest);
+    if (!snapshot)
+        return snapshot.error().code == persistence::ErrorCode::ResourceExhausted
+            ? CommandResult::rejected(CommandError::ResourceUnavailable)
+            : CommandResult::rejected(CommandError::InvalidValue);
+    auto capture = std::make_shared<persistence::SaveInputV2>();
+    capture->snapshot = std::move(snapshot.value());
+    capture->pointCache = *state.dataset();
+    if (session.datasetBinding && session.datasetBinding->content.location == capture->pointCache.location)
+        capture->pointCacheIdentity = session.datasetBinding->datasetIdentity;
+    if (session.catalogSaved) capture->previous = session.catalogSaved;
+    else if (session.saved) capture->previous = session.saved;
+    capture->targetPath = std::move(request.manifestPath);
+    capture->saveAs = saveAs;
+    capture->contextId = QUuid::createUuid();
+    capture->limits = limits;
+    const auto &maps = state.densityMaps();
+    if (session.densityObservations.size() != maps.size())
+        return CommandResult::rejected(CommandError::UnsafeState);
+    capture->density.reserve(maps.size());
+    for (std::size_t i = 0; i < maps.size(); ++i) {
+        const auto &map = *maps[i].description;
+        const auto location = map.fileLocation();
+        persistence::DensityBinding binding{QString::fromStdWString(location.root.generic_wstring()),
+            QString::fromStdWString(location.relativePath.generic_wstring()), map.formatVersion, map.tileSide,
+            {map.grid.width(), map.grid.height()}, *map.fingerprint};
+        capture->density.push_back({map.id, std::move(binding), session.densityObservations[i].identity, {}});
+    }
+    return launchSaveV2(std::move(capture));
+}
+
+namespace {
+std::optional<persistence::SaveErrorV2> reusePublishedSlots(persistence::SaveInputV2 &input)
+{
+    if (input.saveAs) return {};
+    const auto reuseCache = [&](const ImportedDataset &published,
+                                 const std::optional<persistence::DatasetFileIdentity> &identity) {
+        const auto &current = *input.pointCache.location;
+        const auto &slot = *published.location;
+        if (current.storageDirectory != slot.storageDirectory || current.relativeCachePath != slot.relativeCachePath) {
+            input.pointCache.location = published.location;
+            input.pointCacheIdentity = identity;
+        }
+    };
+    if (const auto *previousV1 = std::get_if<std::shared_ptr<const persistence::SavedProject>>(&input.previous)) {
+        reuseCache((*previousV1)->content, (*previousV1)->datasetIdentity);
+    } else if (const auto *previousV2 = std::get_if<std::shared_ptr<const persistence::SavedProjectV2>>(&input.previous)) {
+        const auto &saved = **previousV2;
+        reuseCache(saved.pointCache, saved.pointCacheIdentity);
+        QHash<QUuid, persistence::SaveDensitySource *> byId;
+        byId.reserve(static_cast<qsizetype>(input.density.size()));
+        for (auto &item : input.density) byId.insert(densityUuid(item.id), &item);
+        for (const auto &published : saved.density) {
+            auto *working = byId.value(densityUuid(published.id));
+            if (!working) {
+                persistence::SaveError error{persistence::SaveErrorCode::Conflict, persistence::SavePhase::Source};
+                constexpr char detail[] = "The saved catalog contains a map absent from working state. Use Save As.";
+                std::memcpy(error.detail.data(), detail, sizeof(detail));
+                return persistence::SaveErrorV2{error, published.id, {}};
+            }
+            if (working->binding.root != published.binding.root
+                || working->binding.relativePath != published.binding.relativePath) {
+                working->binding.root = published.binding.root;
+                working->binding.relativePath = published.binding.relativePath;
+                working->identity = published.identity;
+            }
+        }
+    }
+    return {};
+}
+} // namespace
+
+CommandResult ProjectController::launchSaveV2(std::shared_ptr<const persistence::SaveInputV2> capture,
+                                             std::shared_ptr<const PartialSaveAsRequest> confirmed)
+{
+    OperationWork work = [capture, confirmed = std::move(confirmed), prepare = saveV2Prepare_]
+        (const OperationSnapshot &, const WorkerControl &control) -> WorkerOutcome {
+        control.report({OperationPhase::Preparing, 0, std::nullopt});
+        auto input = *capture;
+        if (confirmed) input.consent = confirmed->consent;
+        persistence::SaveCallbacks callbacks{[&control] { return control.cancelled(); },
+            [&control](std::uint64_t completed, std::uint64_t total) {
+                control.report({OperationPhase::Computing, completed, total});
+            }};
+        // A recovered working copy may live elsewhere. Only the exact prior manifest can
+        // authorize reuse of an already published slot. The original capture stays with the owner.
+        const auto reuseConflict = reusePublishedSlots(input);
+        auto result = reuseConflict ? persistence::SavePreparationV2{*reuseConflict}
+            : prepare ? prepare(std::move(input), std::move(callbacks))
+                      : persistence::SaveTransactionV2::prepare(std::move(input), std::move(callbacks));
+        if (const auto *error = std::get_if<persistence::SaveErrorV2>(&result)) {
+            if (error->error.code == persistence::SaveErrorCode::Cancelled) return WorkerOutcome::cancelled();
+            auto failure = OperationFailure::make(FailureReason::SaveFailed, OperationPhase::Preparing,
+                                                  error->error.detail.data());
+            if (error->error.code == persistence::SaveErrorCode::ResourceUnavailable)
+                failure.category = FailureCategory::ResourceUnavailable;
+            failure.saveError = error->error;
+            failure.saveErrorV2 = *error;
+            failure.systemCode = error->error.systemCode;
+            return WorkerOutcome::failed(std::move(failure));
+        }
+        WorkerOutcome outcome;
+        outcome.status = WorkerStatus::Succeeded;
+        if (auto *offer = std::get_if<persistence::SaveAsConsentV2>(&result))
+            outcome.saveAsOffer = std::make_shared<const persistence::SaveAsConsentV2>(std::move(*offer));
+        else
+            outcome.saveV2 = std::get<std::unique_ptr<persistence::SaveTransactionV2>>(std::move(result));
+        control.report({OperationPhase::Finalizing, 0, std::nullopt});
+        return outcome;
+    };
+    saveV2Capture_ = std::move(capture);
+    const auto started = startWork(std::move(work), OperationKind::Save);
+    if (started.outcome != CommandOutcome::Applied) saveV2Capture_.reset();
+    return started;
+}
+
+namespace {
+persistence::CacheAccess saveAccess(std::optional<persistence::DatasetOmission> unavailable) noexcept
+{
+    using persistence::CacheAccess;
+    using persistence::DatasetOmission;
+    if (!unavailable) return CacheAccess::AvailableLimited;
+    switch (*unavailable) {
+    case DatasetOmission::Missing: return CacheAccess::Missing;
+    case DatasetOmission::Corrupt: return CacheAccess::Corrupt;
+    case DatasetOmission::UnsupportedVersion: return CacheAccess::Unsupported;
+    case DatasetOmission::Inaccessible: return CacheAccess::FileIO;
+    }
+    return CacheAccess::FileIO;
+}
+
+std::optional<persistence::Error> saveObservationError(const persistence::SaveDatasetObservationV2 &observation)
+{
+    if (!observation.diagnostic) return {};
+    const auto &error = *observation.diagnostic;
+    return persistence::filesystemError(QString::fromUtf8(error.detail.data()), error.systemCode);
+}
+} // namespace
+
+void ProjectController::prepareSaveV2Adoption(const persistence::SavedProjectV2 &prepared)
+{
+    auto &session = *session_;
+    const auto &maps = session.state.densityMaps();
+    if (!saveV2Capture_ || session.state.dataset()->location != saveV2Capture_->pointCache.location
+        || maps.size() != prepared.density.size() || maps.size() != saveV2Capture_->density.size())
+        throw std::invalid_argument("Prepared Save does not match the captured dataset bindings");
+    SaveV2Adoption adoption;
+    adoption.summary = projectV2Summary(prepared);
+    persistence::CacheAvailability cache;
+    cache.access = saveAccess(prepared.pointCacheObservation.unavailable);
+    cache.pathError = saveObservationError(prepared.pointCacheObservation);
+    adoption.cacheAvailability = std::make_shared<const persistence::CacheAvailability>(std::move(cache));
+    adoption.maps.reserve(maps.size());
+    for (std::size_t i = 0; i < maps.size(); ++i) {
+        const auto &previous = maps[i].description;
+        const auto &captured = saveV2Capture_->density[i];
+        const auto &saved = prepared.density[i];
+        if (previous->id != captured.id || previous->id != saved.id
+            || QDir(captured.binding.root).filePath(captured.binding.relativePath)
+                != QString::fromStdWString(previous->path.generic_wstring()))
+            throw std::invalid_argument("Prepared Save does not match a captured Density Map");
+        const auto &binding = saved.binding;
+        DensityMapLocation location{binding.root.toStdWString(), binding.relativePath.toStdWString()};
+        auto path = location.root / location.relativePath;
+        auto published = previous;
+        if (path != previous->path || !previous->location || previous->location->root != location.root
+            || previous->location->relativePath != location.relativePath) {
+            auto description = *previous;
+            description.path = std::move(path);
+            description.location = std::move(location);
+            published = std::make_shared<const DensityMapDescription>(std::move(description));
+        }
+        persistence::DensityAvailability availability;
+        availability.access = saveAccess(saved.observation.unavailable);
+        availability.identity = saved.identity;
+        availability.pathError = saveObservationError(saved.observation);
+        adoption.maps.push_back({previous, std::move(published), std::move(availability)});
+    }
+    saveV2Adoption_ = std::move(adoption);
+}
+
+void ProjectController::processSaveV2Receipt(OperationId id, persistence::SaveCommitResultV2 receipt)
+{
+    static_assert(std::is_nothrow_move_assignable_v<persistence::DensityAvailability>);
+    if (id != operation_.id || !operation_.active || operation_.kind != OperationKind::Save) return;
+    operation_.saveV2Metrics = receipt.metrics;
+    if (operation_.decision != PublicationDecision::Accept || !session_ || !saveV2Adoption_
+        || !saveV2Capture_ || snapshot_.contextEpoch != contextEpoch_ || !snapshot_.projectContext
+        || snapshot_.projectContext->projectIdentity != session_->state.runtimeIdentity()) return;
+    CommandScope guard(*this);
+    auto &session = *session_;
+    auto &adoption = *saveV2Adoption_;
+    if (receipt.publication == persistence::SavePublication::Persisted) {
+        assert(receipt.evidence);
+        auto &state = session.state;
+        const auto active = state.activeDensityMapId();
+        if (state.dataset()->location == saveV2Capture_->pointCache.location) {
+            state.bindDataset(receipt.evidence->pointCache.location);
+            session.datasetBinding = adoption.summary;
+            session.availability = std::move(adoption.cacheAvailability);
+        }
+        for (std::size_t i = 0; i < adoption.maps.size(); ++i) {
+            auto &map = adoption.maps[i];
+            auto &current = state.densityMaps_[i].description;
+            if (current != map.before) continue;
+            current = std::move(map.published);
+            session.densityObservations[i] = std::move(map.availability);
+            if (active == current->id) state.activeDensityMap_ = current;
+        }
+        session.saved = std::move(adoption.summary);
+        session.catalogSaved = std::move(receipt.evidence);
+        session.catalogSchema = true;
+        if (saveV2Capture_->saveAs) acceptRecoverySaveAs();
+        emit stateChanged();
+    } else if (receipt.publication == persistence::SavePublication::Uncertain) {
+        assert(receipt.evidence);
+        session.catalogUnconfirmed = std::move(receipt.evidence);
+        session.unconfirmed = std::move(adoption.summary);
+    }
+}
+
 void ProjectController::processSaveReceipt(OperationId id,
     std::shared_ptr<const persistence::SavedProject> prepared, persistence::SaveCommitResult receipt)
 {
@@ -308,7 +693,8 @@ void ProjectController::processSaveReceipt(OperationId id,
         session_->state.bindDataset(prepared->content.location);
         session_->datasetBinding = prepared;
         session_->saved = std::move(prepared);
-        session_->recoveryConflict = false;
+        session_->catalogSaved.reset();
+        if (session_->recoveryConflict) acceptRecoverySaveAs();
         emit stateChanged();
     } else if (receipt.publication == persistence::SavePublication::Uncertain) {
         session_->unconfirmed = std::move(prepared);
@@ -370,7 +756,7 @@ CommandResult ProjectController::setCell(double value)
 
 CommandResult ProjectController::applyCell(double value, std::optional<bool> undo)
 {
-    if (!cacheAvailable())
+    if (!canEditCell())
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
     auto &s = *session_;
     const auto result = s.state.checkCellChange(value);
@@ -416,7 +802,7 @@ CommandResult ProjectController::moveHistory(bool undo)
         return CommandResult::rejected(CommandError::NoProject);
     const auto *edit = session_->history.step(undo);
     if (!edit)
-        return cacheAvailable() ? CommandResult::noChange()
+        return canEditCell() ? CommandResult::noChange()
             : CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::DatasetUnavailable);
     if (const auto *cell = std::get_if<CellEdit>(edit))
         return applyCell(undo ? cell->before : cell->after, undo);
@@ -486,7 +872,8 @@ CommandResult ProjectController::answerPreciseReset(const PreciseResetRequest &r
 
 void ProjectController::invalidateAfterInputChange(bool selection)
 {
-    if (operation_.kind == OperationKind::Save || operation_.kind == OperationKind::Autosave)
+    if (operation_.kind == OperationKind::Save || operation_.kind == OperationKind::Autosave
+        || (operation_.kind == OperationKind::RecheckCache && session_->catalogSchema))
         return;
     if (selection ? operation_.kind != OperationKind::BuildDensity : !usesWorkingDensity(operation_.kind))
         invalidateOperation(!selection); // Keep selection free of synchronous log I/O.
@@ -732,6 +1119,7 @@ bool ProjectController::applicable(OperationId id) const noexcept
     const auto *state = project();
     const auto current = state ? std::optional(state->operationStamp()) : std::nullopt;
     if (kind == OperationKind::Save || kind == OperationKind::Autosave || kind == OperationKind::BuildDensity
+        || (kind == OperationKind::RecheckCache && session_ && session_->catalogSchema)
         || usesWorkingDensity(kind)) {
         if (!current || !snapshot_.projectContext || current->projectIdentity != snapshot_.projectContext->projectIdentity)
             return false;
@@ -817,10 +1205,12 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
         version, product->path.toStdWString(), product->grid, input.dataset, DensityBuildMethod::C1,
         density::tileFormatVersion, density::tileSide, density::constructionGroupSide, product->fingerprint}), {}};
     auto &maps = state.densityMaps_;
+    auto &observations = session_->densityObservations;
     if (maps.size() == maps.capacity()) {
         if (maps.size() == maps.max_size()) throw std::length_error("density map capacity exhausted");
         maps.reserve(maps.size() + std::min(std::max(std::size_t{1}, maps.size()), maps.max_size() - maps.size()));
     }
+    observations.reserve(maps.capacity());
     if (prepareDensityHook_) prepareDensityHook_(*product);
     if (!applicable(id)) return false;
 
@@ -828,16 +1218,197 @@ bool ProjectController::acceptDensityBuild(OperationId id, ReadyProductLease &le
     static_assert(std::is_nothrow_assignable_v<std::optional<density::BuildMetrics> &, const density::BuildMetrics &>);
     struct Commit {
         std::vector<DensityMapEntry> &maps;
+        std::vector<persistence::DensityAvailability> &observations;
+        bool &catalogSchema;
         DensityMapEntry &candidate;
         OperationState &operation;
         const density::BuildMetrics &metrics;
-    } commit{maps, candidate, operation_, product->metrics};
+    } commit{maps, observations, session_->catalogSchema, candidate, operation_, product->metrics};
     return lease.accept(&commit, [](void *data) noexcept {
         auto &c = *static_cast<Commit *>(data);
         c.maps.push_back(std::move(c.candidate));
+        c.observations.push_back({});
+        c.catalogSchema = true;
         c.operation.densityBuildMetrics = c.metrics;
         c.operation.decision = PublicationDecision::Accept;
     });
+}
+
+std::shared_ptr<const persistence::SavedProject> ProjectController::projectV2Summary(const persistence::SavedProjectV2 &project)
+{
+    return std::make_shared<const persistence::SavedProject>(persistence::SavedProject{
+        project.snapshot.project, project.pointCache, project.manifestPath, project.manifestDigest, project.pointCacheIdentity});
+}
+
+namespace {
+QUuid densityUuid(DensityMapId id)
+{
+    return QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()), id.bytes.size()));
+}
+
+std::shared_ptr<const persistence::SavedProjectV2> restoreCatalogBaseline(const persistence::ProjectSnapshotV2 &snapshot,
+    const persistence::SavedProject &summary)
+{
+    const auto root = QFileInfo(summary.manifestPath).absolutePath();
+    auto result = std::make_shared<persistence::SavedProjectV2>();
+    result->snapshot = snapshot;
+    result->manifestPath = summary.manifestPath;
+    result->manifestDigest = summary.manifestDigest;
+    result->pointCache = summary.content;
+    result->pointCacheIdentity = summary.datasetIdentity;
+    QHash<QUuid, const persistence::DensityDatasetDescriptor *> descriptors;
+    descriptors.reserve(static_cast<qsizetype>(snapshot.densityDatasets.size()));
+    for (const auto &d : snapshot.densityDatasets) descriptors.insert(densityUuid(d.id), &d);
+    result->density.reserve(snapshot.densityMaps.size());
+    for (const auto &map : snapshot.densityMaps) {
+        const auto *descriptor = descriptors.value(densityUuid(map.id));
+        if (!descriptor || descriptor->fingerprint.envelopeSha256.size() != 32)
+            throw std::invalid_argument("invalid saved Density Map descriptor");
+        DensityFileFingerprint fingerprint{descriptor->fingerprint.fileSize};
+        std::memcpy(fingerprint.envelopeSha256.data(), descriptor->fingerprint.envelopeSha256.constData(),
+            fingerprint.envelopeSha256.size());
+        result->density.push_back({map.id, {root, descriptor->relativePath, descriptor->formatVersion,
+            map.tileSide, {map.width, map.height}, fingerprint}, {}, {}});
+    }
+    return result;
+}
+
+bool sameLocation(const ImportedDataset &a, const ImportedDataset &b)
+{
+    return a.cacheId == b.cacheId && a.location && b.location
+        && a.location->storageDirectory == b.location->storageDirectory
+        && a.location->relativeCachePath == b.location->relativeCachePath;
+}
+} // namespace
+
+bool ProjectController::acceptCatalogOpen(OperationId id, ReadyProductLease &lease,
+    const persistence::LoadedProjectV2 &loaded, const persistence::RestoredCatalogRecovery *restored)
+{
+    auto c1 = std::make_shared<persistence::SavedProject>(persistence::SavedProject{
+        loaded.snapshot.project, loaded.pointCache, loaded.manifestPath, loaded.manifestDigest, loaded.pointCacheIdentity});
+    auto availability = std::make_shared<const persistence::CacheAvailability>(loaded.pointCacheAvailability);
+    std::vector<persistence::DensityAvailability> observations;
+    observations.reserve(loaded.densityMaps.size());
+    density::IoMetrics reads;
+    for (const auto &map : loaded.densityMaps) {
+        observations.push_back(map.availability);
+        const auto &io = map.availability.reads;
+        reads.envelopeBytes += io.envelopeBytes;
+        reads.indexBytes += io.indexBytes;
+        reads.payloadBytes += io.payloadBytes;
+        reads.envelopeCalls += io.envelopeCalls;
+        reads.indexCalls += io.indexCalls;
+        reads.payloadCalls += io.payloadCalls;
+        reads.peakIndexBytes = std::max(reads.peakIndexBytes, io.peakIndexBytes);
+        reads.peakBufferBytes = std::max(reads.peakBufferBytes, io.peakBufferBytes);
+        reads.storedTiles += io.storedTiles;
+    }
+
+    std::unique_ptr<ProjectSession> candidate;
+    if (operation_.kind == OperationKind::RecheckCache) {
+        const auto &state = session_->state;
+        if (!state.dataset() || !sameLocation(*state.dataset(), loaded.pointCache)
+            || state.densityMaps().size() != loaded.densityMaps.size()) return false;
+        for (std::size_t n = 0; n < loaded.densityMaps.size(); ++n) {
+            const auto &map = *state.densityMaps()[n].description;
+            const auto &checked = loaded.densityMaps[n];
+            const auto location = map.fileLocation();
+            if (map.id != checked.id || map.fingerprint != checked.binding.fingerprint
+                || pathString(location.root) != checked.binding.root
+                || pathString(location.relativePath) != checked.binding.relativePath) return false;
+        }
+        c1->content.location = state.dataset()->location;
+    } else {
+        if (lastIdentity_ == std::numeric_limits<std::uint64_t>::max()
+            || contextEpoch_ == std::numeric_limits<std::uint64_t>::max())
+            throw std::overflow_error("project identity/context exhausted");
+        candidate = std::make_unique<ProjectSession>(ProjectState(lastIdentity_ + 1,
+            loaded.snapshot.project.projectId, loaded.pointCache, loaded.snapshot.project.cell));
+        auto &s = *candidate;
+        s.catalogSchema = true;
+        s.availability = availability;
+        s.datasetBinding = c1;
+        s.densityObservations = std::move(observations);
+        s.state.densityMaps_.reserve(loaded.densityMaps.size());
+        for (std::size_t n = 0; n < loaded.densityMaps.size(); ++n) {
+            const auto &map = loaded.densityMaps[n];
+            const auto &meta = loaded.snapshot.densityMaps[n];
+            const auto &binding = map.binding;
+            auto description = std::make_shared<const DensityMapDescription>(DensityMapDescription{
+                map.id, QDir(binding.root).filePath(binding.relativePath).toStdWString(), map.grid, loaded.pointCache,
+                meta.method, binding.formatVersion, binding.tileSide, meta.constructionGroupSide, binding.fingerprint,
+                DensityMapLocation{binding.root.toStdWString(), binding.relativePath.toStdWString()}});
+            if (loaded.snapshot.activeDensityMapId == map.id) s.state.activeDensityMap_ = description;
+            s.state.densityMaps_.push_back({std::move(description), map.rough});
+        }
+        if (restored) {
+            s.catalogSchema = std::holds_alternative<persistence::ProjectSnapshotV2>(restored->source->catalogState->snapshot);
+            s.recoveryId = restored->source->sessionId;
+            s.recovery = restored->source;
+            s.recoveryLease = restored->lease;
+            s.recoveryConflict = restored->conflict;
+            if (const auto &baseline = restored->baseline) {
+                const auto &base = persistence::recoveryBaseSnapshot(baseline->snapshot);
+                auto bound = persistence::bindProjectSnapshot(base, QFileInfo(baseline->manifestPath).absolutePath(),
+                    baseline->manifestPath, baseline->manifestDigest);
+                if (!bound) throw std::invalid_argument("invalid explicit baseline binding");
+                auto summary = std::make_shared<persistence::SavedProject>(*bound.value());
+                if (sameLocation(summary->content, loaded.pointCache)) summary->datasetIdentity = loaded.pointCacheIdentity;
+                s.saved = std::move(summary);
+                if (const auto *v2 = std::get_if<persistence::ProjectSnapshotV2>(&baseline->snapshot))
+                    s.catalogSaved = restoreCatalogBaseline(*v2, *s.saved);
+            }
+        } else {
+            s.saved = c1;
+            auto baseline = std::make_shared<persistence::SavedProjectV2>();
+            baseline->snapshot = loaded.snapshot;
+            baseline->manifestPath = loaded.manifestPath;
+            baseline->manifestDigest = loaded.manifestDigest;
+            baseline->pointCache = loaded.pointCache;
+            baseline->pointCacheIdentity = loaded.pointCacheIdentity;
+            baseline->density.reserve(loaded.densityMaps.size());
+            for (const auto &map : loaded.densityMaps)
+                baseline->density.push_back({map.id, map.binding, map.availability.identity, {}});
+            s.catalogSaved = std::move(baseline);
+        }
+        retiredRecoveries_.reserve(retiredRecoveries_.size() + 1);
+    }
+    if (prepareOpenHook_) prepareOpenHook_();
+    if (!applicable(id)) return false;
+
+    struct Commit {
+        ProjectController &controller;
+        std::unique_ptr<ProjectSession> &candidate;
+        std::shared_ptr<persistence::SavedProject> &c1;
+        std::shared_ptr<const persistence::CacheAvailability> &availability;
+        std::vector<persistence::DensityAvailability> &observations;
+        const persistence::LoadedProjectV2 &loaded;
+        const density::IoMetrics &reads;
+    } commit{*this, candidate, c1, availability, observations, loaded, reads};
+    const auto accepted = lease.accept(&commit, [](void *data) noexcept {
+        auto &c = *static_cast<Commit *>(data);
+        auto &owner = c.controller;
+        if (c.candidate) {
+            owner.session_.swap(c.candidate);
+            if (c.candidate && c.candidate->recovery)
+                owner.retiredRecoveries_.push_back({c.candidate->recoveryId, std::move(c.candidate->recoveryLease), false});
+            ++owner.lastIdentity_;
+            ++owner.contextEpoch_;
+        } else {
+            owner.session_->datasetBinding = std::move(c.c1);
+            owner.session_->availability = std::move(c.availability);
+            owner.session_->densityObservations.swap(c.observations);
+        }
+        owner.operation_.densityProbeReads = c.reads;
+        owner.operation_.catalogPeakOpenFiles = c.loaded.peakOpenFiles;
+        owner.operation_.catalogBoundaryComparisons = c.loaded.boundaryComparisons;
+        owner.operation_.decision = PublicationDecision::Accept;
+    });
+    if (accepted && operation_.kind != OperationKind::RecheckCache) {
+        verification_.reset();
+        previousVerification_.reset();
+    }
+    return accepted;
 }
 
 void ProjectController::processReady(OperationId id)
@@ -889,13 +1460,26 @@ void ProjectController::processReady(OperationId id)
                     c.c.operation_.decision = PublicationDecision::Accept;
                 });
             } else if (operation_.kind == OperationKind::Save) {
-                if (!outcome.save || outcome.imported || outcome.product)
+                if (outcome.saveAsOffer) {
+                    if (!saveV2Capture_ || !saveV2Capture_->saveAs)
+                        throw std::invalid_argument("Unexpected partial Save As offer");
+                    saveV2Offer_ = std::make_shared<const PartialSaveAsRequest>(
+                        PartialSaveAsRequest{QUuid::createUuid(), *outcome.saveAsOffer});
+                } else if (outcome.saveV2) {
+                    prepareSaveV2Adoption(*outcome.saveV2);
+                } else if (!outcome.save || outcome.imported || outcome.product) {
                     throw std::invalid_argument("expected prepared save transaction");
-                committed = lease.accept(&operation_, [](void *data) noexcept {
-                    static_cast<OperationState *>(data)->decision = PublicationDecision::Accept;
-                }); // permission only; baseline and binding await the persisted receipt
+                }
+                if (!outcome.saveAsOffer) {
+                    committed = lease.accept(&operation_, [](void *data) noexcept {
+                        static_cast<OperationState *>(data)->decision = PublicationDecision::Accept;
+                    }); // permission only; baseline and binding await the persisted receipt
+                }
             } else if (operation_.kind == OperationKind::BuildDensity) {
                 committed = acceptDensityBuild(id, lease);
+            } else if (outcome.loadedCatalog || outcome.restoredCatalog) {
+                const auto *restored = outcome.restoredCatalog.get();
+                committed = acceptCatalogOpen(id, lease, restored ? restored->project : *outcome.loadedCatalog, restored);
             } else if (operation_.kind == OperationKind::Open || operation_.kind == OperationKind::RecheckCache
                        || operation_.kind == OperationKind::RestoreRecovery) {
                 const auto *loadedPointer = outcome.restored ? &outcome.restored->project : outcome.loaded.get();
@@ -1070,6 +1654,20 @@ void ProjectController::finishOperation(OperationId id, WorkerStatus status, Ope
         : operation_.failure ? OperationStatus::Failed
         : operation_.cancellationRequested || status == WorkerStatus::Cancelled ? OperationStatus::Cancelled
         : OperationStatus::Discarded;
+    if (operation_.kind == OperationKind::Save && saveV2Capture_) {
+        if (saveV2Offer_ && operation_.status == OperationStatus::Discarded && shutdown_ == ShutdownState::Open
+            && session_ && session_->state.accepts(snapshot_.stamp) && snapshot_.contextEpoch == contextEpoch_) {
+            session_->partialSaveAs = PendingPartialSaveAs{std::move(saveV2Offer_), std::move(saveV2Capture_),
+                                                          snapshot_.stamp, id};
+            operation_.status = OperationStatus::ConfirmationRequired;
+        } else if (!saveV2Capture_->saveAs && operation_.decision != PublicationDecision::Accept
+            && operation_.failure && operation_.failure->saveErrorV2 && operation_.failure->saveErrorV2->unavailable) {
+            operation_.saveAsRequired = true;
+        }
+        saveV2Offer_.reset();
+        saveV2Adoption_.reset();
+        saveV2Capture_.reset();
+    }
     finalize_ = {};
     densityBuildSnapshot_.reset();
     if (operation_.kind == OperationKind::CloseRecovery) recoveryClosing_ = false;
@@ -1142,6 +1740,7 @@ WorkerOutcome recoveryFailure(const persistence::Error &error)
     auto failure = OperationFailure::make(FailureReason::RecoveryFailed, OperationPhase::Preparing);
     failure.recoveryError = error;
     failure.category = error.code == persistence::ErrorCode::ResourceExhausted
+        || error.code == persistence::ErrorCode::BudgetExceeded
         ? FailureCategory::ResourceUnavailable : error.code == persistence::ErrorCode::FileIO
         ? FailureCategory::ExecutionFailure : FailureCategory::InvalidInput;
     return WorkerOutcome::failed(std::move(failure));
@@ -1158,6 +1757,12 @@ const persistence::RecoveryRecord *ProjectController::recoveryRecord() const noe
 { return session_ ? session_->recovery.get() : nullptr; }
 bool ProjectController::recoveryRequiresSaveAs() const noexcept
 { return session_ && session_->recoveryConflict; }
+void ProjectController::acceptRecoverySaveAs() noexcept
+{
+    if (!session_->recoveryConflict) return;
+    session_->recoverySaveAsSource = session_->recovery;
+    session_->recoveryConflict = false;
+}
 const std::vector<persistence::RecoveryCandidate> &ProjectController::recoveryCandidates() const noexcept
 {
     static const std::vector<persistence::RecoveryCandidate> empty;
@@ -1171,28 +1776,75 @@ CommandResult ProjectController::autosave()
     if (runner_.busy()) return CommandResult::rejected(CommandError::Busy);
     if (!session_ || !session_->state.dataset() || recoveryClosing_) return CommandResult::noChange();
     const auto &s = *session_;
-    const auto baseline = s.recoveryConflict ? s.recovery->baseline : s.saved;
-    if (s.recovery && persistence::matchesSavedContent(s.state, *s.recovery->state)
-        && s.recoveryConflict == s.recovery->requiresSaveAs
-        && ((!baseline && !s.recovery->baseline)
-            || (baseline && s.recovery->baseline && baseline->manifestPath == s.recovery->baseline->manifestPath
-                && baseline->manifestDigest == s.recovery->baseline->manifestDigest)))
-        return CommandResult::noChange();
     try {
         const auto &dataset = *s.state.dataset();
-        if (!dataset.location) return CommandResult::rejected(CommandError::UnsafeState);
-        auto snapshot = persistence::captureSnapshot(s.state,
-            QUuid(QString::fromStdString(dataset.location->storageId)), QUuid::createUuid());
-        if (!snapshot) return CommandResult::rejected(CommandError::InvalidValue);
-        auto metadata = std::make_shared<persistence::SavedProject>();
-        metadata->snapshot = std::move(snapshot.value()); metadata->content = dataset;
-        persistence::RecoveryRecord record{s.recoveryId, persistence::RecoveryDisposition::Open,
-            std::move(metadata), baseline, s.recovery ? s.recovery->digest : QByteArray{}, s.recoveryConflict};
-        auto work = [root = recoveryRoot_, record = std::move(record), lease = s.recoveryLease, prepare = recoveryPrepare_]
+        if (!dataset.location || (s.recoveryConflict && !s.recovery))
+            return CommandResult::rejected(CommandError::UnsafeState);
+        const auto storageId = QUuid(QString::fromStdString(dataset.location->storageId));
+        const auto previous = s.recovery;
+        const bool sameLifecycle = previous && previous->disposition == persistence::RecoveryDisposition::Open
+            && s.recoveryConflict == previous->requiresSaveAs;
+        const persistence::RecoveryLimits limits;
+        persistence::RecoveryRecord record;
+        record.sessionId = s.recoveryId;
+        record.digest = previous ? previous->digest : QByteArray{};
+        record.requiresSaveAs = s.recoveryConflict;
+        if (s.catalogSchema || (previous && previous->catalogState)) {
+            std::optional<persistence::RecoveryBaseline> baseline;
+            if (s.recoveryConflict) {
+                if (previous->catalogState) baseline = previous->catalogState->baseline;
+                else if (previous->baseline) baseline = persistence::RecoveryBaseline{previous->baseline->snapshot,
+                    previous->baseline->manifestPath, previous->baseline->manifestDigest};
+            } else if (s.catalogSaved) {
+                baseline = persistence::RecoveryBaseline{s.catalogSaved->snapshot,
+                    s.catalogSaved->manifestPath, s.catalogSaved->manifestDigest};
+            } else if (s.saved) {
+                baseline = persistence::RecoveryBaseline{s.saved->snapshot, s.saved->manifestPath, s.saved->manifestDigest};
+            }
+            auto captured = persistence::captureCatalogRecovery(s.state, storageId, QUuid::createUuid(),
+                s.catalogSchema, limits.manifest, std::move(baseline));
+            if (!captured) {
+                if (captured.error().code == persistence::ErrorCode::ResourceExhausted
+                    || captured.error().code == persistence::ErrorCode::BudgetExceeded)
+                    return CommandResult::rejected(CommandError::ResourceUnavailable);
+                return CommandResult::rejected(CommandError::InvalidValue);
+            }
+            if (sameLifecycle && previous->catalogState
+                && persistence::matchesRecoveryPublication(captured.value(), *previous->catalogState))
+                return CommandResult::noChange();
+            if (previous && previous->requiresSaveAs && !s.recoveryConflict) {
+                const auto &confirmed = captured.value().baseline;
+                if (!confirmed || s.recoverySaveAsSource != previous)
+                    return CommandResult::rejected(CommandError::UnsafeState);
+                record.saveAsEvidence = std::shared_ptr<const persistence::RecoverySaveAsEvidence>(
+                    new persistence::RecoverySaveAsEvidence(s.recoveryId, previous->digest,
+                        confirmed->manifestPath, confirmed->manifestDigest));
+            }
+            record.catalogState = std::make_shared<const persistence::RecoveryStateV3>(std::move(captured.value()));
+        } else {
+            const auto baseline = s.recoveryConflict ? previous->baseline : s.saved;
+            if (sameLifecycle && previous->state && previous->state->content.location
+                && dataset.location->storageDirectory == previous->state->content.location->storageDirectory
+                && dataset.location->relativeCachePath == previous->state->content.location->relativeCachePath
+                && persistence::matchesSavedContent(s.state, *previous->state)
+                && ((!baseline && !previous->baseline)
+                    || (baseline && previous->baseline && baseline->manifestPath == previous->baseline->manifestPath
+                        && baseline->manifestDigest == previous->baseline->manifestDigest)))
+                return CommandResult::noChange();
+            auto snapshot = persistence::captureSnapshot(s.state, storageId, QUuid::createUuid());
+            if (!snapshot) return CommandResult::rejected(CommandError::InvalidValue);
+            auto metadata = std::make_shared<persistence::SavedProject>();
+            metadata->snapshot = std::move(snapshot.value());
+            metadata->content = dataset;
+            record.state = std::move(metadata);
+            record.baseline = baseline;
+        }
+        auto work = [root = recoveryRoot_, record = std::move(record), lease = s.recoveryLease,
+                     limits, prepare = recoveryPrepare_]
             (const OperationSnapshot &, const WorkerControl &control) mutable {
             auto cancel = [&control] { return control.cancelled(); };
-            auto result = prepare ? prepare(root, std::move(record), lease, {}, cancel)
-                : persistence::RecoveryTransaction::prepare(root, std::move(record), lease, {}, cancel);
+            auto result = prepare ? prepare(root, std::move(record), lease, limits, cancel)
+                : persistence::RecoveryTransaction::prepare(root, std::move(record), lease, limits, cancel);
             if (control.cancelled()) return WorkerOutcome::cancelled();
             if (!result) return recoveryFailure(result.error());
             WorkerOutcome outcome; outcome.status = WorkerStatus::Succeeded;
@@ -1214,6 +1866,7 @@ void ProjectController::processRecoveryReceipt(OperationId id,
     if (operation_.kind == OperationKind::Autosave && session_ && snapshot_.contextEpoch == contextEpoch_
         && snapshot_.projectContext && snapshot_.projectContext->projectIdentity == session_->state.runtimeIdentity()
         && record->sessionId == session_->recoveryId) {
+        if (!record->requiresSaveAs) session_->recoverySaveAsSource.reset();
         session_->recovery = std::move(record); session_->recoveryLease = std::move(lease);
     }
     recoveryCandidates_.reset();
@@ -1226,8 +1879,7 @@ CommandResult ProjectController::discoverRecovery(persistence::RecoveryLimits li
     if (entry.outcome == CommandOutcome::Rejected) return entry;
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
     return startWork([root = recoveryRoot_, limits](const OperationSnapshot &, const WorkerControl &control) {
-        auto cancelled = [](void *context) noexcept { return static_cast<const WorkerControl *>(context)->cancelled(); };
-        auto result = persistence::discoverRecovery(root, limits, cancelled, const_cast<WorkerControl *>(&control));
+        auto result = persistence::discoverProjectRecovery(root, limits, [&control] { return control.cancelled(); });
         if (control.cancelled()) return WorkerOutcome::cancelled();
         if (!result) return recoveryFailure(result.error());
         WorkerOutcome outcome; outcome.status = WorkerStatus::Succeeded;
@@ -1244,11 +1896,22 @@ CommandResult ProjectController::restoreRecovery(RecoveryRequest request)
     if ((request.expectedContext && request.expectedContext != importContext())
         || (session_ && !request.replacementConfirmed))
         return CommandResult::rejected(CommandError::UnsafeState, ErrorDetail::ReplacementNotConfirmed);
-    if (!request.candidate.record || !request.readerLimits.memoryBytes || request.readerLimits.maxOpenFiles < 2)
+    if (!request.candidate.record || request.candidate.record->sessionId != request.candidate.sessionId
+        || !request.readerLimits.memoryBytes || request.readerLimits.maxOpenFiles < 2)
         return CommandResult::rejected(CommandError::InvalidValue);
     const auto confirmed = request.replacementConfirmed;
     return startWork([root = recoveryRoot_, request = std::move(request)]
         (const OperationSnapshot &, const WorkerControl &control) {
+        if (request.candidate.record->catalogState) {
+            auto result = persistence::restoreCatalogRecovery(root, request.candidate, request.limits,
+                applicationOpenV2Limits(request.limits.manifest, request.readerLimits),
+                [&control] { return control.cancelled(); });
+            if (control.cancelled()) return WorkerOutcome::cancelled();
+            if (!result) return recoveryFailure(result.error());
+            WorkerOutcome outcome; outcome.status = WorkerStatus::Succeeded;
+            outcome.restoredCatalog = std::make_shared<const persistence::RestoredCatalogRecovery>(std::move(result.value()));
+            return outcome;
+        }
         auto cancel = [](void *context) noexcept { return static_cast<const WorkerControl *>(context)->cancelled(); };
         auto result = persistence::restoreRecovery(root, request.candidate, request.limits, request.readerLimits,
             cancel, const_cast<WorkerControl *>(&control));
@@ -1265,7 +1928,8 @@ CommandResult ProjectController::rejectRecovery(persistence::RecoveryCandidate c
     const auto entry = checkEntry();
     if (entry.outcome == CommandOutcome::Rejected) return entry;
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
-    if (!candidate.record) return CommandResult::rejected(CommandError::InvalidValue);
+    if (!candidate.record || candidate.record->sessionId != candidate.sessionId)
+        return CommandResult::rejected(CommandError::InvalidValue);
     return startWork([root = recoveryRoot_, record = *candidate.record, limits, prepare = recoveryPrepare_]
         (const OperationSnapshot &, const WorkerControl &control) mutable {
         record.disposition = persistence::RecoveryDisposition::Rejected;

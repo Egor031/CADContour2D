@@ -14,9 +14,10 @@ codec; миграции и молчаливое игнорирование не�
 ## Расширение задачи 06
 
 В 06.5-T1 добавлен [headless codec manifest v2](project-manifest-v2-format.md) для
-версий Density Map и активного выбора. Текущие Save/Open/Autosave/Recovery используют
-строгий codec v1. Атомарность публикации, слоты переноса и частичная доступность при
-интеграции v2 подчиняются [architecture.md, §28.4](architecture.md#284-будущее-расширение-density-persistence-065).
+версий Density Map и активного выбора. С 06.5-T5 диспетчер Open поддерживает обе
+схемы, а сеансы v1 без карт продолжают использовать строгий codec v1.
+Атомарность, слоты и частичная доступность описаны в
+[architecture.md, §28.4](architecture.md#284-density-persistence-065).
 
 ## Точная схема
 

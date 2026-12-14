@@ -138,7 +138,8 @@ public:
         FirstIdentityResource, ChangedIdentity, ResolverIO, ResolverUnsafe, ResolverMissing,
         SecondBasicIO, SecondBasicResource, FirstBasicIO, FirstBasicResource };
     ObservationFault(ProjectController &controller, const QString &path, Mode mode)
-        : controller_(controller), path_(QDir::toNativeSeparators(path).toStdWString()), mode_(mode),
+        : controller_(controller), path_(QDir::toNativeSeparators(path).toStdWString()),
+          leasedName_(L"\\\\?\\" + path_), mode_(mode),
           identity_(__imp_GetFileInformationByHandle, information),
           basic_(__imp_GetFileInformationByHandleEx, basicInformation),
           attributes_(__imp_GetFileAttributesW, attributes)
@@ -156,9 +157,19 @@ public:
     int basicCalls() const { return basicCalls_; }
     int pathCalls() const { return pathCalls_; }
 private:
+    bool observesCache(HANDLE handle) const
+    {
+        // Version dispatch independently leases the manifest. Inject these
+        // failures only at the two observations of the C1 dataset handle.
+        std::array<wchar_t, 1024> name{};
+        const auto size = GetFinalPathNameByHandleW(handle, name.data(), static_cast<DWORD>(name.size()),
+            FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+        return size && size < name.size() && _wcsicmp(name.data(), leasedName_.c_str()) == 0;
+    }
     static BOOL WINAPI information(HANDLE handle, LPBY_HANDLE_FILE_INFORMATION output)
     {
         auto &self = *active_;
+        if (!self.observesCache(handle)) return self.identity_.original()(handle, output);
         const auto call = ++self.identityCalls_;
         const bool first = call == 1;
         const bool second = call == 2;
@@ -173,7 +184,7 @@ private:
     static BOOL WINAPI basicInformation(HANDLE handle, FILE_INFO_BY_HANDLE_CLASS kind, LPVOID output, DWORD size)
     {
         auto &self = *active_;
-        if (kind == FileBasicInfo) {
+        if (kind == FileBasicInfo && self.observesCache(handle)) {
             const auto call = ++self.basicCalls_;
             const bool io = (call == 1 && self.mode_ == Mode::FirstBasicIO) || (call == 2 && self.mode_ == Mode::SecondBasicIO);
             const bool resource = (call == 1 && self.mode_ == Mode::FirstBasicResource)
@@ -194,7 +205,7 @@ private:
     }
     static inline ObservationFault *active_ = nullptr;
     ProjectController &controller_;
-    std::wstring path_;
+    std::wstring path_, leasedName_;
     Mode mode_;
     std::atomic<int> identityCalls_ = 0, basicCalls_ = 0, pathCalls_ = 0;
     ScopedImport<decltype(&GetFileInformationByHandle)> identity_;
@@ -527,36 +538,42 @@ TEST_P(BadManifest, FailurePreservesPreviousSessionBaselineHistoryAndBinding)
 }
 INSTANTIATE_TEST_SUITE_P(InvalidInputs, BadManifest, testing::Range(0, 15));
 
-TEST_F(Open, RejectsDensityManifestV2WithoutReplacingCurrentProject)
+TEST_F(Open, DispatchesStrictV1AndDensityV2FromThePublishedBytes)
 {
     const auto legacy = bytes(target);
     const auto density = bytes(QStringLiteral(MANIFEST_TEST_FIXTURES "/manifest-v2-catalog.pc2dproj"));
     const auto decoded = decodeManifestV2(density, manifestLimits);
     ASSERT_TRUE(decoded) << decoded.error().detail.toStdString();
+    const auto strictV1 = decodeManifest(density, manifestLimits);
+    ASSERT_FALSE(strictV1);
+    EXPECT_EQ(strictV1.error().code, ErrorCode::UnsupportedVersion);
     ASSERT_EQ(controller.setCell(.5).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller.setCell(.75).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
     const auto stamp = controller.project()->operationStamp();
-    const auto binding = controller.project()->dataset()->location;
-    const auto saved = controller.savedProject();
     write(target, density);
 
     OpenRequest request{target};
     request.replacementConfirmed = true;
     ASSERT_EQ(controller.openProject(request).outcome, CommandOutcome::Applied);
     ASSERT_TRUE(finish(controller));
-    ASSERT_EQ(controller.operation().status, OperationStatus::Failed);
-    ASSERT_TRUE(controller.operation().failure);
-    ASSERT_TRUE(controller.operation().failure->openError);
-    EXPECT_EQ(controller.operation().failure->openError->code, ErrorCode::UnsupportedVersion);
-    EXPECT_EQ(controller.operation().failure->openError->field, QStringLiteral("version"));
+    ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
     ASSERT_TRUE(controller.project());
-    EXPECT_EQ(controller.project()->operationStamp(), stamp);
-    EXPECT_EQ(controller.project()->dataset()->location, binding);
-    EXPECT_EQ(controller.savedProject(), saved);
-    EXPECT_TRUE(controller.isDirty());
-    EXPECT_TRUE(controller.canUndo());
-    EXPECT_TRUE(controller.canRedo());
+    EXPECT_NE(controller.project()->runtimeIdentity(), stamp.projectIdentity);
+    ASSERT_TRUE(controller.savedProjectV2());
+    EXPECT_EQ(controller.savedProjectV2()->manifestDigest, QCryptographicHash::hash(density, QCryptographicHash::Sha256));
+    ASSERT_EQ(controller.densityMaps().size(), decoded.value().densityMaps.size());
+    for (std::size_t n = 0; n < controller.densityMaps().size(); ++n) {
+        const auto id = decoded.value().densityMaps[n].id;
+        EXPECT_EQ(controller.densityMaps()[n].description->id, id);
+        ASSERT_TRUE(controller.densityAvailability(id));
+        EXPECT_EQ(controller.densityAvailability(id)->access, CacheAccess::Missing);
+    }
+    EXPECT_EQ(controller.activeDensityMapId(), decoded.value().activeDensityMapId);
+    EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::Missing);
+    EXPECT_FALSE(controller.isDirty());
+    EXPECT_FALSE(controller.canUndo());
+    EXPECT_FALSE(controller.canRedo());
     EXPECT_EQ(bytes(target), density);
 
     write(target, legacy);
@@ -565,6 +582,53 @@ TEST_F(Open, RejectsDensityManifestV2WithoutReplacingCurrentProject)
     ASSERT_TRUE(controller.savedProject());
     EXPECT_EQ(controller.project()->projectId(), original.projectId);
     EXPECT_EQ(controller.savedProject()->manifestDigest, QCryptographicHash::hash(legacy, QCryptographicHash::Sha256));
+    EXPECT_FALSE(controller.isDirty());
+}
+
+TEST_F(Open, EmptyV2CatalogRetainsItsSchemaThroughSave)
+{
+    ProjectSnapshotV2 initial;
+    initial.project = original;
+    auto encoded = encodeManifestV2(initial, manifestLimits);
+    ASSERT_TRUE(encoded);
+    write(target, encoded.value());
+    open();
+    ASSERT_TRUE(controller.savedProjectV2());
+    EXPECT_TRUE(controller.densityMaps().empty());
+    EXPECT_FALSE(controller.isDirty());
+    ASSERT_EQ(controller.setCell(std::nextafter(1.0, 2.0)).outcome, CommandOutcome::Applied);
+    ASSERT_EQ(controller.saveProject().outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(finish(controller));
+    ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    const auto decoded = decodeManifestV2(bytes(target), manifestLimits);
+    ASSERT_TRUE(decoded);
+    EXPECT_TRUE(decoded.value().densityMaps.empty());
+    EXPECT_EQ(decoded.value().project.cell, std::nextafter(1.0, 2.0));
+    EXPECT_FALSE(controller.isDirty());
+}
+
+TEST_F(Open, CatalogRecheckAcceptsObservationsWithoutOverwritingALaterEdit)
+{
+    ProjectSnapshotV2 initial;
+    initial.project = original;
+    auto encoded = encodeManifestV2(initial, manifestLimits);
+    ASSERT_TRUE(encoded);
+    write(target, encoded.value());
+    open();
+    const auto cache = QString::fromStdWString(controller.project()->dataset()->cachePath().wstring());
+    ASSERT_TRUE(QFile::rename(cache, cache + ".missing"));
+    ASSERT_EQ(controller.recheckPointCache().outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(ready());
+    ASSERT_EQ(controller.setCell(std::nextafter(controller.project()->cell(), 2.0)).outcome, CommandOutcome::Applied);
+    const auto stampAfterEdit = controller.project()->operationStamp();
+    const auto saved = controller.savedProjectV2();
+    ASSERT_TRUE(finish(controller));
+    ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::Missing);
+    EXPECT_EQ(controller.project()->operationStamp(), stampAfterEdit);
+    EXPECT_EQ(controller.savedProjectV2(), saved);
+    EXPECT_TRUE(controller.isDirty());
+    ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
     EXPECT_FALSE(controller.isDirty());
 }
 

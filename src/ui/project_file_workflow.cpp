@@ -6,6 +6,8 @@
 #include <QPointer>
 #include <QTimer>
 
+#include <algorithm>
+
 namespace cadcontour {
 
 bool ProjectViewModel::canDiscoverRecovery() const noexcept
@@ -41,16 +43,31 @@ QVariantList ProjectViewModel::recoveryCandidates() const
         case Unknown: relation = QStringLiteral("Unknown — отношение к явному сохранению неизвестно"); break;
         }
         QString metadata;
-        if (candidate.record && candidate.record->state) {
+        const persistence::ProjectSnapshot *snapshot = nullptr;
+        QString cachePath, baselinePath;
+        if (candidate.record && candidate.record->catalogState) {
+            const auto &state = *candidate.record->catalogState;
+            snapshot = &persistence::recoveryBaseSnapshot(state.snapshot);
+            const auto cacheBinding = std::ranges::find_if(state.bindings, [snapshot](const auto &binding) {
+                const auto *id = std::get_if<cache::CacheId>(&binding.id);
+                return id && *id == snapshot->pointCacheId;
+            });
+            if (cacheBinding != state.bindings.end()) cachePath = QDir(cacheBinding->root).filePath(cacheBinding->relativePath);
+            if (state.baseline) baselinePath = state.baseline->manifestPath;
+        } else if (candidate.record && candidate.record->state) {
             const auto &state = *candidate.record->state;
+            snapshot = &state.snapshot;
+            cachePath = QString::fromStdWString(state.content.cachePath().wstring());
+            if (candidate.record->baseline) baselinePath = candidate.record->baseline->manifestPath;
+        }
+        if (snapshot) {
             metadata = QStringLiteral("Источник: %1\ncell: %2 мм · Точек: %3\nPoint Cache: %4\nДоступность кэша проверяется ограниченно при восстановлении.")
-                .arg(QString::fromStdWString(state.content.sourcePath.wstring()))
-                .arg(QString::number(state.snapshot.cell, 'g', QLocale::FloatingPointShortest))
-                .arg(state.content.pointCount)
-                .arg(QString::fromStdWString(state.content.cachePath().wstring()));
-            metadata += QStringLiteral("\nSnapshot: ") + state.snapshot.snapshotId.toString(QUuid::WithoutBraces);
-            if (candidate.record->baseline)
-                metadata += QStringLiteral("\nЯвный проект: ") + candidate.record->baseline->manifestPath;
+                .arg(snapshot->source.path)
+                .arg(QString::number(snapshot->cell, 'g', QLocale::FloatingPointShortest))
+                .arg(snapshot->datasets.front().metadata.pointCount)
+                .arg(cachePath);
+            metadata += QStringLiteral("\nSnapshot: ") + snapshot->snapshotId.toString(QUuid::WithoutBraces);
+            if (!baselinePath.isEmpty()) metadata += QStringLiteral("\nЯвный проект: ") + baselinePath;
         }
         if (candidate.error)
             metadata += QStringLiteral("\nRecovery: код %1 · %2").arg(int(candidate.error->code)).arg(candidate.error->detail);
@@ -114,20 +131,23 @@ QString ProjectViewModel::cacheStatusText() const
     }
     if (availability->pathError) reason += QStringLiteral("\n") + availability->pathError->detail;
     if (availability->cacheError) reason += QStringLiteral("\n") + availability->cacheError->detail;
+    if (controller_.canEditCell())
+        return reason + QStringLiteral("\nДоступны каталог карт и ограниченная повторная проверка.");
     return reason + QStringLiteral("\nДоступны просмотр сведений, закрытие, замена и ограниченная повторная проверка. "
                                   "Изменение cell, Undo/Redo и сохранение запрещены до восстановления доступности.");
 }
 
 bool ProjectViewModel::canSave() const noexcept
 {
-    return actionsEnabled() && hasDataset() && cacheAvailable() && !controller_.unconfirmedSave()
+    return actionsEnabled() && hasDataset() && controller_.canEditCell() && !controller_.unconfirmedSave()
         && !workflowPending() && !selectionContext_
         && (!operationActive() || controller_.operation().kind == OperationKind::Autosave);
 }
 
 bool ProjectViewModel::canRecheck() const noexcept
 {
-    return actionsEnabled() && hasProject() && (controller_.savedProject() || controller_.recoveryRecord())
+    return actionsEnabled() && hasProject() && (controller_.savedProject() || controller_.recoveryRecord()
+        || !controller_.densityMaps().empty())
         && !controller_.unconfirmedSave() && !workflowPending() && !selectionContext_
         && (!operationActive() || controller_.operation().kind == OperationKind::Autosave);
 }
@@ -135,7 +155,7 @@ bool ProjectViewModel::canRecheck() const noexcept
 bool ProjectViewModel::canEditCell() const noexcept
 {
     const auto &operation = controller_.operation();
-    return actionsEnabled() && hasProject() && cacheAvailable()
+    return actionsEnabled() && hasProject() && controller_.canEditCell()
         && (!operation.active || (operation.kind != OperationKind::Import && operation.kind != OperationKind::Open
                                  && operation.kind != OperationKind::RestoreRecovery));
 }
@@ -379,7 +399,7 @@ void ProjectViewModel::advanceWorkflow()
             || intent_ == Intent::Close || intent_ == Intent::Exit || intent_ == Intent::RestoreRecovery;
         if (replacing && dirty() && !discardApproved_ && !saveRequested_) { promptWorkflow(QStringLiteral("dirty")); return; }
         if (saveRequested_) {
-            if (!cacheAvailable() || controller_.unconfirmedSave()) {
+            if (!controller_.canEditCell() || controller_.unconfirmedSave()) {
                 fileMessage_ = QStringLiteral("Сохранение недоступно. Проверьте Point Cache или откройте manifest после неопределённого Save.");
                 endWorkflow(); return;
             }
@@ -488,6 +508,8 @@ void ProjectViewModel::observeFileOperation()
                 : QStringLiteral("Ограниченная проверка Point Cache завершена.");
         else if (operation.status == OperationStatus::Cancelled || operation.status == OperationStatus::Discarded)
             fileMessage_ = QStringLiteral("Операция отменена или результат отклонён. Текущий проект сохранён в сеансе.");
+        else if (operation.status == OperationStatus::ConfirmationRequired)
+            fileMessage_ = QStringLiteral("Для сохранения с пропуском недоступных наборов требуется отдельное подтверждение.");
         else {
             fileMessage_ = QStringLiteral("Ошибка файловой операции. Текущий проект и история сохранены.");
             if (operation.failure && operation.failure->saveError) {
@@ -497,8 +519,11 @@ void ProjectViewModel::observeFileOperation()
                 case InvalidTarget: fileMessage_ += QStringLiteral("\nНедопустимое расположение проекта."); break;
                 case Conflict: fileMessage_ += QStringLiteral("\nКонфликт пути или независимо изменённый manifest. Выберите отдельный каталог для Save As."); break;
                 case Locked: fileMessage_ += QStringLiteral("\nКаталог занят другой операцией сохранения."); break;
-                case MissingDataset: fileMessage_ += QStringLiteral("\nPoint Cache отсутствует."); break;
-                case ChangedDataset: fileMessage_ += QStringLiteral("\nPoint Cache изменился после проверки."); break;
+                case MissingDataset: fileMessage_ += operation.failure->saveErrorV2
+                    ? QStringLiteral("\nНабор данных отсутствует.") : QStringLiteral("\nPoint Cache отсутствует."); break;
+                case ChangedDataset: fileMessage_ += operation.failure->saveErrorV2
+                    ? QStringLiteral("\nНабор данных изменился после проверки.")
+                    : QStringLiteral("\nPoint Cache изменился после проверки."); break;
                 case FileIO: fileMessage_ += QStringLiteral("\nОшибка чтения или записи файлов."); break;
                 case ResourceUnavailable: fileMessage_ += QStringLiteral("\nНедостаточно доступных ресурсов."); break;
                 case InvalidSnapshot: fileMessage_ += QStringLiteral("\nНекорректное сохраняемое состояние."); break;
@@ -514,6 +539,8 @@ void ProjectViewModel::observeFileOperation()
             if (operation.failure && operation.failure->recoveryError)
                 fileMessage_ += QStringLiteral("\nRecovery: код %1 · %2")
                     .arg(int(operation.failure->recoveryError->code)).arg(operation.failure->recoveryError->detail);
+            if (operation.saveAsRequired)
+                fileMessage_ += QStringLiteral("\nИспользуйте «Сохранить как…», чтобы проверить список исключений.");
             if (controller_.unconfirmedSave())
                 fileMessage_ += QStringLiteral("\nРезультат Save неопределён. Для проверки откройте manifest заново; повторное сохранение запрещено.");
         }

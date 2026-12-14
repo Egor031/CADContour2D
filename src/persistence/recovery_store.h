@@ -8,6 +8,8 @@
 
 class QFileDevice;
 
+namespace cadcontour { class ProjectController; }
+
 namespace cadcontour::persistence {
 
 enum class RecoveryDisposition { Open, Closed, Rejected };
@@ -33,6 +35,20 @@ private:
     void *handle_;
     QUuid session_;
 };
+
+// Transient owner evidence. It is issued only after an applicable persisted Save As,
+// and is scoped to the recovery version and the exact new explicit baseline.
+class RecoverySaveAsEvidence {
+    friend class cadcontour::ProjectController;
+    friend class RecoveryTransaction;
+    RecoverySaveAsEvidence(QUuid session, QByteArray before, QString path, QByteArray digest)
+        : session_(session), before_(std::move(before)), path_(std::move(path)), digest_(std::move(digest)) {}
+    QUuid session_;
+    QByteArray before_;
+    QString path_;
+    QByteArray digest_;
+};
+
 struct RecoveryRecord {
     QUuid sessionId;
     RecoveryDisposition disposition = RecoveryDisposition::Open;
@@ -41,6 +57,7 @@ struct RecoveryRecord {
     QByteArray digest;
     bool requiresSaveAs = false; // established conflict; baseline is provenance, not a saved state
     std::shared_ptr<const RecoveryStateV3> catalogState;
+    std::shared_ptr<const RecoverySaveAsEvidence> saveAsEvidence;
 };
 struct RecoveryCandidate {
     QUuid sessionId;
@@ -78,6 +95,9 @@ Result<RestoredRecovery> restoreRecovery(const QString &root, const RecoveryCand
     RecoveryLimits limits, cache::ResourceLimits readerLimits,
     cache::CacheReader::CancelCheck cancel = nullptr, void *context = nullptr);
 Result<std::vector<RecoveryCandidate>> discoverCatalogRecovery(const QString &root, RecoveryLimits limits = {},
+    const density::Cancel &cancel = {});
+// Mixed discovery for the controller. Legacy records retain their legacy representation.
+Result<std::vector<RecoveryCandidate>> discoverProjectRecovery(const QString &root, RecoveryLimits limits = {},
     const density::Cancel &cancel = {});
 Result<RestoredCatalogRecovery> restoreCatalogRecovery(const QString &root, const RecoveryCandidate &candidate,
     RecoveryLimits limits, OpenV2Limits openLimits, const density::Cancel &cancel = {});

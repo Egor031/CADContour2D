@@ -143,7 +143,14 @@ Result<LoadedProject> loadProject(const QString &path, ManifestLimits limits,
     auto snapshot = readManifest(file, limits, &digest);
     if (!snapshot) return snapshot.error();
     file.close(); // dataset probe's two-handle budget excludes this completed metadata read
-    auto saved = bindProjectSnapshot(std::move(snapshot.value()), root, manifest.value().absolutePath, std::move(digest));
+    return detail::prepareLegacyProject(std::move(snapshot.value()), root, manifest.value().absolutePath,
+        std::move(digest), readerLimits, cancel, context);
+}
+
+Result<LoadedProject> detail::prepareLegacyProject(ProjectSnapshot snapshot, QString root, QString path,
+    QByteArray digest, cache::ResourceLimits readerLimits, cache::CacheReader::CancelCheck cancel, void *context)
+{
+    auto saved = bindProjectSnapshot(std::move(snapshot), std::move(root), std::move(path), std::move(digest));
     if (!saved) return saved.error();
     return probe(std::make_shared<SavedProject>(*saved.value()), readerLimits, cancel, context);
 }

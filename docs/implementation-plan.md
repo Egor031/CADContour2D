@@ -517,7 +517,13 @@ Structured error различает снимок, отмену, ресурс, п
   сохраняют каталог, выбор и физические привязки в envelope 3. Discovery
   сверяет логическое содержимое и точный digest явного сохранения.
   Restore независимо проверяет доступность C1 и каждой D и сохраняет sticky Save As
-  при конфликте. Штатный C++ workflow переключается на новые пути в 06.5-T5.
+  при конфликте.
+- **Реализовано в 06.5-T5:** штатные C++ Open, Save, Save As, Autosave и Recovery
+  используют каталог v2 и envelope 3. Recheck обновляет отдельно доступность C1
+  и каждой D. Точное согласие на частичный Save As и применение receipt принадлежат
+  `ProjectController`. [Контракты C++ workflow](architecture.md#284-density-persistence-065).
+- **Следующий подэтап 06.5-T6:** GUI-подтверждение частичного Save As, диагностика
+  доступности и нативная проверка полного workflow.
 - **Завершение:** round-trip всех версий и active choice без rasterization;
   атомарная публикация и failure/cancel сохраняют прежний save, поздние правки
   и recovery. Missing Point Cache не блокирует готовые карты, ROI и обычный Save

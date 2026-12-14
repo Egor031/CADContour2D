@@ -991,12 +991,12 @@ INSTANTIATE_TEST_SUITE_P(DensityControllerAfterSelection, DensityControllerPendi
 TEST_F(DensityControllerLifecycle, DestructiveFileIntentIsStaleAfterSelectionAndAba)
 {
     ASSERT_NO_FATAL_FAILURE(buildPair());
-    const auto a = firstDescription;
-    const auto b = controller.densityMaps().back().description;
     ASSERT_EQ(controller.saveProject({manifest}).outcome, CommandOutcome::Applied);
     ASSERT_TRUE(finish(controller));
     ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
     RecoveryTestAccess::timers(controller);
+    const auto a = controller.densityMaps().front().description;
+    const auto b = controller.densityMaps().back().description;
     ASSERT_EQ(controller.selectDensityMap(a->id).outcome, CommandOutcome::Applied);
     for (const bool aba : {false, true}) {
         SCOPED_TRACE(aba);

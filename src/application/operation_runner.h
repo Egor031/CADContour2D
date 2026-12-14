@@ -39,6 +39,7 @@ struct OperationContext {
     PublicationDecision decision = PublicationDecision::Pending;
     ReadyOutcome outcome;
     std::optional<persistence::SaveCommitResult> saveReceipt;
+    std::optional<persistence::SaveCommitResultV2> saveV2Receipt;
     std::optional<persistence::RecoveryReceipt> recoveryReceipt;
 };
 } // namespace detail
@@ -109,6 +110,7 @@ signals:
     void saveFinished(cadcontour::OperationId id,
                       std::shared_ptr<const cadcontour::persistence::SavedProject> prepared,
                       cadcontour::persistence::SaveCommitResult receipt);
+    void saveV2Finished(cadcontour::OperationId id, cadcontour::persistence::SaveCommitResultV2 receipt);
     void recoveryFinished(cadcontour::OperationId id,
         std::shared_ptr<const cadcontour::persistence::RecoveryRecord> record,
         std::shared_ptr<const cadcontour::persistence::RecoveryLease> lease,

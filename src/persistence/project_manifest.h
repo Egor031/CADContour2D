@@ -102,9 +102,11 @@ struct ProjectSnapshotV2 {
     std::vector<DensityDatasetDescriptor> densityDatasets;
 };
 
+using VersionedProjectSnapshot = std::variant<ProjectSnapshot, ProjectSnapshotV2>;
+
 // Metadata-only projection for a prospective destination. Does not save, copy, read a
 // dataset, establish a save baseline or assert the destination files are available.
-// These entry points are strictly v1, including all current Save/Open/Recovery callers.
+// These entry points are strictly v1.
 Result<ProjectSnapshot> captureSnapshot(const ProjectState &state, QUuid storageId, QUuid snapshotId);
 Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimits limits);
 Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits limits);
@@ -122,5 +124,7 @@ Result<ProjectSnapshotV2> captureSnapshotV2(const ProjectState &state, QUuid sto
 Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestLimits limits);
 Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimits limits);
 Result<ProjectSnapshotV2> readManifestV2(QIODevice &device, ManifestLimits limits, QByteArray *digest = nullptr);
+Result<VersionedProjectSnapshot> readVersionedManifest(QIODevice &device, ManifestLimits limits,
+    QByteArray *digest);
 
 } // namespace cadcontour::persistence

@@ -347,17 +347,16 @@ QString mapField(DensityMapId id, RasterGridAxis axis = RasterGridAxis::None)
     return field;
 }
 
-Result<ProjectSnapshotV2> readSnapshot(const QString &root, const QString &name, QString &path,
-    ManifestLimits limits, QByteArray &digest)
+template<class Snapshot>
+Result<Snapshot> readSnapshot(const QString &root, const QString &name, QString &path,
+    ManifestLimits limits, QByteArray &digest, Result<Snapshot> (*read)(QIODevice &, ManifestLimits, QByteArray *))
 {
     auto device = openLeasedFile(path);
     if (!device) return device.error();
     const auto handle = cache::file::nativeHandle(*device.value());
     const auto identity = verifyBinding(handle, root, name, path);
     if (!identity) return identity.error();
-    auto snapshot = readManifestV2(*device.value(), limits, &digest);
-    if (!snapshot && snapshot.error().admissionBudgetExceeded)
-        return Error{ErrorCode::BudgetExceeded, snapshot.error().field, snapshot.error().detail};
+    auto snapshot = read(*device.value(), limits, &digest);
     if (!snapshot) return snapshot.error();
     const auto repeated = verifyBinding(handle, root, name, path, &path);
     if (!repeated) return repeated.error();
@@ -438,11 +437,10 @@ Result<LoadedProjectV2> prepareDatasets(LoadedProjectV2 loaded, const DatasetLoc
     return loaded;
 }
 
-Result<LoadedProjectV2> prepareOpen(const QString &path, OpenV2Limits limits,
-    const density::Cancel &cancel, const Hook &hook)
-try {
-    if (cancel && cancel()) return cancelled();
-    if (!hasDatasetBudget(limits)) return datasetBudgetExceeded();
+template<class Snapshot>
+Result<Snapshot> readOpenSnapshot(const QString &path, ManifestLimits limits, LoadedProjectV2 &location,
+    Result<Snapshot> (*read)(QIODevice &, ManifestLimits, QByteArray *))
+{
     const QFileInfo selected(path);
     if (!selected.isAbsolute() || selected.suffix().compare(u"pc2dproj", Qt::CaseInsensitive) != 0
         || !validateDatasetPath(selected.fileName()))
@@ -452,12 +450,22 @@ try {
     auto manifest = resolveDatasetPathAtCanonicalRoot(root.value(), selected.fileName());
     if (!manifest) return manifest.error();
     if (!manifest.value().exists) return missingPath();
+    location.root = std::move(root.value());
+    location.manifestPath = manifest.value().absolutePath;
+    return readSnapshot(location.root, selected.fileName(), location.manifestPath, limits,
+        location.manifestDigest, read);
+}
+
+Result<LoadedProjectV2> prepareOpen(const QString &path, OpenV2Limits limits,
+    const density::Cancel &cancel, const Hook &hook)
+try {
+    if (cancel && cancel()) return cancelled();
+    if (!hasDatasetBudget(limits)) return datasetBudgetExceeded();
     LoadedProjectV2 loaded;
-    loaded.root = std::move(root.value());
-    loaded.manifestPath = manifest.value().absolutePath;
     loaded.peakOpenFiles = 2; // manifest lease and one temporary observation of its current name
-    auto snapshot = readSnapshot(loaded.root, selected.fileName(), loaded.manifestPath, limits.manifest,
-        loaded.manifestDigest); // closes the manifest before checking any dataset
+    auto snapshot = readOpenSnapshot(path, limits.manifest, loaded, readManifestV2);
+    if (!snapshot && snapshot.error().admissionBudgetExceeded)
+        return Error{ErrorCode::BudgetExceeded, snapshot.error().field, snapshot.error().detail};
     if (!snapshot) return snapshot.error();
     loaded.snapshot = std::move(snapshot.value());
     const DatasetLocationV2 pointCache{loaded.root, loaded.snapshot.project.datasets.front().relativePath};
@@ -496,6 +504,34 @@ Result<LoadedProjectV2> loadProjectV2(const QString &manifestPath, OpenV2Limits 
 {
     return prepareOpen(manifestPath, limits, cancel, {});
 }
+
+Result<VersionedLoadedProject> loadVersionedProject(const QString &path, OpenV2Limits limits,
+    const density::Cancel &cancel)
+try {
+    if (cancel && cancel()) return cancelled();
+    if (!hasDatasetBudget(limits)) return datasetBudgetExceeded();
+    LoadedProjectV2 loaded;
+    auto snapshot = readOpenSnapshot(path, limits.manifest, loaded, readVersionedManifest);
+    if (!snapshot) return snapshot.error();
+    if (cancel && cancel()) return cancelled();
+    if (auto *legacy = std::get_if<ProjectSnapshot>(&snapshot.value())) {
+        auto currentCancel = &cancel;
+        auto project = detail::prepareLegacyProject(std::move(*legacy), std::move(loaded.root),
+            std::move(loaded.manifestPath), std::move(loaded.manifestDigest), limits.pointCache,
+            [](void *context) noexcept {
+                const auto &check = **static_cast<const density::Cancel **>(context);
+                return check && check();
+            }, &currentCancel);
+        if (!project) return project.error();
+        return VersionedLoadedProject{std::move(project.value())};
+    }
+    loaded.peakOpenFiles = 2;
+    loaded.snapshot = std::get<ProjectSnapshotV2>(std::move(snapshot.value()));
+    const DatasetLocationV2 pointCache{loaded.root, loaded.snapshot.project.datasets.front().relativePath};
+    auto project = prepareDatasets(std::move(loaded), pointCache, {}, limits, cancel, {});
+    if (!project) return project.error();
+    return VersionedLoadedProject{std::move(project.value())};
+} catch (const std::bad_alloc &) { return resource(); }
 
 Result<LoadedProjectV2> ProjectOpenV2TestAccess::loadProject(const QString &path, OpenV2Limits limits,
     const density::Cancel &cancel, const Hook &hook)

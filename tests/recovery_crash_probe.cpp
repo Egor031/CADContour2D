@@ -26,11 +26,14 @@ int main(int argc, char **argv)
     if (argc != 4) return 2;
     const auto args = app.arguments();
     ProjectController controller(args[1] + QStringLiteral("/imports"));
-    const auto mode = args[2], marker = args[3];
+    const bool catalog = args[2].startsWith(QStringLiteral("catalog-"));
+    const auto mode = catalog ? args[2].mid(8) : args[2];
+    const auto marker = args[3];
     if (mode == u"restore") {
-        auto found = discoverRecovery(RecoveryTestAccess::root(controller));
-        if (!found || found.value().size() != 1) return 8;
-        RecoveryRequest request{found.value()[0]};
+        if (controller.discoverRecovery().outcome != CommandOutcome::Applied || !finish(controller)
+            || controller.operation().status != OperationStatus::Succeeded
+            || controller.recoveryCandidates().size() != 1) return 8;
+        RecoveryRequest request{controller.recoveryCandidates()[0]};
         if (controller.restoreRecovery(request).outcome != CommandOutcome::Applied || !finish(controller)
             || controller.operation().status != OperationStatus::Succeeded) return 9;
         RecoveryTestAccess::timers(controller);
@@ -42,6 +45,14 @@ int main(int argc, char **argv)
     if (controller.importAscXyz({source.fileName(), {8ULL << 20, 64ULL << 20, 8}}).outcome != CommandOutcome::Applied
         || !finish(controller) || controller.operation().status != OperationStatus::Succeeded) return 4;
     RecoveryTestAccess::timers(controller);
+    if (catalog) {
+        for (int n = 0; n < 2; ++n) {
+            if (controller.startDensityBuild().outcome != CommandOutcome::Applied || !finish(controller)
+                || controller.operation().status != OperationStatus::Succeeded) return 13;
+        }
+        if (controller.densityMaps().size() != 2 || controller.selectDensityMap(controller.densityMaps().back().description->id)
+            .outcome != CommandOutcome::Applied) return 14;
+    }
     if (mode == u"explicit") {
         if (controller.saveProject({args[1] + QStringLiteral("/saved/project.pc2dproj")}).outcome != CommandOutcome::Applied
             || !finish(controller) || controller.operation().status != OperationStatus::Succeeded) return 11;

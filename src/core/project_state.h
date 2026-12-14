@@ -24,6 +24,12 @@ constexpr ResultStatus resultStatus(bool present, bool compatible) noexcept
 
 enum class DensityBuildMethod { C1 };
 
+struct DensityMapLocation {
+    std::filesystem::path root;
+    std::filesystem::path relativePath;
+    bool operator==(const DensityMapLocation &) const = default;
+};
+
 // Immutable description of an accepted dataset. Like DatasetLocation, it
 // retains a reference to accepted files without owning their deletion.
 struct DensityMapDescription {
@@ -36,6 +42,10 @@ struct DensityMapDescription {
     std::uint64_t tileSide;
     std::uint64_t constructionGroupSide;
     std::optional<DensityFileFingerprint> fingerprint = std::nullopt;
+    std::optional<DensityMapLocation> location = std::nullopt;
+
+    DensityMapLocation fileLocation() const
+    { return location ? *location : DensityMapLocation{path.parent_path(), path.filename()}; }
 };
 
 struct DensityRoughState {

@@ -134,12 +134,17 @@ void fields(const QJsonObject &o, std::initializer_list<const char *> names)
         if (!known) fail(ErrorCode::UnsupportedFormat, i.key(), QStringLiteral("Unknown semantic field"));
     }
 }
-void version(const QJsonObject &o, const char *name, std::uint32_t expected)
+std::uint32_t versionNumber(const QJsonObject &o, const char *name)
 {
     const auto v = required(o, name, QJsonValue::Double).toDouble();
     if (!std::isfinite(v) || v < 0 || std::floor(v) != v || v > std::numeric_limits<std::uint32_t>::max())
         fail(ErrorCode::NumericRange, QString::fromLatin1(name), QStringLiteral("Expected uint32 version"));
-    if (v != expected)
+    return static_cast<std::uint32_t>(v);
+}
+
+void version(const QJsonObject &o, const char *name, std::uint32_t expected)
+{
+    if (versionNumber(o, name) != expected)
         fail(ErrorCode::UnsupportedVersion, QString::fromLatin1(name),
              QStringLiteral("Only version %1 is supported").arg(expected));
 }
@@ -341,7 +346,7 @@ QJsonObject manifestJson(const ProjectSnapshot &s, int schemaVersion, const QJso
         {"state", state}, {"datasets", datasets}};
 }
 
-QJsonObject manifestRoot(const QByteArray &utf8, ManifestLimits limits, std::uint32_t expectedVersion)
+QJsonObject manifestRoot(const QByteArray &utf8, ManifestLimits limits)
 {
     preflight(utf8, limits);
     QJsonParseError parse;
@@ -351,11 +356,14 @@ QJsonObject manifestRoot(const QByteArray &utf8, ManifestLimits limits, std::uin
     const auto root = document.object();
     if (string(root, "format") != u"CADContour2D")
         fail(ErrorCode::UnsupportedFormat, QStringLiteral("format"), QStringLiteral("Invalid format signature"));
-    version(root, "version", expectedVersion);
+    return root;
+}
+
+void validateManifestRoot(const QJsonObject &root)
+{
     fields(root, {"format", "version", "projectId", "storageId", "snapshotId", "units", "parameters", "source", "state", "datasets"});
     if (string(root, "units") != u"mm")
         fail(ErrorCode::UnsupportedFormat, QStringLiteral("units"), QStringLiteral("Only millimetres are supported"));
-    return root;
 }
 ProjectSnapshot readProject(const QJsonObject &root, const QJsonObject &state)
 {
@@ -581,21 +589,30 @@ Result<QByteArray> encodeManifest(const ProjectSnapshot &snapshot, ManifestLimit
       catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
+namespace {
+ProjectSnapshot decodeV1(const QJsonObject &root)
+{
+    const auto state = object(root, "state");
+    fields(state, {"pointCacheId"});
+    auto s = readProject(root, state);
+    const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
+    if (datasets.size() != 1)
+        fail(ErrorCode::InconsistentState, QStringLiteral("datasets"), QStringLiteral("Expected exactly one point cache"));
+    const auto d = arrayObject(datasets.at(0), QStringLiteral("datasets"));
+    fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds"});
+    s.datasets.push_back(readCache(d));
+    validate(s);
+    return s;
+}
+} // namespace
+
 Result<ProjectSnapshot> decodeManifest(const QByteArray &utf8, ManifestLimits limits)
 {
     try {
-        const auto root = manifestRoot(utf8, limits, 1);
-        const auto state = object(root, "state");
-        fields(state, {"pointCacheId"});
-        auto s = readProject(root, state);
-        const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
-        if (datasets.size() != 1)
-            fail(ErrorCode::InconsistentState, QStringLiteral("datasets"), QStringLiteral("Expected exactly one point cache"));
-        const auto d = arrayObject(datasets.at(0), QStringLiteral("datasets"));
-        fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds"});
-        s.datasets.push_back(readCache(d));
-        validate(s);
-        return s;
+        const auto root = manifestRoot(utf8, limits);
+        version(root, "version", 1);
+        validateManifestRoot(root);
+        return decodeV1(root);
     } catch (const Error &error) { return error; }
       catch (const std::bad_alloc &) { return allocationFailure(); }
 }
@@ -690,47 +707,70 @@ Result<QByteArray> encodeManifestV2(const ProjectSnapshotV2 &snapshot, ManifestL
       catch (const std::bad_alloc &) { return allocationFailure(); }
 }
 
+namespace {
+ProjectSnapshotV2 decodeV2(const QJsonObject &root)
+{
+    const auto state = object(root, "state");
+    fields(state, {"pointCacheId", "activeDensityMapId", "densityMaps"});
+    ProjectSnapshotV2 s;
+    s.project = readProject(root, state);
+    if (!state.value("activeDensityMapId").isNull())
+        s.activeDensityMapId = idValue<DensityMapId>(
+            uuid(string(state, "activeDensityMapId"), QStringLiteral("activeDensityMapId")));
+
+    const auto maps = required(state, "densityMaps", QJsonValue::Array).toArray();
+    const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
+    if (!datasets.size() || datasets.size() - 1 != maps.size())
+        fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a cache and one descriptor per map"));
+    if (static_cast<std::size_t>(maps.size()) > s.densityMaps.max_size()
+        || static_cast<std::size_t>(maps.size()) > s.densityDatasets.max_size()) throw resource();
+    s.densityMaps.reserve(static_cast<std::size_t>(maps.size()));
+    s.densityDatasets.reserve(static_cast<std::size_t>(maps.size()));
+    for (const auto &value : maps)
+        s.densityMaps.push_back(readDensityMap(arrayObject(value, QStringLiteral("densityMaps"))));
+    for (const auto &value : datasets) {
+        const auto d = arrayObject(value, QStringLiteral("datasets"));
+        const auto kind = string(d, "kind");
+        if (kind == u"pointCache") {
+            if (!s.project.datasets.empty())
+                fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Duplicate point cache descriptor"));
+            fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds", "omission"});
+            s.project.datasets.push_back(readCache(d));
+            s.pointCacheOmission = readOmission(d);
+        } else if (kind == u"densityCount") {
+            if (s.densityDatasets.size() == static_cast<std::size_t>(maps.size()))
+                fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a point cache descriptor"));
+            s.densityDatasets.push_back(readDensityDataset(d));
+        } else {
+            fail(ErrorCode::UnsupportedFormat, QStringLiteral("kind"), QStringLiteral("Unknown dataset kind"));
+        }
+    }
+    validate(s);
+    return s;
+}
+
+Result<VersionedProjectSnapshot> decodeVersioned(const QByteArray &utf8, ManifestLimits limits)
+{
+    try {
+        const auto root = manifestRoot(utf8, limits);
+        const auto schema = versionNumber(root, "version");
+        if (schema != 1 && schema != 2)
+            fail(ErrorCode::UnsupportedVersion, QStringLiteral("version"), QStringLiteral("Only versions 1 and 2 are supported"));
+        validateManifestRoot(root);
+        if (schema == 1) return VersionedProjectSnapshot{decodeV1(root)};
+        return VersionedProjectSnapshot{decodeV2(root)};
+    } catch (const Error &error) { return error; }
+      catch (const std::bad_alloc &) { return allocationFailure(); }
+}
+} // namespace
+
 Result<ProjectSnapshotV2> decodeManifestV2(const QByteArray &utf8, ManifestLimits limits)
 {
     try {
-        const auto root = manifestRoot(utf8, limits, 2);
-        const auto state = object(root, "state");
-        fields(state, {"pointCacheId", "activeDensityMapId", "densityMaps"});
-        ProjectSnapshotV2 s;
-        s.project = readProject(root, state);
-        if (!state.value("activeDensityMapId").isNull())
-            s.activeDensityMapId = idValue<DensityMapId>(
-                uuid(string(state, "activeDensityMapId"), QStringLiteral("activeDensityMapId")));
-
-        const auto maps = required(state, "densityMaps", QJsonValue::Array).toArray();
-        const auto datasets = required(root, "datasets", QJsonValue::Array).toArray();
-        if (!datasets.size() || datasets.size() - 1 != maps.size())
-            fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a cache and one descriptor per map"));
-        if (static_cast<std::size_t>(maps.size()) > s.densityMaps.max_size()
-            || static_cast<std::size_t>(maps.size()) > s.densityDatasets.max_size()) throw resource();
-        s.densityMaps.reserve(static_cast<std::size_t>(maps.size()));
-        s.densityDatasets.reserve(static_cast<std::size_t>(maps.size()));
-        for (const auto &value : maps)
-            s.densityMaps.push_back(readDensityMap(arrayObject(value, QStringLiteral("densityMaps"))));
-        for (const auto &value : datasets) {
-            const auto d = arrayObject(value, QStringLiteral("datasets"));
-            const auto kind = string(d, "kind");
-            if (kind == u"pointCache") {
-                if (!s.project.datasets.empty())
-                    fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Duplicate point cache descriptor"));
-                fields(d, {"kind", "formatVersion", "cacheId", "path", "pointCount", "hasNonZeroZ", "bounds", "omission"});
-                s.project.datasets.push_back(readCache(d));
-                s.pointCacheOmission = readOmission(d);
-            } else if (kind == u"densityCount") {
-                if (s.densityDatasets.size() == static_cast<std::size_t>(maps.size()))
-                    fail(ErrorCode::InvalidReference, QStringLiteral("datasets"), QStringLiteral("Expected a point cache descriptor"));
-                s.densityDatasets.push_back(readDensityDataset(d));
-            } else {
-                fail(ErrorCode::UnsupportedFormat, QStringLiteral("kind"), QStringLiteral("Unknown dataset kind"));
-            }
-        }
-        validate(s);
-        return s;
+        const auto root = manifestRoot(utf8, limits);
+        version(root, "version", 2);
+        validateManifestRoot(root);
+        return decodeV2(root);
     } catch (const Error &error) { return error; }
       catch (const std::bad_alloc &) { return allocationFailure(); }
 }
@@ -780,6 +820,10 @@ Result<ProjectSnapshot> readManifest(QIODevice &device, ManifestLimits limits, Q
 Result<ProjectSnapshotV2> readManifestV2(QIODevice &device, ManifestLimits limits, QByteArray *digest)
 {
     return readManifestAs(device, limits, digest, decodeManifestV2);
+}
+Result<VersionedProjectSnapshot> readVersionedManifest(QIODevice &device, ManifestLimits limits, QByteArray *digest)
+{
+    return readManifestAs(device, limits, digest, decodeVersioned);
 }
 
 } // namespace cadcontour::persistence
