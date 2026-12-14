@@ -217,6 +217,8 @@ protected:
 
     QString mapSource(std::size_t index) const { return densityPath(sources_.at(index).binding); }
 
+    void verifyAllOmittedDataConflict(bool createFileAtCommit);
+
     void verifyC1PrepareCancellation(const QString &action, bool saveAs)
     {
         ASSERT_NO_FATAL_FAILURE(addMap(1));
@@ -1115,6 +1117,150 @@ TEST_F(SaveV2, PartialSaveAsRequiresExactScopeAndRetainsHistoricalOmissions)
     EXPECT_EQ(loaded.value().densityMaps[1].availability.access, DatasetAccess::AvailableLimited);
     EXPECT_EQ(loaded.value().pointCacheAvailability.access, CacheAccess::AvailableLimited);
     ASSERT_NO_FATAL_FAILURE(expect257Counts(loaded.value().densityMaps[1].binding));
+}
+
+void SaveV2::verifyAllOmittedDataConflict(bool createFileAtCommit)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    const auto sourceManifest = target();
+    auto outcome = SaveTransactionV2::prepare(input(sourceManifest, 0));
+    auto first = takeReady(outcome);
+    ASSERT_TRUE(first);
+    const auto previous = first->prepared();
+    ASSERT_EQ(first->commit(true).publication, SavePublication::Persisted);
+    first.reset();
+    const auto sourceDigest = sha256(readBytes(sourceManifest));
+    const auto sourceCache = pathOf(previous->pointCache.cachePath());
+    const auto sourceMap = densityPath(previous->density.front().binding);
+    ASSERT_TRUE(QFile::remove(sourceCache));
+    ASSERT_TRUE(QFile::remove(sourceMap));
+
+    auto request = repeat(previous, 0);
+    request.targetPath = target(QStringLiteral("новый проект"));
+    request.saveAs = true;
+    const QDir root(QFileInfo(request.targetPath).absolutePath());
+    const auto data = root.filePath(QStringLiteral("data"));
+    const auto foreignDir = QDir(data).filePath(QStringLiteral("other-storage"));
+    const auto foreign = createFileAtCommit ? data : QDir(foreignDir).filePath(QStringLiteral("sentinel.bin"));
+    const QByteArray marker("foreign data entry");
+    const auto markerDigest = sha256(marker);
+    const auto visibleEntries = QDir::AllEntries | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot;
+
+    outcome = SaveTransactionV2::prepare(request);
+    const auto *offered = std::get_if<SaveAsConsentV2>(&outcome);
+    ASSERT_NE(offered, nullptr);
+    const auto mapId = entries_.front().description->id;
+    EXPECT_EQ(offered->omissions, (std::vector<SaveOmissionV2>{{metadata_.id, DatasetOmission::Missing},
+        {mapId, DatasetOmission::Missing}}));
+    request.consent = *offered;
+
+    unsigned commitCheckpoints = 0;
+    bool wroteMarker = false;
+    SaveTransactionV2TestAccess::Hooks hooks;
+    hooks.phase = [&](SavePhase phase) {
+        if (phase != SavePhase::ManifestCommit) return;
+        ++commitCheckpoints;
+        if (createFileAtCommit) wroteMarker = writeBytes(foreign, marker);
+    };
+    outcome = SaveTransactionV2TestAccess::prepare(request, {}, std::move(hooks));
+    auto ready = takeReady(outcome);
+    ASSERT_TRUE(ready);
+    ASSERT_FALSE(QFileInfo::exists(request.targetPath));
+    ASSERT_FALSE(QFileInfo::exists(data));
+    EXPECT_EQ(commitCheckpoints, 0u);
+    if (!createFileAtCommit) {
+        ASSERT_TRUE(QDir().mkpath(foreignDir));
+        ASSERT_TRUE(writeBytes(foreign, marker));
+    }
+    const auto checkSlotsEmpty = [](const SavedProjectV2 &project) {
+        EXPECT_FALSE(QFileInfo::exists(pathOf(project.pointCache.cachePath())));
+        EXPECT_FALSE(QFileInfo::exists(densityPath(project.density.front().binding)));
+    };
+    checkSlotsEmpty(*ready->prepared());
+
+    const auto rejected = ready->commit(true);
+    EXPECT_EQ(commitCheckpoints, 1u);
+    if (createFileAtCommit) EXPECT_TRUE(wroteMarker);
+    EXPECT_EQ(rejected.publication, SavePublication::NotPublished);
+    EXPECT_FALSE(rejected.evidence);
+    EXPECT_FALSE(rejected.cleanupWarning);
+    EXPECT_TRUE(rejected.error);
+    if (rejected.error) {
+        EXPECT_EQ(rejected.error->error.code, SaveErrorCode::Conflict);
+        EXPECT_EQ(rejected.error->error.phase, SavePhase::ManifestCommit);
+        EXPECT_FALSE(rejected.error->dataset);
+        EXPECT_FALSE(rejected.error->unavailable);
+    }
+    EXPECT_EQ(sha256(readBytes(foreign)), markerDigest);
+    EXPECT_EQ(sha256(readBytes(sourceManifest)), sourceDigest);
+    EXPECT_FALSE(QFileInfo::exists(sourceCache));
+    EXPECT_FALSE(QFileInfo::exists(sourceMap));
+    checkSlotsEmpty(*ready->prepared());
+    EXPECT_EQ(root.entryList(visibleEntries), QStringList{QStringLiteral("data")});
+    ASSERT_FALSE(QFileInfo::exists(request.targetPath));
+
+    outcome = SaveTransactionV2::prepare(request);
+    const auto *blocked = std::get_if<SaveErrorV2>(&outcome);
+    ASSERT_NE(blocked, nullptr);
+    EXPECT_EQ(blocked->error.code, SaveErrorCode::Conflict);
+    EXPECT_EQ(blocked->error.phase, SavePhase::Target);
+    EXPECT_EQ(sha256(readBytes(foreign)), markerDigest);
+    ASSERT_TRUE(QFile::remove(foreign));
+    if (!createFileAtCommit) {
+        ASSERT_TRUE(QDir(data).rmdir(QStringLiteral("other-storage")));
+        ASSERT_TRUE(root.rmdir(QStringLiteral("data")));
+    }
+
+    outcome = SaveTransactionV2::prepare(request);
+    auto retry = takeReady(outcome);
+    ASSERT_TRUE(retry);
+    const auto receipt = retry->commit(true);
+    ASSERT_EQ(receipt.publication, SavePublication::Persisted);
+    ASSERT_TRUE(receipt.evidence);
+    EXPECT_EQ(receipt.evidence->manifestDigest, sha256(readBytes(request.targetPath)));
+    EXPECT_EQ(root.entryList(visibleEntries), QStringList{QFileInfo(request.targetPath).fileName()});
+    checkSlotsEmpty(*receipt.evidence);
+    const auto loaded = loadProjectV2(request.targetPath, openLimits);
+    ASSERT_TRUE(manifestSuccess(loaded));
+    const auto &project = loaded.value();
+    EXPECT_EQ(project.manifestDigest, receipt.evidence->manifestDigest);
+    EXPECT_EQ(project.snapshot.project.pointCacheId, metadata_.id);
+    EXPECT_EQ(project.snapshot.activeDensityMapId, mapId);
+    EXPECT_EQ(project.snapshot.pointCacheOmission, DatasetOmission::Missing);
+    EXPECT_EQ(project.pointCacheAvailability.access, CacheAccess::Missing);
+    EXPECT_EQ(project.pointCache.cachePath(), receipt.evidence->pointCache.cachePath());
+    ASSERT_EQ(project.densityMaps.size(), 1u);
+    EXPECT_EQ(project.densityMaps.front().id, mapId);
+    EXPECT_EQ(project.snapshot.densityDatasets.front().omission, DatasetOmission::Missing);
+    EXPECT_EQ(project.densityMaps.front().availability.access, DatasetAccess::Missing);
+    EXPECT_EQ(densityPath(project.densityMaps.front().binding), densityPath(receipt.evidence->density.front().binding));
+    EXPECT_EQ(sha256(readBytes(sourceManifest)), sourceDigest);
+
+    EXPECT_EQ(rejected.metrics.manifestReadBytes, receipt.metrics.manifestReadBytes);
+    EXPECT_EQ(rejected.metrics.manifestWriteBytes, receipt.metrics.manifestWriteBytes);
+    EXPECT_LE(rejected.metrics.peakOpenFiles, receipt.metrics.peakOpenFiles);
+    EXPECT_EQ(rejected.metrics.peakWorkingBytes, receipt.metrics.peakWorkingBytes);
+    for (const auto &metrics : {rejected.metrics, receipt.metrics}) {
+        for (const auto &dataset : {metrics.pointCache, metrics.density}) {
+            EXPECT_EQ(dataset.probeReadBytes, 0u);
+            EXPECT_EQ(dataset.copies, 0u);
+            EXPECT_EQ(dataset.copyReadBytes, 0u);
+            EXPECT_EQ(dataset.copyWriteBytes, 0u);
+            EXPECT_EQ(dataset.verifyReadBytes, 0u);
+            EXPECT_EQ(dataset.decodedKeys, 0u);
+            EXPECT_EQ(dataset.pointPages, 0u);
+        }
+    }
+}
+
+TEST_F(SaveV2, AllOmittedSaveAsRejectsDataDirectoryCreatedAfterReady)
+{
+    ASSERT_NO_FATAL_FAILURE(verifyAllOmittedDataConflict(false));
+}
+
+TEST_F(SaveV2, AllOmittedSaveAsRejectsDataFileCreatedAtManifestCommit)
+{
+    ASSERT_NO_FATAL_FAILURE(verifyAllOmittedDataConflict(true));
 }
 
 TEST_F(SaveV2, PermissionRejectsForeignObjectInAnOmittedSlot)

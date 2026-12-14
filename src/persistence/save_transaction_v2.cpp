@@ -893,6 +893,8 @@ SaveCommitResultV2 SaveTransactionV2::commit(bool permission) noexcept
         if (!permission) worker.fail(SaveErrorCode::Cancelled, "Save permission was denied");
         worker.step(SavePhase::BeforeCommit, false);
         worker.step(SavePhase::ManifestCommit, false);
+        // A new target has only its root guard until publication creates the data hierarchy.
+        if (!worker.reuse && worker.directories.size() == 1) worker.checkNewData();
         worker.checkSlots();
         worker.checkTarget();
         if (worker.replacement) {
