@@ -26,6 +26,58 @@ using namespace cadcontour::test;
 using namespace cadcontour::persistence;
 
 namespace {
+void suppressAutosave(ProjectController &project)
+{
+    RecoveryTestAccess::timers(project);
+    auto &runner = OperationTestAccess::runner(project);
+    // Stop immediate Autosave after finishOperation, before the next timer delivery.
+    QObject::connect(&runner, &OperationRunner::released, &project,
+        [&project] { RecoveryTestAccess::timers(project); });
+}
+
+void completeOperation(ProjectController &project, CommandResult started, OperationKind kind,
+                       OperationStatus expected = OperationStatus::Succeeded)
+{
+    ASSERT_EQ(started.outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(project.operation().active);
+    ASSERT_EQ(project.operation().kind, kind);
+    const auto id = project.operation().id;
+    ASSERT_TRUE(finish(project));
+    const auto &operation = project.operation();
+    ASSERT_EQ(operation.id, id);
+    ASSERT_EQ(operation.kind, kind);
+    ASSERT_EQ(operation.status, expected) << (operation.failure ? operation.failure->detail.data() : "");
+    EXPECT_FALSE(OperationTestAccess::runner(project).busy());
+}
+
+QByteArray digest(const QByteArray &content)
+{
+    return QCryptographicHash::hash(content, QCryptographicHash::Sha256);
+}
+
+void write(const QString &path, const QByteArray &contents)
+{
+    ASSERT_TRUE(QDir().mkpath(QFileInfo(path).absolutePath()));
+    QFile file(path);
+    ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
+    ASSERT_EQ(file.write(contents), contents.size());
+}
+
+HANDLE openNative(const QString &path, DWORD access, DWORD sharing)
+{
+    return CreateFileW(cache::file::nativeWindowsPath(path).c_str(), access, sharing,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+}
+
+std::optional<DatasetFileIdentity> identity(const QString &path)
+{
+    const auto file = openNative(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
+    if (file == INVALID_HANDLE_VALUE) return {};
+    const auto close = qScopeGuard([&] { CloseHandle(file); });
+    const auto observed = observeDatasetFileIdentity(file);
+    return observed ? std::optional{observed.value()} : std::nullopt;
+}
+
 class Save : public testing::Test {
 protected:
     QTemporaryDir area;
@@ -68,6 +120,17 @@ protected:
     {
         QDirIterator it(area.path(), {QStringLiteral(".save-*")}, QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
         EXPECT_FALSE(it.hasNext());
+    }
+    void replaceWithCopy(const QString &path, const QString &held)
+    {
+        const auto oldId = identity(path);
+        ASSERT_TRUE(oldId);
+        ASSERT_TRUE(QFile::rename(path, held));
+        ASSERT_TRUE(QFile::copy(held, path));
+        const auto newId = identity(path);
+        ASSERT_TRUE(newId);
+        EXPECT_NE(newId->file, oldId->file);
+        EXPECT_EQ(digest(bytes(path)), digest(bytes(held)));
     }
     void ready()
     {
@@ -128,23 +191,13 @@ protected:
     QByteArray originalManifest, cacheSha, aSha, bSha;
 
     void SetUp() override;
-    void verifyInPlaceSaveAs(const QString &requestedTarget);
+    void verifyInPlaceSave(const QString &saveAsTarget = {});
     void createEquivalentTarget();
 
     void TearDown() override
     {
         if (hasRootJunction)
             EXPECT_TRUE(RemoveDirectoryW(cache::file::nativeWindowsPath(rootJunction()).c_str()));
-    }
-
-    static void suppressAutosave(ProjectController &project)
-    {
-        RecoveryTestAccess::timers(project);
-        auto &runner = OperationTestAccess::runner(project);
-        // A successful explicit operation can schedule an immediate Autosave.
-        // Stop that timer after finishOperation, before the event loop delivers it.
-        QObject::connect(&runner, &OperationRunner::released, &project,
-            [&project] { RecoveryTestAccess::timers(project); });
     }
 
     static void settle(ProjectController &project, OperationStatus expected = OperationStatus::Succeeded)
@@ -158,25 +211,6 @@ protected:
     void settle(OperationStatus expected = OperationStatus::Succeeded)
     {
         settle(controller, expected);
-    }
-
-    static QByteArray digest(const QByteArray &content)
-    {
-        return QCryptographicHash::hash(content, QCryptographicHash::Sha256);
-    }
-
-    static void write(const QString &path, const QByteArray &contents)
-    {
-        ASSERT_TRUE(QDir().mkpath(QFileInfo(path).absolutePath()));
-        QFile file(path);
-        ASSERT_TRUE(file.open(QIODevice::WriteOnly | QIODevice::Truncate));
-        ASSERT_EQ(file.write(contents), contents.size());
-    }
-
-    static HANDLE openNative(const QString &path, DWORD access, DWORD sharing)
-    {
-        return CreateFileW(cache::file::nativeWindowsPath(path).c_str(), access, sharing,
-            nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     }
 
     static HANDLE exclusiveFile(const QString &path)
@@ -194,7 +228,6 @@ protected:
 
 private:
     void relocate(RecoveryBinding &binding, const QString &directory, QString &path, QByteArray &sha);
-    static std::optional<DatasetFileIdentity> identity(const QString &path);
 
     QString rootJunction() const { return area.filePath(QStringLiteral("root-alias")); }
     bool hasRootJunction = false;
@@ -277,15 +310,6 @@ void MixedRootCatalogSave::relocate(RecoveryBinding &binding, const QString &dir
     ASSERT_EQ(digest(bytes(path)), sha);
 }
 
-std::optional<DatasetFileIdentity> MixedRootCatalogSave::identity(const QString &path)
-{
-    const auto file = openNative(path, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-    if (file == INVALID_HANDLE_VALUE) return {};
-    const auto close = qScopeGuard([&] { CloseHandle(file); });
-    const auto observed = observeDatasetFileIdentity(file);
-    return observed ? std::optional{observed.value()} : std::nullopt;
-}
-
 void MixedRootCatalogSave::createEquivalentTarget()
 {
     QProcess command;
@@ -302,7 +326,7 @@ void MixedRootCatalogSave::createEquivalentTarget()
     ASSERT_EQ(identity(equivalentTarget()), manifestIdentity);
 }
 
-void MixedRootCatalogSave::verifyInPlaceSaveAs(const QString &requestedTarget)
+void MixedRootCatalogSave::verifyInPlaceSave(const QString &saveAsTarget)
 {
     const auto previous = controller.savedProjectV2()->snapshot.project;
     const auto previousPath = controller.savedProjectV2()->manifestPath;
@@ -327,8 +351,8 @@ void MixedRootCatalogSave::verifyInPlaceSaveAs(const QString &requestedTarget)
         const auto mapLock = exclusiveFile(workingA);
         ASSERT_NE(mapLock, INVALID_HANDLE_VALUE) << GetLastError();
         const auto releaseMap = qScopeGuard([&] { CloseHandle(mapLock); });
-        ASSERT_EQ(controller.saveProjectAs({requestedTarget}).outcome, CommandOutcome::Applied);
-        ASSERT_NO_FATAL_FAILURE(settle());
+        const auto started = saveAsTarget.isEmpty() ? controller.saveProject() : controller.saveProjectAs({saveAsTarget});
+        ASSERT_NO_FATAL_FAILURE(completeOperation(controller, started, OperationKind::Save));
     }
 
     ASSERT_EQ(publication, SavePublication::Persisted);
@@ -382,13 +406,62 @@ void MixedRootCatalogSave::verifyInPlaceSaveAs(const QString &requestedTarget)
 
 TEST_F(MixedRootCatalogSave, SaveAsToPublishedManifestReusesPublishedSlots)
 {
-    verifyInPlaceSaveAs(target);
+    verifyInPlaceSave(target);
 }
 
 TEST_F(MixedRootCatalogSave, SaveAsThroughRootJunctionReusesPublishedSlots)
 {
     ASSERT_NO_FATAL_FAILURE(createEquivalentTarget());
-    verifyInPlaceSaveAs(equivalentTarget());
+    verifyInPlaceSave(equivalentTarget());
+}
+
+TEST_F(MixedRootCatalogSave, SaveAfterRecheckUsesPublishedRoots)
+{
+    const auto *baseline = controller.savedProjectV2();
+    ASSERT_TRUE(baseline);
+    EXPECT_FALSE(baseline->pointCacheIdentity);
+    ASSERT_EQ(baseline->density.size(), 1u);
+    EXPECT_FALSE(baseline->density[0].identity);
+    ASSERT_NO_FATAL_FAILURE(replaceWithCopy(workingCache, workingCache + u".previous"));
+    ASSERT_NO_FATAL_FAILURE(replaceWithCopy(workingA, workingA + u".previous"));
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.recheckPointCache(limits), OperationKind::RecheckCache));
+    ASSERT_TRUE(controller.pointCacheAvailability() && controller.densityAvailability(a));
+    EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller.densityAvailability(a)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller.densityAvailability(a)->identity, identity(workingA));
+    EXPECT_EQ(controller.savedProjectV2(), baseline);
+    EXPECT_TRUE(controller.isDirty());
+    verifyInPlaceSave();
+}
+
+TEST_F(MixedRootCatalogSave, SaveAfterRecheckStillValidatesPublishedDescriptors)
+{
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.recheckPointCache(limits), OperationKind::RecheckCache));
+    ASSERT_TRUE(controller.pointCacheAvailability() && controller.densityAvailability(a));
+    EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller.densityAvailability(a)->access, CacheAccess::AvailableLimited);
+    ASSERT_NO_FATAL_FAILURE(write(explicitCache, QByteArrayLiteral("invalid cache")));
+    ASSERT_NO_FATAL_FAILURE(write(explicitA, QByteArrayLiteral("invalid map")));
+
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save));
+    const auto *published = controller.savedProjectV2();
+    ASSERT_TRUE(published);
+    EXPECT_EQ(published->pointCacheObservation.unavailable, DatasetOmission::Corrupt);
+    ASSERT_EQ(published->snapshot.densityDatasets.size(), 2u);
+    EXPECT_EQ(published->snapshot.densityDatasets[0].id, a);
+    ASSERT_EQ(published->density.size(), 2u);
+    EXPECT_EQ(published->density[0].observation.unavailable, DatasetOmission::Corrupt);
+    EXPECT_EQ(published->snapshot.densityDatasets[1].id, b);
+    EXPECT_FALSE(published->density[1].observation.unavailable);
+    EXPECT_EQ(bytes(explicitCache), QByteArrayLiteral("invalid cache"));
+    EXPECT_EQ(bytes(explicitA), QByteArrayLiteral("invalid map"));
+    EXPECT_EQ(digest(bytes(workingCache)), cacheSha);
+    EXPECT_EQ(digest(bytes(workingA)), aSha);
+    ASSERT_TRUE(controller.operation().saveV2Metrics);
+    EXPECT_EQ(controller.operation().saveV2Metrics->pointCache.copies, 0u);
+    EXPECT_EQ(controller.operation().saveV2Metrics->density.copies, 1u);
+    EXPECT_FALSE(controller.isDirty());
+    noStaging();
 }
 
 TEST_F(MixedRootCatalogSave, SameStorageSaveAsRejectsDifferentLeafAndChangedExactBaseline)
@@ -1135,6 +1208,309 @@ TEST_F(Save, CrashDuringRepeatedSavePreservesCompletedManifest)
         auto r = cache::CacheReader::open(datasetPath(s, path), limits); ASSERT_TRUE(r);
         EXPECT_TRUE(r.value()->validate(limits, area.path()));
     }
+}
+
+namespace {
+enum class RecheckedSlot { C1, D };
+
+class CatalogRecheckSave : public CatalogSave, public testing::WithParamInterface<RecheckedSlot> {
+protected:
+    DensityMapId a, b;
+    QString path;
+
+    void SetUp() override
+    {
+        suppressAutosave(controller);
+        ASSERT_NO_FATAL_FAILURE(CatalogSave::SetUp());
+        ASSERT_NO_FATAL_FAILURE(build());
+        ASSERT_NO_FATAL_FAILURE(build());
+        ASSERT_EQ(controller.densityMaps().size(), 2u);
+        a = controller.densityMaps()[0].description->id;
+        b = controller.densityMaps()[1].description->id;
+        ASSERT_EQ(controller.selectDensityMap(b).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(saveCatalog());
+        path = GetParam() == RecheckedSlot::C1 ? cachePath() : densityPath(a);
+        ASSERT_EQ(controller.setCell(2.).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(controller.undo().outcome, CommandOutcome::Applied);
+        ASSERT_FALSE(controller.isDirty());
+        ASSERT_TRUE(controller.canUndo() && controller.canRedo());
+    }
+
+    std::optional<DatasetFileIdentity> baselineIdentity() const
+    {
+        const auto &published = *controller.savedProjectV2();
+        return GetParam() == RecheckedSlot::C1 ? published.pointCacheIdentity : published.density[0].identity;
+    }
+
+    void recheck(CacheAccess expected)
+    {
+        const auto *baseline = controller.savedProjectV2();
+        const auto previousStamp = controller.project()->operationStamp();
+        const auto previousWorking = controller.project()->workingInputStamp();
+        const auto dirty = controller.isDirty();
+        const auto undo = controller.canUndo();
+        const auto redo = controller.canRedo();
+        const auto manifestBytes = bytes(target);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.recheckPointCache(limits), OperationKind::RecheckCache));
+        ASSERT_TRUE(controller.pointCacheAvailability() && controller.densityAvailability(a) && controller.densityAvailability(b));
+        EXPECT_EQ(controller.pointCacheAvailability()->access,
+            GetParam() == RecheckedSlot::C1 ? expected : CacheAccess::AvailableLimited);
+        EXPECT_EQ(controller.densityAvailability(a)->access,
+            GetParam() == RecheckedSlot::D ? expected : CacheAccess::AvailableLimited);
+        EXPECT_EQ(controller.densityAvailability(b)->access, CacheAccess::AvailableLimited);
+        EXPECT_EQ(controller.pointCacheAvailability()->reads.pointPages, 0u);
+        EXPECT_EQ(controller.densityAvailability(a)->reads.payloadBytes, 0u);
+        ASSERT_EQ(controller.savedProjectV2(), baseline);
+        EXPECT_EQ(baseline->manifestDigest, digest(manifestBytes));
+        EXPECT_EQ(bytes(target), manifestBytes);
+        EXPECT_EQ(controller.project()->operationStamp(), previousStamp);
+        EXPECT_EQ(controller.project()->workingInputStamp(), previousWorking);
+        EXPECT_EQ(controller.activeDensityMapId(), b);
+        EXPECT_EQ(controller.isDirty(), dirty);
+        EXPECT_EQ(controller.canUndo(), undo);
+        EXPECT_EQ(controller.canRedo(), redo);
+    }
+
+    void restoreCopy()
+    {
+        const auto originalId = identity(path);
+        ASSERT_TRUE(originalId);
+        ASSERT_EQ(baselineIdentity(), originalId);
+        const auto held = path + u".original";
+        ASSERT_TRUE(QFile::rename(path, held));
+        ASSERT_NO_FATAL_FAILURE(recheck(CacheAccess::Missing));
+        ASSERT_TRUE(QFile::copy(held, path));
+        const auto newId = identity(path);
+        ASSERT_TRUE(newId);
+        EXPECT_NE(newId->file, originalId->file);
+        EXPECT_EQ(digest(bytes(held)), digest(bytes(path)));
+        ASSERT_NO_FATAL_FAILURE(recheck(CacheAccess::AvailableLimited));
+        if (GetParam() == RecheckedSlot::D)
+            EXPECT_EQ(controller.densityAvailability(a)->identity, newId);
+        EXPECT_EQ(baselineIdentity(), originalId);
+    }
+
+    void expectChangedDataset()
+    {
+        ASSERT_TRUE(controller.operation().failure && controller.operation().failure->saveErrorV2);
+        const auto &failure = *controller.operation().failure->saveErrorV2;
+        EXPECT_EQ(failure.error.code, SaveErrorCode::ChangedDataset);
+        EXPECT_EQ(failure.error.phase, SavePhase::Source);
+        ASSERT_TRUE(failure.dataset);
+        EXPECT_EQ(*failure.dataset, GetParam() == RecheckedSlot::C1
+            ? SaveDatasetId{controller.project()->dataset()->cacheId} : SaveDatasetId{a});
+    }
+
+    void writeDifferentDensity(const QString &held)
+    {
+        const density::TileBudgets budgets{1ULL << 20, 1ULL << 20, 1ULL << 20};
+        auto opened = density::TileReader::open(held, budgets);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<density::TileReader>>(opened));
+        auto &reader = std::get<std::unique_ptr<density::TileReader>>(opened);
+        auto read = reader->read({0, 0});
+        ASSERT_TRUE(std::holds_alternative<density::TileCounts>(read));
+        auto &counts = std::get<density::TileCounts>(read).counts;
+        for (auto &count : counts) count *= 2;
+        auto staged = density::TileWriter::create(path, reader->dimensions(), budgets);
+        ASSERT_TRUE(std::holds_alternative<std::unique_ptr<density::TileWriter>>(staged));
+        auto &writer = std::get<std::unique_ptr<density::TileWriter>>(staged);
+        ASSERT_FALSE(writer->append({0, 0}, counts));
+        auto published = writer->finish();
+        ASSERT_TRUE(std::holds_alternative<cache::PublishedFile>(published));
+        ASSERT_TRUE(writer->fingerprint());
+        EXPECT_NE(*writer->fingerprint(), reader->fingerprint());
+        EXPECT_EQ(QDir::fromNativeSeparators(std::get<cache::PublishedFile>(published).releaseToOwner()),
+            QDir::fromNativeSeparators(path));
+        EXPECT_EQ(QFileInfo(path).size(), QFileInfo(held).size());
+    }
+};
+}
+
+TEST_P(CatalogRecheckSave, SaveUsesRecheckedIdentity)
+{
+    const auto previous = controller.savedProjectV2()->snapshot.project;
+    const auto savedCachePath = cachePath();
+    const auto savedAPath = densityPath(a);
+    const auto savedBPath = densityPath(b);
+    ASSERT_NO_FATAL_FAILURE(restoreCopy());
+    const auto refreshed = identity(path);
+    ASSERT_TRUE(refreshed);
+    const double cell = std::nextafter(1., 2.);
+    ASSERT_EQ(controller.setCell(cell).outcome, CommandOutcome::Applied);
+
+    auto &runner = OperationTestAccess::runner(controller);
+    std::optional<OperationId> receiptId;
+    std::optional<SavePublication> publication;
+    const auto connection = QObject::connect(&runner, &OperationRunner::saveV2Finished, &controller,
+        [&](OperationId id, const SaveCommitResultV2 &receipt) {
+            EXPECT_FALSE(runner.busy());
+            receiptId = id;
+            publication = receipt.publication;
+        });
+    const auto disconnect = qScopeGuard([&] { QObject::disconnect(connection); });
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save));
+    EXPECT_EQ(receiptId, controller.operation().id);
+    EXPECT_EQ(publication, SavePublication::Persisted);
+    const auto *published = controller.savedProjectV2();
+    ASSERT_TRUE(published);
+    EXPECT_EQ(published->snapshot.project.projectId, previous.projectId);
+    EXPECT_EQ(published->snapshot.project.storageId, previous.storageId);
+    EXPECT_NE(published->snapshot.project.snapshotId, previous.snapshotId);
+    EXPECT_EQ(published->snapshot.project.cell, cell);
+    EXPECT_EQ(published->manifestDigest, digest(bytes(target)));
+    EXPECT_EQ(baselineIdentity(), refreshed);
+    EXPECT_EQ(cachePath(), savedCachePath);
+    EXPECT_EQ(densityPath(a), savedAPath);
+    EXPECT_EQ(densityPath(b), savedBPath);
+    EXPECT_FALSE(controller.isDirty());
+    ASSERT_TRUE(controller.operation().saveV2Metrics);
+    for (const auto *metrics : {&controller.operation().saveV2Metrics->pointCache,
+                                &controller.operation().saveV2Metrics->density}) {
+        EXPECT_GT(metrics->probeReadBytes, 0u);
+        EXPECT_EQ(metrics->copies, 0u);
+        EXPECT_EQ(metrics->copyReadBytes, 0u);
+        EXPECT_EQ(metrics->copyWriteBytes, 0u);
+        EXPECT_EQ(metrics->verifyReadBytes, 0u);
+        EXPECT_EQ(metrics->pointPages, 0u);
+        EXPECT_EQ(metrics->decodedKeys, 0u);
+    }
+    noStaging();
+
+    ProjectController reopened{area.filePath(QStringLiteral("reopened"))};
+    suppressAutosave(reopened);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(reopened, reopened.openProject({target}), OperationKind::Open));
+    EXPECT_EQ(reopened.project()->cell(), cell);
+    ASSERT_EQ(reopened.densityMaps().size(), 2u);
+    EXPECT_EQ(reopened.densityMaps()[0].description->id, a);
+    EXPECT_EQ(reopened.densityMaps()[1].description->id, b);
+    EXPECT_EQ(reopened.activeDensityMapId(), b);
+    const auto asPath = [](const QString &value) { return std::filesystem::path(value.toStdWString()); };
+    EXPECT_EQ(reopened.project()->dataset()->cachePath(), asPath(savedCachePath));
+    EXPECT_EQ(reopened.project()->densityMap(a)->path, asPath(savedAPath));
+    EXPECT_EQ(reopened.project()->densityMap(b)->path, asPath(savedBPath));
+    ASSERT_TRUE(reopened.pointCacheAvailability() && reopened.densityAvailability(a) && reopened.densityAvailability(b));
+    EXPECT_EQ(reopened.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(reopened.densityAvailability(a)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(reopened.densityAvailability(b)->access, CacheAccess::AvailableLimited);
+    EXPECT_FALSE(reopened.isDirty());
+}
+
+TEST_P(CatalogRecheckSave, SaveRejectsAnotherCopy)
+{
+    ASSERT_NO_FATAL_FAILURE(restoreCopy());
+    ASSERT_EQ(controller.setCell(2.).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.autosave(), OperationKind::Autosave));
+    const auto recovery = controller.recoveryRecord();
+    ASSERT_TRUE(recovery);
+    const auto recoveryPath = QDir(RecoveryTestAccess::root(controller)).filePath(recoveryFileName(recovery->sessionId));
+    const auto recoveryBytes = bytes(recoveryPath);
+    ASSERT_FALSE(recoveryBytes.isEmpty());
+    const auto *baseline = controller.savedProjectV2();
+    const auto oldManifest = bytes(target);
+    const auto stamp = controller.project()->operationStamp();
+    const auto workingCache = controller.project()->dataset()->location;
+    const auto workingDensity = controller.project()->densityMap(a);
+    ASSERT_NO_FATAL_FAILURE(replaceWithCopy(path, path + u".rechecked"));
+
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save, OperationStatus::Failed));
+    ASSERT_NO_FATAL_FAILURE(expectChangedDataset());
+    EXPECT_EQ(bytes(target), oldManifest);
+    EXPECT_EQ(controller.savedProjectV2(), baseline);
+    EXPECT_EQ(controller.project()->operationStamp(), stamp);
+    EXPECT_EQ(controller.project()->dataset()->location, workingCache);
+    EXPECT_EQ(controller.project()->densityMap(a), workingDensity);
+    EXPECT_TRUE(controller.isDirty());
+    EXPECT_EQ(controller.recoveryRecord(), recovery);
+    EXPECT_EQ(bytes(recoveryPath), recoveryBytes);
+    noStaging();
+}
+
+TEST_P(CatalogRecheckSave, MismatchedDescriptorDoesNotRefreshIdentity)
+{
+    const auto originalId = baselineIdentity();
+    ASSERT_TRUE(originalId);
+    const auto held = path + u".original";
+    ASSERT_TRUE(QFile::rename(path, held));
+    if (GetParam() == RecheckedSlot::C1) {
+        ProjectController other{area.filePath(QStringLiteral("other"))};
+        suppressAutosave(other);
+        ASSERT_NO_FATAL_FAILURE(importPoints(other));
+        ASSERT_NE(other.project()->dataset()->cacheId, controller.project()->dataset()->cacheId);
+        ASSERT_TRUE(QFile::copy(QString::fromStdWString(other.project()->dataset()->cachePath().wstring()), path));
+    } else {
+        ASSERT_NO_FATAL_FAILURE(writeDifferentDensity(held));
+    }
+    const auto differentId = identity(path);
+    ASSERT_TRUE(differentId);
+    ASSERT_NE(differentId->file, originalId->file);
+    ASSERT_NO_FATAL_FAILURE(recheck(CacheAccess::Corrupt));
+    if (GetParam() == RecheckedSlot::C1) {
+        ASSERT_TRUE(controller.pointCacheAvailability()->cacheError);
+        EXPECT_EQ(controller.pointCacheAvailability()->cacheError->code, cache::ErrorCode::CorruptCache);
+    } else {
+        const auto &availability = *controller.densityAvailability(a);
+        EXPECT_FALSE(availability.identity);
+        ASSERT_TRUE(availability.readError);
+        EXPECT_EQ(availability.readError->code, density::ErrorCode::Corrupt);
+        EXPECT_TRUE(availability.readError->detail.contains(QStringLiteral("envelope fingerprint")));
+    }
+    EXPECT_EQ(baselineIdentity(), originalId);
+    ASSERT_EQ(controller.setCell(2.).outcome, CommandOutcome::Applied);
+    const auto originalManifest = bytes(target);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save, OperationStatus::Failed));
+    ASSERT_NO_FATAL_FAILURE(expectChangedDataset());
+    EXPECT_EQ(bytes(target), originalManifest);
+    EXPECT_TRUE(controller.isDirty());
+    noStaging();
+}
+
+INSTANTIATE_TEST_SUITE_P(PublishedSlots, CatalogRecheckSave, testing::Values(RecheckedSlot::C1, RecheckedSlot::D),
+    [](const testing::TestParamInfo<RecheckedSlot> &info) { return info.param == RecheckedSlot::C1 ? "C1" : "D"; });
+
+TEST_F(CatalogSave, V1TransitionUsesRecheckedPointCacheIdentity)
+{
+    suppressAutosave(controller);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject({target}), OperationKind::Save));
+    const auto path = cachePath();
+    ASSERT_NO_FATAL_FAILURE(replaceWithCopy(path, path + u".before-legacy-recheck"));
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.recheckPointCache(limits), OperationKind::RecheckCache));
+    ASSERT_EQ(controller.setCell(2.).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save));
+    EXPECT_EQ(controller.savedProjectV2(), nullptr);
+    const auto *v1 = controller.savedProject();
+    ASSERT_TRUE(v1);
+    const auto legacy = v1->snapshot;
+    const auto legacyManifest = bytes(target);
+    EXPECT_EQ(v1->manifestDigest, digest(legacyManifest));
+    EXPECT_EQ(v1->datasetIdentity, identity(path));
+
+    ASSERT_NO_FATAL_FAILURE(build());
+    ASSERT_EQ(controller.densityMaps().size(), 1u);
+    const auto id = controller.densityMaps()[0].description->id;
+    ASSERT_NO_FATAL_FAILURE(replaceWithCopy(path, path + u".before-catalog-recheck"));
+    const auto identityAfterRecheck = identity(path);
+    ASSERT_TRUE(identityAfterRecheck);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.recheckPointCache(limits), OperationKind::RecheckCache));
+    ASSERT_TRUE(controller.pointCacheAvailability());
+    EXPECT_EQ(controller.pointCacheAvailability()->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller.savedProject(), v1);
+    EXPECT_EQ(bytes(target), legacyManifest);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(controller, controller.saveProject(), OperationKind::Save));
+    const auto *v2 = controller.savedProjectV2();
+    ASSERT_TRUE(v2);
+    EXPECT_EQ(v2->manifestDigest, digest(bytes(target)));
+    EXPECT_EQ(v2->snapshot.project.projectId, legacy.projectId);
+    EXPECT_EQ(v2->snapshot.project.storageId, legacy.storageId);
+    EXPECT_NE(v2->snapshot.project.snapshotId, legacy.snapshotId);
+    EXPECT_EQ(v2->pointCacheIdentity, identityAfterRecheck);
+    EXPECT_EQ(cachePath(), path);
+    ASSERT_EQ(v2->snapshot.densityMaps.size(), 1u);
+    EXPECT_EQ(v2->snapshot.densityMaps[0].id, id);
+    ASSERT_TRUE(controller.operation().saveV2Metrics);
+    EXPECT_EQ(controller.operation().saveV2Metrics->pointCache.copies, 0u);
+    EXPECT_EQ(controller.operation().saveV2Metrics->density.copies, 1u);
+    EXPECT_FALSE(controller.isDirty());
+    noStaging();
 }
 
 TEST_F(CatalogSave, V1TransitionKeepsLateEditsAndCopiesOnlyNewDatasets)

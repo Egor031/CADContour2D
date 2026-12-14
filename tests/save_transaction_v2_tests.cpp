@@ -215,6 +215,26 @@ protected:
         return next;
     }
 
+    SaveInputV2 repeatFromOtherRoot(const std::shared_ptr<const SavedProjectV2> &prior,
+                                    const SavedProjectV2 &working, double cell) const
+    {
+        auto next = input(prior->manifestPath, 0, cell);
+        next.previous = prior;
+        next.pointCache = working.pointCache;
+        next.pointCacheIdentity = working.pointCacheIdentity;
+        next.density = working.density;
+        next.usePublishedBindings = true;
+        return next;
+    }
+
+    SaveCommitResultV2 publish(SaveInputV2 request) const
+    {
+        auto outcome = SaveTransactionV2::prepare(std::move(request));
+        auto ready = takeReady(outcome);
+        if (!ready) return {};
+        return ready->commit(true);
+    }
+
     QString mapSource(std::size_t index) const { return densityPath(sources_.at(index).binding); }
 
     void verifyAllOmittedDataConflict(bool createFileAtCommit);
@@ -974,6 +994,175 @@ TEST_F(SaveV2, RepeatAllowsAReadDeniedSavedMapWithMatchingOrUnknownIdentity)
     ASSERT_NO_FATAL_FAILURE(saveWhileReadDenied(0.375));
     EXPECT_EQ(readBytes(slot), mapBefore);
     ASSERT_NO_FATAL_FAILURE(saveAndOpenRestored(0.625));
+}
+
+void expectMetadataOnly(const SaveV2Metrics &metrics)
+{
+    for (const auto &dataset : {metrics.pointCache, metrics.density}) {
+        EXPECT_EQ(dataset.copies, 0u);
+        EXPECT_EQ(dataset.copyReadBytes, 0u);
+        EXPECT_EQ(dataset.copyWriteBytes, 0u);
+        EXPECT_EQ(dataset.verifyReadBytes, 0u);
+        EXPECT_EQ(dataset.pointPages, 0u);
+        EXPECT_EQ(dataset.decodedKeys, 0u);
+    }
+}
+
+void expectChangedIdentity(const SavePreparationV2 &outcome, const SaveDatasetId &id)
+{
+    const auto *error = std::get_if<SaveErrorV2>(&outcome);
+    ASSERT_NE(error, nullptr);
+    EXPECT_EQ(error->error.code, SaveErrorCode::ChangedDataset);
+    EXPECT_EQ(error->error.phase, SavePhase::Source);
+    EXPECT_EQ(error->dataset, id);
+    EXPECT_FALSE(error->unavailable);
+    EXPECT_TRUE(QByteArray(error->error.detail.data()).contains("identity"));
+}
+
+TEST_F(SaveV2, PublishedBindingsKeepIndependentFileGuardsAcrossRoots)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    const auto initial = publish(input(target(), 0));
+    const auto working = publish(input(target(QStringLiteral("рабочая копия")), 0));
+    ASSERT_EQ(initial.publication, SavePublication::Persisted);
+    ASSERT_EQ(working.publication, SavePublication::Persisted);
+    ASSERT_TRUE(initial.evidence);
+    ASSERT_TRUE(working.evidence);
+    ASSERT_TRUE(initial.evidence->pointCacheIdentity);
+    ASSERT_TRUE(initial.evidence->density[0].identity);
+    ASSERT_TRUE(working.evidence->pointCacheIdentity);
+    ASSERT_TRUE(working.evidence->density[0].identity);
+    ASSERT_NE(initial.evidence->pointCacheIdentity->file, working.evidence->pointCacheIdentity->file);
+    ASSERT_NE(initial.evidence->density[0].identity->file, working.evidence->density[0].identity->file);
+
+    const auto saved = publish(repeatFromOtherRoot(initial.evidence, *working.evidence, 0.25));
+    ASSERT_EQ(saved.publication, SavePublication::Persisted);
+    ASSERT_TRUE(saved.evidence);
+    EXPECT_EQ(saved.evidence->pointCache.cachePath(), initial.evidence->pointCache.cachePath());
+    EXPECT_EQ(saved.evidence->pointCacheIdentity, initial.evidence->pointCacheIdentity);
+    EXPECT_EQ(densityPath(saved.evidence->density[0].binding), densityPath(initial.evidence->density[0].binding));
+    EXPECT_EQ(saved.evidence->density[0].identity, initial.evidence->density[0].identity);
+    EXPECT_GT(saved.metrics.pointCache.probeReadBytes, 0u);
+    EXPECT_GT(saved.metrics.density.probeReadBytes, 0u);
+    expectMetadataOnly(saved.metrics);
+
+    const auto &prior = saved.evidence;
+    const auto before = readBytes(prior->manifestPath);
+    // In the second attempt C1 is the first slot checked, before the substituted D.
+    for (const bool cache : {false, true}) {
+        SCOPED_TRACE(cache ? "C1" : "D");
+        const auto id = cache ? SaveDatasetId{prior->pointCache.cacheId} : SaveDatasetId{prior->density[0].id};
+        const auto slot = cache ? pathOf(prior->pointCache.cachePath()) : densityPath(prior->density[0].binding);
+        const auto displaced = slot + QStringLiteral(".away");
+        ASSERT_TRUE(QFile::rename(slot, displaced));
+        ASSERT_TRUE(QFile::copy(displaced, slot));
+        EXPECT_EQ(sha256(readBytes(slot)), sha256(readBytes(displaced)));
+        const auto next = repeatFromOtherRoot(prior, *working.evidence, 0.125);
+        ASSERT_NO_FATAL_FAILURE(expectChangedIdentity(SaveTransactionV2::prepare(next), id));
+
+        const auto lock = openNative(slot, GENERIC_READ, 0);
+        const auto lockError = GetLastError();
+        ASSERT_NE(lock, INVALID_HANDLE_VALUE) << lockError;
+        const auto unlock = qScopeGuard([&] { CloseHandle(lock); });
+        DatasetFileIdentity observed;
+        ASSERT_NO_FATAL_FAILURE(observeReadDeniedIdentity(slot, observed));
+        const auto expected = cache ? prior->pointCacheIdentity : prior->density[0].identity;
+        ASSERT_TRUE(expected);
+        ASSERT_NE(observed.file, expected->file);
+        ASSERT_NO_FATAL_FAILURE(expectChangedIdentity(SaveTransactionV2::prepare(next), id));
+        EXPECT_EQ(readBytes(prior->manifestPath), before);
+    }
+}
+
+TEST_F(SaveV2, PublishedBindingsProbeDescriptorsAcrossRootsWithoutKnownGuards)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    ASSERT_NO_FATAL_FAILURE(addMap(2));
+    const auto initial = publish(input(target(), 0));
+    const auto working = publish(input(target(QStringLiteral("рабочая копия")), 0));
+    ASSERT_EQ(initial.publication, SavePublication::Persisted);
+    ASSERT_EQ(working.publication, SavePublication::Persisted);
+    ASSERT_TRUE(initial.evidence);
+    ASSERT_TRUE(working.evidence);
+    const auto withoutGuards = [](const SavedProjectV2 &project) {
+        auto baseline = std::make_shared<SavedProjectV2>(project);
+        baseline->pointCacheIdentity.reset();
+        for (auto &map : baseline->density) map.identity.reset();
+        return baseline;
+    };
+
+    const auto saved = publish(repeatFromOtherRoot(withoutGuards(*initial.evidence), *working.evidence, 0.25));
+    ASSERT_EQ(saved.publication, SavePublication::Persisted);
+    ASSERT_TRUE(saved.evidence);
+    EXPECT_EQ(saved.evidence->pointCacheIdentity, initial.evidence->pointCacheIdentity);
+    EXPECT_EQ(saved.evidence->density[0].identity, initial.evidence->density[0].identity);
+    EXPECT_GT(saved.metrics.pointCache.probeReadBytes, 0u);
+    EXPECT_GT(saved.metrics.density.probeReadBytes, 0u);
+    expectMetadataOnly(saved.metrics);
+
+    const auto cacheSlot = pathOf(saved.evidence->pointCache.cachePath());
+    auto corruptCache = readBytes(cacheSlot);
+    ASSERT_FALSE(corruptCache.isEmpty());
+    corruptCache[0] ^= 0x02;
+    ASSERT_TRUE(writeBytes(cacheSlot, corruptCache));
+    const auto mapSlot = densityPath(saved.evidence->density[0].binding);
+    const auto otherMap = densityPath(saved.evidence->density[1].binding);
+    ASSERT_NE(saved.evidence->density[0].binding.fingerprint, saved.evidence->density[1].binding.fingerprint);
+    ASSERT_TRUE(writeBytes(mapSlot, readBytes(otherMap)));
+
+    const auto partial = publish(repeatFromOtherRoot(withoutGuards(*saved.evidence), *working.evidence, 0.125));
+    ASSERT_EQ(partial.publication, SavePublication::Persisted);
+    ASSERT_TRUE(partial.evidence);
+    EXPECT_FALSE(partial.evidence->pointCacheIdentity);
+    EXPECT_FALSE(partial.evidence->density[0].identity);
+    for (const auto &observation : {partial.evidence->pointCacheObservation, partial.evidence->density[0].observation}) {
+        EXPECT_EQ(observation.unavailable, DatasetOmission::Corrupt);
+        ASSERT_TRUE(observation.diagnostic);
+        EXPECT_EQ(observation.diagnostic->code, SaveErrorCode::ChangedDataset);
+        EXPECT_EQ(observation.diagnostic->phase, SavePhase::Source);
+    }
+    expectMetadataOnly(partial.metrics);
+    const auto reopened = loadProjectV2(partial.evidence->manifestPath, openLimits);
+    ASSERT_TRUE(manifestSuccess(reopened));
+    EXPECT_EQ(reopened.value().manifestDigest, partial.evidence->manifestDigest);
+    EXPECT_EQ(reopened.value().pointCacheAvailability.access, CacheAccess::Corrupt);
+    EXPECT_EQ(reopened.value().densityMaps[0].availability.access, DatasetAccess::Corrupt);
+    EXPECT_EQ(reopened.value().densityMaps[1].availability.access, DatasetAccess::AvailableLimited);
+}
+
+TEST_F(SaveV2, RepeatRetainsBaselineGuardWithoutAnApplicableCapturedIdentity)
+{
+    ASSERT_NO_FATAL_FAILURE(addMap(1));
+    for (const bool cache : {true, false}) {
+        SCOPED_TRACE(cache ? "C1" : "D");
+        const auto initial = publish(input(target(cache ? QStringLiteral("C1 guard") : QStringLiteral("D guard")), 0));
+        ASSERT_EQ(initial.publication, SavePublication::Persisted);
+        ASSERT_TRUE(initial.evidence);
+        const auto &prior = initial.evidence;
+        const auto id = cache ? SaveDatasetId{prior->pointCache.cacheId} : SaveDatasetId{prior->density[0].id};
+        const auto slot = cache ? pathOf(prior->pointCache.cachePath()) : densityPath(prior->density[0].binding);
+        const auto before = readBytes(prior->manifestPath);
+        const auto displaced = slot + QStringLiteral(".away");
+        ASSERT_TRUE(QFile::rename(slot, displaced));
+        ASSERT_TRUE(QFile::copy(displaced, slot));
+        const auto observed = loadProjectV2(prior->manifestPath, openLimits);
+        ASSERT_TRUE(manifestSuccess(observed));
+        const auto current = cache ? observed.value().pointCacheIdentity : observed.value().densityMaps[0].availability.identity;
+        const auto expected = cache ? prior->pointCacheIdentity : prior->density[0].identity;
+        ASSERT_TRUE(current);
+        ASSERT_TRUE(expected);
+        ASSERT_NE(current->file, expected->file);
+
+        auto next = repeat(prior, 0, 0.25);
+        auto &guard = cache ? next.pointCacheIdentity : next.density[0].identity;
+        guard = current;
+        ASSERT_NO_FATAL_FAILURE(expectChangedIdentity(SaveTransactionV2::prepare(next), id));
+
+        next.usePublishedBindings = true;
+        guard.reset();
+        ASSERT_NO_FATAL_FAILURE(expectChangedIdentity(SaveTransactionV2::prepare(next), id));
+        EXPECT_EQ(readBytes(prior->manifestPath), before);
+    }
 }
 
 std::uint32_t referenceCrc32(QByteArrayView bytes)

@@ -416,6 +416,14 @@ struct SaveTransactionV2::Impl {
         }
     }
 
+    std::optional<DatasetFileIdentity> publishedGuard(const std::optional<DatasetFileIdentity> &selected,
+        const std::optional<DatasetFileIdentity> &baseline) const
+    {
+        // After selecting published bindings, the captured observation belongs to this slot.
+        if (selected && (input.usePublishedBindings || !baseline)) return selected;
+        return baseline;
+    }
+
     void planDatasets(QUuid storage)
     {
         auto &snapshot = input.snapshot;
@@ -442,8 +450,8 @@ struct SaveTransactionV2::Impl {
                 || !bindingUsesSlot(cacheWork.source, cacheWork.target))
                 fail(SaveErrorCode::ChangedDataset, "The saved Point Cache does not match the captured binding");
             cacheWork.publishedSlot = true;
-            cacheWork.target.identity = previousV2 ? previousV2->pointCacheIdentity : previousV1->datasetIdentity;
-            if (!cacheWork.target.identity) cacheWork.target.identity = cacheWork.source.identity;
+            cacheWork.target.identity = publishedGuard(cacheWork.source.identity,
+                previousV2 ? previousV2->pointCacheIdentity : previousV1->datasetIdentity);
             cacheWork.historicalOmission = verifiedV2 ? verifiedV2->pointCacheOmission : std::nullopt;
         }
         // The codec has admitted the catalog size, validating every descriptor and logical ID.
@@ -491,8 +499,9 @@ struct SaveTransactionV2::Impl {
                     || !sameDensityMetadata(*oldMaps.value(key), map) || !bindingUsesSlot(work.source, work.target))
                     fail(SaveErrorCode::ChangedDataset, "Saved Density Map does not match the captured binding");
                 work.publishedSlot = true;
-                if (const auto *oldSource = oldSources.value(key)) work.target.identity = oldSource->identity;
-                if (!work.target.identity) work.target.identity = work.source.identity;
+                const auto *oldSource = oldSources.value(key);
+                work.target.identity = publishedGuard(work.source.identity,
+                    oldSource ? oldSource->identity : std::nullopt);
                 work.historicalOmission = old->omission;
             }
             datasets.push_back(std::move(work));

@@ -87,8 +87,8 @@ struct SaveInputV2 {
     QUuid contextId;
     std::optional<SaveAsConsentV2> consent;
     SaveV2Limits limits{};
-    // Working bindings may come from Recovery. Select published bindings after
-    // verifying the baseline of an in-place save.
+    // For controller captures, select the published slots after baseline verification.
+    // A captured identity can supersede the baseline identity for the same slot.
     bool usePublishedBindings = false;
 };
 
