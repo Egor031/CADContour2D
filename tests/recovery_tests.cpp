@@ -40,10 +40,36 @@ private:
     HANDLE handle_;
 };
 
+QMetaObject::Connection suppressAutosave(ProjectController &project)
+{
+    RecoveryTestAccess::timers(project);
+    // The controller arms the immediate timer in its earlier released handler.
+    return QObject::connect(&OperationTestAccess::runner(project), &OperationRunner::released, &project,
+        [&project] { RecoveryTestAccess::timers(project); });
+}
+
+void completeOperation(ProjectController &project, const CommandResult &started, OperationKind kind,
+                       OperationStatus expected = OperationStatus::Succeeded)
+{
+    ASSERT_EQ(started.outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(project.operation().active);
+    ASSERT_EQ(project.operation().kind, kind);
+    const auto id = project.operation().id;
+    ASSERT_TRUE(finishWithoutEvents(project));
+    const auto &operation = project.operation();
+    ASSERT_EQ(operation.id, id);
+    ASSERT_EQ(operation.kind, kind);
+    ASSERT_EQ(operation.status, expected)
+        << (operation.failure && operation.failure->recoveryError
+            ? operation.failure->recoveryError->detail.toStdString() : "no recovery diagnostic");
+    ASSERT_FALSE(OperationTestAccess::runner(project).busy());
+}
+
 class Recovery : public testing::Test {
 protected:
     QTemporaryDir area;
     std::unique_ptr<ProjectController> controller;
+    QMetaObject::Connection autosaveSuppression;
     QString source, savedPath;
     QString root() const { return area.path() + QStringLiteral("/imports/recovery"); }
     QString recordPath() const { return QDir(root()).filePath(recoveryFileName(controller->recoveryRecord()->sessionId)); }
@@ -52,25 +78,27 @@ protected:
         ASSERT_TRUE(area.isValid());
         source = area.path() + QStringLiteral("/source.xyz"); savedPath = area.path() + QStringLiteral("/saved/project.pc2dproj");
         write(source, "1 2 0\n3 4 0\n");
-        controller = std::make_unique<ProjectController>(area.path() + QStringLiteral("/imports"));
-        ASSERT_EQ(controller->importAscXyz({source, {8ULL << 20, 64ULL << 20, 8}}).outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller)); ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded)
-            << (controller->operation().failure && controller->operation().failure->recoveryError
-                ? controller->operation().failure->recoveryError->detail.toStdString() : "no recovery diagnostic");
-        RecoveryTestAccess::timers(*controller);
+        restart();
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller,
+            controller->importAscXyz({source, {8ULL << 20, 64ULL << 20, 8}}), OperationKind::Import));
     }
     void autosave()
     {
-        ASSERT_EQ(controller->autosave().outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller)); ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded)
-            << (controller->operation().failure && controller->operation().failure->recoveryError
-                ? controller->operation().failure->recoveryError->detail.toStdString() : "no recovery diagnostic");
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->autosave(), OperationKind::Autosave));
     }
     void save()
     {
-        ASSERT_EQ(controller->saveProject({savedPath}).outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller)); ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
-        RecoveryTestAccess::timers(*controller);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->saveProject({savedPath}), OperationKind::Save));
+    }
+    void waitForAutomaticAutosave(OperationId previousId)
+    {
+        ASSERT_TRUE(spinUntil([&] {
+            OperationTestAccess::poll(*controller);
+            const auto &operation = controller->operation();
+            return operation.id > previousId && operation.kind == OperationKind::Autosave && !operation.active;
+        }));
+        ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+        ASSERT_FALSE(OperationTestAccess::runner(*controller).busy());
     }
     RecoveryCandidate candidate()
     {
@@ -82,36 +110,34 @@ protected:
     {
         controller.reset();
         controller = std::make_unique<ProjectController>(area.path() + QStringLiteral("/imports"));
-        RecoveryTestAccess::timers(*controller);
+        autosaveSuppression = suppressAutosave(*controller);
     }
     void restore(RecoveryCandidate c)
     {
-        ASSERT_EQ(controller->restoreRecovery({std::move(c)}).outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller)); ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->restoreRecovery({std::move(c)}),
+            OperationKind::RestoreRecovery));
     }
     void fault(std::shared_ptr<RecoveryTransactionTestAccess::Hooks> hooks)
     { RecoveryTestAccess::configure(*controller, std::move(hooks)); }
     void buildMap()
     {
-        ASSERT_EQ(controller->startDensityBuild().outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller));
-        ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->startDensityBuild(), OperationKind::BuildDensity));
     }
     void discoverProjects()
     {
-        ASSERT_EQ(controller->discoverRecovery().outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller));
-        ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->discoverRecovery(), OperationKind::DiscoverRecovery));
     }
 };
 
 TEST_F(Recovery, FirstImportAutomaticallyPublishesAfterNativeCompletion)
 {
-    // Re-enable the immediate trigger via a real second import; no manual autosave.
-    ImportRequest request{source, {8ULL << 20, 64ULL << 20, 8}}; request.replacementConfirmed = true;
-    ASSERT_EQ(controller->importAscXyz(request).outcome, CommandOutcome::Applied);
-    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller);
-        return controller->recoveryRecord() && !controller->operation().active; }));
+    restart();
+    ASSERT_TRUE(QObject::disconnect(autosaveSuppression));
+    ASSERT_NO_FATAL_FAILURE(completeOperation(*controller,
+        controller->importAscXyz({source, {8ULL << 20, 64ULL << 20, 8}}), OperationKind::Import));
+    ASSERT_FALSE(controller->recoveryRecord());
+    ASSERT_NO_FATAL_FAILURE(waitForAutomaticAutosave(controller->operation().id));
+    ASSERT_TRUE(controller->recoveryRecord());
     EXPECT_TRUE(controller->isDirty()); EXPECT_FALSE(controller->savedProject());
     EXPECT_EQ(candidate().session, RecoverySessionState::Active);
 }
@@ -146,10 +172,14 @@ TEST_F(Recovery, NoRewriteForUnchangedPersistentContentOrUndoBackToRecovery)
 }
 TEST_F(Recovery, PeriodicTimerSavesChangedAppliedState)
 {
-    autosave(); controller->setCell(.125); RecoveryTestAccess::timers(*controller, 5);
-    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(*controller);
-        return controller->recoveryRecord()->state->snapshot.cell == .125 && !controller->operation().active; }));
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    ASSERT_EQ(controller->setCell(.125).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(QObject::disconnect(autosaveSuppression));
+    RecoveryTestAccess::timers(*controller, 5);
+    ASSERT_NO_FATAL_FAILURE(waitForAutomaticAutosave(controller->operation().id));
     RecoveryTestAccess::timers(*controller);
+    ASSERT_TRUE(controller->recoveryRecord() && controller->recoveryRecord()->state);
+    EXPECT_DOUBLE_EQ(controller->recoveryRecord()->state->snapshot.cell, .125);
 }
 TEST_F(Recovery, UndoToOlderSnapshotAfterNewAutosaveIsSaved)
 {
@@ -202,9 +232,28 @@ TEST_F(Recovery, MatchingExplicitRecoveryRestoresClean)
 }
 TEST_F(Recovery, ExplicitSaveReconcilesRecoveryWithoutDestroyingOldRecord)
 {
-    autosave(); const auto old = bytes(recordPath()); controller->setCell(.5); save();
-    EXPECT_FALSE(old.isEmpty()); autosave();
-    EXPECT_EQ(candidate().relation, RecoveryRelation::MatchesExplicit);
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto path = recordPath();
+    const auto old = bytes(path);
+    ASSERT_FALSE(old.isEmpty());
+    ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
+    ASSERT_TRUE(QObject::disconnect(autosaveSuppression));
+    ASSERT_NO_FATAL_FAILURE(save());
+    const auto saveId = controller->operation().id;
+    const auto manifest = bytes(savedPath);
+    ASSERT_FALSE(manifest.isEmpty());
+    const auto digest = QCryptographicHash::hash(manifest, QCryptographicHash::Sha256);
+    ASSERT_TRUE(controller->savedProject());
+    EXPECT_EQ(controller->savedProject()->manifestDigest, digest);
+    EXPECT_EQ(bytes(path), old);
+    ASSERT_NO_FATAL_FAILURE(waitForAutomaticAutosave(saveId));
+    const auto found = candidate();
+    ASSERT_TRUE(found.record && found.record->baseline && found.record->state);
+    EXPECT_EQ(found.relation, RecoveryRelation::MatchesExplicit);
+    EXPECT_EQ(found.record->baseline->manifestPath, savedPath);
+    EXPECT_EQ(found.record->baseline->manifestDigest, digest);
+    EXPECT_DOUBLE_EQ(found.record->state->snapshot.cell, .5);
+    EXPECT_NE(bytes(path), old);
     EXPECT_FALSE(controller->isDirty());
 }
 TEST_F(Recovery, FailedExplicitSaveKeepsRecoveryAndBaseline)
@@ -219,8 +268,10 @@ TEST_F(Recovery, IndependentExplicitChangeRestoresDetachedAndRequiresSaveAs)
 {
     save(); controller->setCell(.5); autosave(); restart();
     ProjectController other(area.path() + QStringLiteral("/other"));
-    ASSERT_EQ(other.openProject({savedPath}).outcome, CommandOutcome::Applied); ASSERT_TRUE(finish(other));
-    other.setCell(.25); other.saveProject(); ASSERT_TRUE(finish(other)); RecoveryTestAccess::timers(other);
+    suppressAutosave(other);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.openProject({savedPath}), OperationKind::Open));
+    ASSERT_EQ(other.setCell(.25).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.saveProject(), OperationKind::Save));
     const auto explicitBytes = bytes(savedPath);
     EXPECT_EQ(candidate().relation, RecoveryRelation::Conflict); restore(candidate());
     EXPECT_TRUE(controller->recoveryRequiresSaveAs()); EXPECT_TRUE(controller->isDirty()); EXPECT_FALSE(controller->savedProject());
@@ -240,9 +291,10 @@ TEST_F(Recovery, ConflictSurvivesAutosaveRestartUndoAndFailedSaveAs)
 {
     save(); controller->setCell(.5); autosave(); restart();
     ProjectController other(area.path() + "/other");
-    ASSERT_EQ(other.openProject({savedPath}).outcome, CommandOutcome::Applied); ASSERT_TRUE(finish(other));
-    other.setCell(.25); ASSERT_EQ(other.saveProject().outcome, CommandOutcome::Applied); ASSERT_TRUE(finish(other));
-    RecoveryTestAccess::timers(other);
+    suppressAutosave(other);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.openProject({savedPath}), OperationKind::Open));
+    ASSERT_EQ(other.setCell(.25).outcome, CommandOutcome::Applied);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.saveProject(), OperationKind::Save));
     const auto explicitBytes = bytes(savedPath);
     restore(candidate());
     ASSERT_TRUE(controller->recoveryRequiresSaveAs());
@@ -264,8 +316,7 @@ TEST_F(Recovery, ConflictSurvivesAutosaveRestartUndoAndFailedSaveAs)
     EXPECT_TRUE(controller->recoveryRequiresSaveAs()); EXPECT_FALSE(controller->savedProject());
     controller->setCell(.125); autosave(); restart(); restore(candidate());
     EXPECT_TRUE(controller->recoveryRequiresSaveAs());
-    ASSERT_EQ(controller->saveProjectAs({destination}).outcome, CommandOutcome::Applied); ASSERT_TRUE(finish(*controller));
-    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded); RecoveryTestAccess::timers(*controller);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->saveProjectAs({destination}), OperationKind::Save));
     EXPECT_FALSE(controller->recoveryRequiresSaveAs()); EXPECT_FALSE(controller->isDirty());
     ASSERT_TRUE(controller->savedProject()); EXPECT_EQ(controller->savedProject()->manifestPath, destination);
     EXPECT_EQ(controller->project()->dataset()->location, controller->savedProject()->content.location);
@@ -418,7 +469,9 @@ INSTANTIATE_TEST_SUITE_P(MissingAndCorrupt, RecoveryPartial, testing::Bool());
 class RecoveryFault : public Recovery, public testing::WithParamInterface<int> {};
 TEST_P(RecoveryFault, FailedUpdatePreservesPreviousRecordAndAllDatasets)
 {
-    save(); autosave(); const auto before = bytes(recordPath()), explicitBytes = bytes(savedPath);
+    ASSERT_NO_FATAL_FAILURE(save());
+    ASSERT_NO_FATAL_FAILURE(autosave());
+    const auto before = bytes(recordPath()), explicitBytes = bytes(savedPath);
     const auto cachePath = QString::fromStdWString(controller->project()->dataset()->cachePath().wstring());
     controller->setCell(.5); auto hooks = std::make_shared<RecoveryTransactionTestAccess::Hooks>();
     const auto faultId = GetParam();
@@ -431,8 +484,11 @@ TEST_P(RecoveryFault, FailedUpdatePreservesPreviousRecordAndAllDatasets)
     if (faultId == 4) hooks->flush = [](QFileDevice &) { return false; };
     if (faultId == 5) hooks->commit = [](QSaveFile &) { return false; };
     if (faultId == 6) hooks->write = [](QIODevice &, const char *, qint64) { SetLastError(ERROR_DISK_FULL); return qint64(-1); };
-    fault(hooks); controller->autosave(); ASSERT_TRUE(finish(*controller));
-    EXPECT_EQ(controller->operation().status, OperationStatus::Failed); EXPECT_TRUE(controller->operation().failure->recoveryError);
+    fault(hooks);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->autosave(), OperationKind::Autosave,
+        OperationStatus::Failed));
+    ASSERT_TRUE(controller->operation().failure);
+    EXPECT_TRUE(controller->operation().failure->recoveryError);
     EXPECT_EQ(bytes(recordPath()), before); EXPECT_EQ(bytes(savedPath), explicitBytes); EXPECT_TRUE(QFile::exists(cachePath));
 }
 INSTANTIATE_TEST_SUITE_P(FileFailures, RecoveryFault, testing::Range(0, 7));
@@ -884,15 +940,12 @@ TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
     const auto path = recordPath();
     restart();
     ProjectController other(area.path() + QStringLiteral("/other"));
-    ASSERT_EQ(other.openProject({savedPath}).outcome, CommandOutcome::Applied);
-    ASSERT_TRUE(finish(other));
-    ASSERT_EQ(other.operation().status, OperationStatus::Succeeded);
+    suppressAutosave(other);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.openProject({savedPath}), OperationKind::Open));
     ASSERT_EQ(other.setCell(.25).outcome, CommandOutcome::Applied);
-    ASSERT_EQ(other.saveProject().outcome, CommandOutcome::Applied);
-    ASSERT_TRUE(finish(other));
-    ASSERT_EQ(other.operation().status, OperationStatus::Succeeded);
-    RecoveryTestAccess::timers(other);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(other, other.saveProject(), OperationKind::Save));
     const auto independent = bytes(savedPath);
+    ASSERT_FALSE(independent.isEmpty());
     ASSERT_NO_FATAL_FAILURE(discoverProjects());
     ASSERT_EQ(controller->recoveryCandidates().size(), 1);
     EXPECT_EQ(controller->recoveryCandidates().front().relation, RecoveryRelation::Conflict);
@@ -902,27 +955,35 @@ TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
     EXPECT_EQ(controller->activeDensityMapId(), active);
     EXPECT_EQ(controller->saveProject().outcome, CommandOutcome::Rejected);
     const auto originalSticky = bytes(path);
+    ASSERT_FALSE(originalSticky.isEmpty());
     const auto target = area.path() + QStringLiteral("/new explicit/копия.pc2dproj");
-    ASSERT_EQ(controller->saveProjectAs({target}).outcome, CommandOutcome::Applied);
-    ASSERT_TRUE(finish(*controller));
-    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
-    RecoveryTestAccess::timers(*controller);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->saveProjectAs({target}), OperationKind::Save));
     EXPECT_FALSE(controller->recoveryRequiresSaveAs());
+    EXPECT_FALSE(controller->isDirty());
     ASSERT_TRUE(controller->savedProject());
-    const auto targetDigest = controller->savedProject()->manifestDigest;
     const auto exactTarget = bytes(target);
+    ASSERT_FALSE(exactTarget.isEmpty());
+    const auto targetDigest = QCryptographicHash::hash(exactTarget, QCryptographicHash::Sha256);
+    EXPECT_EQ(controller->savedProject()->manifestPath, target);
+    EXPECT_EQ(controller->savedProject()->manifestDigest, targetDigest);
+    ASSERT_TRUE(controller->recoveryRecord());
+    EXPECT_TRUE(controller->recoveryRecord()->requiresSaveAs);
     EXPECT_EQ(bytes(path), originalSticky);
     EXPECT_EQ(bytes(savedPath), independent);
     ASSERT_EQ(controller->setCell(.5).outcome, CommandOutcome::Applied);
     {
         FileGuard locked(std::filesystem::path(path.toStdWString()), FILE_SHARE_READ);
         ASSERT_TRUE(locked.valid());
-        ASSERT_EQ(controller->autosave().outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller));
-        ASSERT_EQ(controller->operation().status, OperationStatus::Failed);
-        EXPECT_EQ(controller->operation().decision, PublicationDecision::Accept);
+        ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->autosave(), OperationKind::Autosave,
+            OperationStatus::Failed));
+        const auto &operation = controller->operation();
+        EXPECT_EQ(operation.decision, PublicationDecision::Accept);
+        ASSERT_TRUE(operation.failure && operation.failure->recoveryError);
+        EXPECT_EQ(operation.failure->reason, FailureReason::RecoveryFailed);
+        EXPECT_EQ(operation.failure->phase, OperationPhase::Finalizing);
+        EXPECT_EQ(operation.failure->recoveryError->code, ErrorCode::FileIO);
     }
-    ASSERT_TRUE(controller->recoveryRecord()->requiresSaveAs);
+    ASSERT_TRUE(controller->recoveryRecord() && controller->recoveryRecord()->requiresSaveAs);
     EXPECT_EQ(bytes(path), originalSticky);
     EXPECT_EQ(bytes(target), exactTarget);
     EXPECT_EQ(bytes(savedPath), independent);
@@ -930,6 +991,7 @@ TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
     const auto *record = controller->recoveryRecord();
     ASSERT_TRUE(record && record->catalogState && record->catalogState->baseline);
     EXPECT_FALSE(record->requiresSaveAs);
+    EXPECT_NE(bytes(path), originalSticky);
     EXPECT_EQ(record->catalogState->baseline->manifestDigest, targetDigest);
     EXPECT_EQ(record->catalogState->baseline->manifestPath, target);
     EXPECT_DOUBLE_EQ(recoveryBaseSnapshot(record->catalogState->snapshot).cell, .5);
@@ -942,9 +1004,7 @@ TEST_F(Recovery, CatalogStickySaveAsRetainsOldRecordThroughCommitFailure)
     EXPECT_FALSE(controller->recoveryRequiresSaveAs());
     EXPECT_TRUE(controller->isDirty());
     EXPECT_EQ(controller->activeDensityMapId(), active);
-    ASSERT_EQ(controller->saveProject().outcome, CommandOutcome::Applied);
-    ASSERT_TRUE(finish(*controller));
-    ASSERT_EQ(controller->operation().status, OperationStatus::Succeeded);
+    ASSERT_NO_FATAL_FAILURE(completeOperation(*controller, controller->saveProject(), OperationKind::Save));
     EXPECT_FALSE(controller->isDirty());
     EXPECT_EQ(bytes(savedPath), independent);
 }

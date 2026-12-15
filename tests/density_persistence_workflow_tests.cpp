@@ -125,41 +125,30 @@ protected:
         RecoveryTestAccess::timers(*controller);
     }
 
-    void complete(const CommandResult &started, OperationKind kind)
+    void awaitOperation(OperationId id, OperationKind kind,
+                        OperationStatus expected = OperationStatus::Succeeded)
     {
-        ASSERT_EQ(started.outcome, CommandOutcome::Applied);
-        ASSERT_TRUE(finish(*controller));
-        RecoveryTestAccess::timers(*controller);
-        const auto &op = controller->operation();
-        ASSERT_EQ(op.kind, kind);
-        ASSERT_EQ(op.status, OperationStatus::Succeeded)
-            << (op.failure ? op.failure->detail.data() : "no operation diagnostic");
-    }
-
-    void awaitCatalogOperation(OperationKind kind, OperationStatus expected = OperationStatus::Succeeded)
-    {
-        const auto id = controller->operation().id;
         ASSERT_TRUE(controller->operation().active);
+        ASSERT_EQ(controller->operation().id, id);
         ASSERT_EQ(controller->operation().kind, kind);
-        QElapsedTimer deadline;
-        deadline.start();
-        while (controller->operation().active && deadline.elapsed() < 10000) {
-            OperationTestAccess::poll(*controller);
-            RecoveryTestAccess::timers(*controller);
-            ASSERT_EQ(controller->operation().id, id);
-            if (controller->operation().active) QThread::msleep(1);
-        }
+        const auto finished = finishWithoutEvents(*controller);
+        // Import or Save may have rearmed Autosave during native completion.
+        RecoveryTestAccess::timers(*controller);
+        ASSERT_TRUE(finished);
         const auto &op = controller->operation();
         ASSERT_FALSE(op.active);
+        ASSERT_FALSE(OperationTestAccess::runner(*controller).busy());
+        ASSERT_EQ(op.id, id);
+        ASSERT_EQ(op.kind, kind);
         ASSERT_EQ(op.status, expected)
             << (op.failure ? op.failure->detail.data() : "no operation diagnostic");
     }
 
-    void completeCatalogOperation(const CommandResult &started, OperationKind kind,
-                                  OperationStatus expected = OperationStatus::Succeeded)
+    void complete(const CommandResult &started, OperationKind kind,
+                  OperationStatus expected = OperationStatus::Succeeded)
     {
         ASSERT_EQ(started.outcome, CommandOutcome::Applied);
-        ASSERT_NO_FATAL_FAILURE(awaitCatalogOperation(kind, expected));
+        ASSERT_NO_FATAL_FAILURE(awaitOperation(controller->operation().id, kind, expected));
     }
 
     void waitUntilReady() const
@@ -394,7 +383,7 @@ TEST_F(DensityControllerPersistence, ExplicitCatalogBudgetPreservesStateAndCheck
     ASSERT_NO_FATAL_FAILURE(build(1));
     const auto b = lastMap();
     ASSERT_EQ(controller->selectDensityMap(b).outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProject({manifest()}), OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProject({manifest()}), OperationKind::Save));
     ASSERT_EQ(controller->setCell(2).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller->setCell(3).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
@@ -422,13 +411,13 @@ TEST_F(DensityControllerPersistence, ExplicitCatalogBudgetPreservesStateAndCheck
     SaveV2Limits saveLimits{openLimits, 256 * mib, 64 * mib, 16};
     const auto copy = area.filePath(QStringLiteral("копия/новый проект.pc2dproj"));
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->openProject({.manifestPath = manifest(),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->openProject({.manifestPath = manifest(),
         .replacementConfirmed = true, .densityGridComparisonBudget = 9}), OperationKind::Open, OperationStatus::Failed));
     ASSERT_TRUE(controller->operation().failure && controller->operation().failure->openError);
     EXPECT_EQ(controller->operation().failure->openError->code, ErrorCode::BudgetExceeded);
     EXPECT_EQ(controller->operation().failure->category, FailureCategory::ResourceUnavailable);
     expectUnchanged();
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->recheckDatasets(openLimits),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->recheckDatasets(openLimits),
         OperationKind::RecheckCache, OperationStatus::Failed));
     ASSERT_TRUE(controller->operation().failure && controller->operation().failure->openError);
     EXPECT_EQ(controller->operation().failure->openError->code, ErrorCode::BudgetExceeded);
@@ -436,7 +425,7 @@ TEST_F(DensityControllerPersistence, ExplicitCatalogBudgetPreservesStateAndCheck
     for (const auto saveAs : {false, true}) {
         const auto result = saveAs ? controller->saveProjectAs({copy, manifestLimits, saveLimits})
                                    : controller->saveProject({{}, manifestLimits, saveLimits});
-        ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(result, OperationKind::Save, OperationStatus::Failed));
+        ASSERT_NO_FATAL_FAILURE(complete(result, OperationKind::Save, OperationStatus::Failed));
         ASSERT_TRUE(controller->operation().failure && controller->operation().failure->saveError);
         EXPECT_EQ(controller->operation().failure->saveError->code, SaveErrorCode::ResourceUnavailable);
         expectUnchanged();
@@ -445,21 +434,22 @@ TEST_F(DensityControllerPersistence, ExplicitCatalogBudgetPreservesStateAndCheck
 
     ++openLimits.maxBoundaryComparisons;
     saveLimits.validation = openLimits;
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->recheckDatasets(openLimits), OperationKind::RecheckCache));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->recheckDatasets(openLimits), OperationKind::RecheckCache));
     EXPECT_EQ(controller->operation().catalogBoundaryComparisons, 10u);
     expectUnchanged();
 
     ASSERT_EQ(controller->saveProject({{}, manifestLimits, saveLimits}).outcome, CommandOutcome::Applied);
+    const auto saveId = controller->operation().id;
     ASSERT_NO_FATAL_FAILURE(waitUntilReady());
     ASSERT_EQ(controller->setCell(4).outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(awaitCatalogOperation(OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(awaitOperation(saveId, OperationKind::Save));
     ASSERT_TRUE(controller->operation().saveV2Metrics && controller->savedProjectV2());
     EXPECT_EQ(controller->operation().saveV2Metrics->boundaryComparisons, 10u);
     EXPECT_EQ(controller->savedProjectV2()->snapshot.project.cell, 2.);
     EXPECT_EQ(controller->project()->cell(), 4.);
     EXPECT_TRUE(controller->isDirty());
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProjectAs({copy, manifestLimits, saveLimits}),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProjectAs({copy, manifestLimits, saveLimits}),
         OperationKind::Save));
     ASSERT_TRUE(controller->operation().saveV2Metrics);
     EXPECT_EQ(controller->operation().saveV2Metrics->boundaryComparisons, 10u);
@@ -471,12 +461,12 @@ TEST_F(DensityControllerPersistence, ExplicitCatalogBudgetPreservesStateAndCheck
     };
     const auto savedCopy = controller->savedProjectV2();
     const auto copyBytes = readFile(copy);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->openProject(partialRequest(9)),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->openProject(partialRequest(9)),
         OperationKind::Open, OperationStatus::Failed));
     ASSERT_TRUE(controller->operation().failure && controller->operation().failure->openError);
     EXPECT_EQ(controller->operation().failure->openError->code, ErrorCode::BudgetExceeded);
     EXPECT_EQ(controller->savedProjectV2(), savedCopy);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->openProject(partialRequest(10)), OperationKind::Open));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->openProject(partialRequest(10)), OperationKind::Open));
     EXPECT_EQ(controller->operation().catalogBoundaryComparisons, 10u);
     ASSERT_NO_FATAL_FAILURE(expectCatalog({a, b}, b));
     EXPECT_EQ(controller->project()->cell(), 4.);
@@ -490,11 +480,11 @@ TEST_F(DensityControllerPersistence, RestoreCatalogBudgetAndCancellationPreserve
     ASSERT_NO_FATAL_FAILURE(import("4503599627370496 4503599627370506 0\n4503599627370499 4503599627370508 0\n"));
     ASSERT_NO_FATAL_FAILURE(build(1));
     const auto a = lastMap();
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProject({manifest()}), OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProject({manifest()}), OperationKind::Save));
     ASSERT_NO_FATAL_FAILURE(build(1));
     const auto b = lastMap();
     ASSERT_EQ(controller->selectDensityMap(b).outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->autosave(), OperationKind::Autosave));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->autosave(), OperationKind::Autosave));
     ASSERT_TRUE(controller->recoveryRecord() && controller->recoveryRecord()->catalogState);
     const auto recoveryId = controller->recoveryRecord()->sessionId;
     const auto recoveryPath = QDir(RecoveryTestAccess::root(*controller)).filePath(recoveryFileName(recoveryId));
@@ -503,7 +493,7 @@ TEST_F(DensityControllerPersistence, RestoreCatalogBudgetAndCancellationPreserve
     const auto recoveryBytes = readFile(recoveryPath);
     const auto explicitBytes = readFile(manifest());
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->openProject({.manifestPath = manifest()}),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->openProject({.manifestPath = manifest()}),
         OperationKind::Open));
     ASSERT_EQ(controller->selectDensityMap(a).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller->setCell(2).outcome, CommandOutcome::Applied);
@@ -512,7 +502,7 @@ TEST_F(DensityControllerPersistence, RestoreCatalogBudgetAndCancellationPreserve
     const auto stamp = controller->project()->operationStamp();
     const auto binding = controller->project()->dataset()->location;
     const auto map = controller->project()->densityMap(a);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->discoverRecovery(), OperationKind::DiscoverRecovery));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->discoverRecovery(), OperationKind::DiscoverRecovery));
     const auto &candidates = controller->recoveryCandidates();
     const auto found = std::ranges::find(candidates, recoveryId, &RecoveryCandidate::sessionId);
     ASSERT_NE(found, candidates.end());
@@ -535,7 +525,7 @@ TEST_F(DensityControllerPersistence, RestoreCatalogBudgetAndCancellationPreserve
         EXPECT_EQ(readFile(recoveryPath), recoveryBytes);
     };
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->restoreRecovery(request(9)),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->restoreRecovery(request(9)),
         OperationKind::RestoreRecovery, OperationStatus::Failed));
     ASSERT_TRUE(controller->operation().failure && controller->operation().failure->recoveryError);
     EXPECT_EQ(controller->operation().failure->recoveryError->code, ErrorCode::BudgetExceeded);
@@ -543,13 +533,14 @@ TEST_F(DensityControllerPersistence, RestoreCatalogBudgetAndCancellationPreserve
     expectUnchanged();
 
     ASSERT_EQ(controller->restoreRecovery(request(10)).outcome, CommandOutcome::Applied);
+    const auto restoreId = controller->operation().id;
     ASSERT_NO_FATAL_FAILURE(waitUntilReady());
     EXPECT_EQ(readFile(recoveryPath), recoveryBytes);
     ASSERT_EQ(controller->cancelOperation().outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(awaitCatalogOperation(OperationKind::RestoreRecovery, OperationStatus::Cancelled));
+    ASSERT_NO_FATAL_FAILURE(awaitOperation(restoreId, OperationKind::RestoreRecovery, OperationStatus::Cancelled));
     expectUnchanged();
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->restoreRecovery(request(10)), OperationKind::RestoreRecovery));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->restoreRecovery(request(10)), OperationKind::RestoreRecovery));
     ASSERT_NO_FATAL_FAILURE(expectCatalog({a, b}, b));
     EXPECT_EQ(controller->operation().catalogBoundaryComparisons, 10u);
     EXPECT_EQ(sha(mapPath(b)), bDigest);
@@ -568,20 +559,20 @@ TEST_F(DensityControllerPersistence, FastCatalogOpensAndRestoresWithZeroComparis
     const auto a = lastMap();
     ASSERT_NO_FATAL_FAILURE(build(2));
     const auto b = lastMap();
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProject({manifest()}), OperationKind::Save));
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->openProject({.manifestPath = manifest(),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProject({manifest()}), OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->openProject({.manifestPath = manifest(),
         .replacementConfirmed = true, .densityGridComparisonBudget = 0}), OperationKind::Open));
     EXPECT_EQ(controller->operation().catalogBoundaryComparisons, 0u);
     ASSERT_EQ(controller->selectDensityMap(b).outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->autosave(), OperationKind::Autosave));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->autosave(), OperationKind::Autosave));
     ASSERT_TRUE(controller->recoveryRecord());
     const auto recoveryId = controller->recoveryRecord()->sessionId;
     restart();
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->discoverRecovery(), OperationKind::DiscoverRecovery));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->discoverRecovery(), OperationKind::DiscoverRecovery));
     const auto &candidates = controller->recoveryCandidates();
     const auto found = std::ranges::find(candidates, recoveryId, &RecoveryCandidate::sessionId);
     ASSERT_NE(found, candidates.end());
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->restoreRecovery({.candidate = *found,
+    ASSERT_NO_FATAL_FAILURE(complete(controller->restoreRecovery({.candidate = *found,
         .densityGridComparisonBudget = 0}), OperationKind::RestoreRecovery));
     EXPECT_EQ(controller->operation().catalogBoundaryComparisons, 0u);
     ASSERT_NO_FATAL_FAILURE(expectCatalog({a, b}, b));
@@ -593,13 +584,13 @@ TEST_F(DensityControllerPersistence, BuildExhaustsCatalogComparisonsWithoutPubli
     ASSERT_NO_FATAL_FAILURE(import("4503599627370496 0 0\n4503599627970496 0 0\n"));
     ASSERT_NO_FATAL_FAILURE(build(1));
     const auto a = lastMap();
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProject({manifest()}), OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProject({manifest()}), OperationKind::Save));
     for (int i = 0; i < 5; ++i) ASSERT_NO_FATAL_FAILURE(build(1));
     const auto currentId = lastMap();
     ASSERT_EQ(controller->selectDensityMap(currentId).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller->setCell(2).outcome, CommandOutcome::Applied);
     ASSERT_EQ(controller->undo().outcome, CommandOutcome::Applied);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->autosave(), OperationKind::Autosave));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->autosave(), OperationKind::Autosave));
     ASSERT_TRUE(controller->recoveryRecord());
     const auto recovery = controller->recoveryRecord();
     const auto recoveryPath = QDir(RecoveryTestAccess::root(*controller)).filePath(recoveryFileName(recovery->sessionId));
@@ -615,7 +606,7 @@ TEST_F(DensityControllerPersistence, BuildExhaustsCatalogComparisonsWithoutPubli
     const auto priorAttempts = attempts();
     ASSERT_FALSE(priorAttempts.isEmpty());
 
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->startDensityBuild(),
+    ASSERT_NO_FATAL_FAILURE(complete(controller->startDensityBuild(),
         OperationKind::BuildDensity, OperationStatus::Failed));
     ASSERT_TRUE(controller->operation().failure && controller->operation().failure->densityError);
     EXPECT_EQ(controller->operation().failure->category, FailureCategory::ResourceUnavailable);
@@ -639,7 +630,7 @@ TEST_F(DensityControllerPersistence, BuildExhaustsCatalogComparisonsWithoutPubli
     ASSERT_NO_FATAL_FAILURE(build(2));
     EXPECT_EQ(controller->densityMaps().size(), 7u);
     EXPECT_EQ(controller->activeDensityMapId(), currentId);
-    ASSERT_NO_FATAL_FAILURE(completeCatalogOperation(controller->saveProject(), OperationKind::Save));
+    ASSERT_NO_FATAL_FAILURE(complete(controller->saveProject(), OperationKind::Save));
     ASSERT_TRUE(controller->operation().saveV2Metrics);
     EXPECT_EQ(controller->operation().saveV2Metrics->boundaryComparisons, 3600000u);
 }

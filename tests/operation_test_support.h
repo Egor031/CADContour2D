@@ -47,6 +47,18 @@ inline bool finish(ProjectController &controller)
     return spinUntil([&] { OperationTestAccess::poll(controller); return !controller.operation().active; });
 }
 
+// Let the runner join its worker without delivering a subsequent Qt timer tick.
+inline bool finishWithoutEvents(ProjectController &controller)
+{
+    QElapsedTimer deadline;
+    deadline.start();
+    while (controller.operation().active && deadline.elapsed() < 10000) {
+        OperationTestAccess::poll(controller);
+        if (controller.operation().active) QThread::msleep(1);
+    }
+    return !controller.operation().active;
+}
+
 // A different controller/process wait can deliver the post-import Autosave tick.
 // Explicit callers retry after the background worker's native completion.
 inline bool finishBackgroundAutosave(ProjectController &controller)
