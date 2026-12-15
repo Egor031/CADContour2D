@@ -225,6 +225,11 @@ const persistence::DensityAvailability *ProjectController::densityAvailability(D
     return nullptr;
 }
 
+const persistence::DensityAvailability *ProjectController::densityAvailabilityAt(std::size_t index) const noexcept
+{
+    return session_ && index < session_->densityObservations.size() ? &session_->densityObservations[index] : nullptr;
+}
+
 persistence::OpenV2Limits applicationOpenV2Limits(persistence::ManifestLimits manifest,
     cache::ResourceLimits pointCache, std::optional<std::uint64_t> densityGridComparisonBudget) noexcept
 {
@@ -447,6 +452,8 @@ CommandResult ProjectController::answerPartialSaveAs(QUuid token, bool confirmed
         return CommandResult::noChange();
     }
     if (preemptAutosave()) return CommandResult::rejected(CommandError::Busy);
+    // Cancelling Autosave can synchronously notify observers before it returns.
+    if (pendingPartialSaveAs() != offer) return CommandResult::rejected(CommandError::InvalidValue);
     auto capture = std::move(session_->partialSaveAs->capture);
     session_->partialSaveAs.reset();
     try { return launchSaveV2(std::move(capture), offer); }
@@ -507,8 +514,9 @@ CommandResult ProjectController::launchSaveV2(std::shared_ptr<const persistence:
         auto input = *capture;
         if (confirmed) input.consent = confirmed->consent;
         persistence::SaveCallbacks callbacks{[&control] { return control.cancelled(); },
-            [&control](std::uint64_t completed, std::uint64_t total) {
-                control.report({OperationPhase::Computing, completed, total});
+            [&control](std::uint64_t completed, std::uint64_t) {
+                // The staging budget is a ceiling. Dataset reuse and omissions affect the actual total.
+                control.report({OperationPhase::Computing, completed, std::nullopt});
             }};
         auto result = prepare ? prepare(std::move(input), std::move(callbacks))
                               : persistence::SaveTransactionV2::prepare(std::move(input), std::move(callbacks));

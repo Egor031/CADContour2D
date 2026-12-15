@@ -5,10 +5,12 @@
 #include "save_test_access.h"
 
 #include <QFile>
+#include <QCryptographicHash>
 #include <QFileInfo>
 #include <QDir>
 #include <QQuickWindow>
 #include <QQmlApplicationEngine>
+#include <QSaveFile>
 #include <QTemporaryDir>
 #include <QPointer>
 #include <QQuickItem>
@@ -89,6 +91,51 @@ protected:
     }
     void modified()
     { draft(QString::number(model.cell() + 1)); click("applyButton"); ASSERT_TRUE(model.dirty()); ASSERT_TRUE(controller.canUndo()); }
+    void saveCatalog()
+    {
+        for (const double cell : {1., 2.}) {
+            ASSERT_NE(controller.setCell(cell).outcome, CommandOutcome::Rejected);
+            ASSERT_EQ(controller.startDensityBuild().outcome, CommandOutcome::Applied);
+            ASSERT_NO_FATAL_FAILURE(settle());
+            ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+        }
+        ASSERT_EQ(controller.densityMaps().size(), 2);
+        ASSERT_EQ(controller.selectDensityMap(controller.densityMaps().back().description->id).outcome,
+            CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(firstSave());
+    }
+    QQuickItem *densityRow(qsizetype index)
+    {
+        const auto rows = model.densityMapRows();
+        if (index >= rows.size()) return nullptr;
+        const auto name = QStringLiteral("densityMap_") + rows.at(index).toMap()["mapId"].toString();
+        const auto find = [&](auto &&self, QQuickItem *item) -> QQuickItem * {
+            if (item->objectName() == name) return item;
+            for (auto *child : item->childItems())
+                if (auto *found = self(self, child)) return found;
+            return nullptr;
+        };
+        return find(find, window->contentItem());
+    }
+    template<class Trigger> void completeFileCommand(OperationKind kind, Trigger trigger)
+    {
+        const auto previousId = controller.operation().id;
+        std::optional<OperationId> started;
+        std::optional<OperationStatus> terminal;
+        QObject observer;
+        QObject::connect(&controller, &ProjectController::operationChanged, &observer, [&] {
+            const auto &operation = controller.operation();
+            if (operation.kind != kind || operation.id == previousId) return;
+            if (!started) started = operation.id;
+            if (operation.id != *started || operation.active) return;
+            EXPECT_FALSE(OperationTestAccess::runner(controller).busy());
+            terminal = operation.status;
+        });
+        trigger();
+        ASSERT_NO_FATAL_FAILURE(settle());
+        ASSERT_TRUE(started);
+        ASSERT_EQ(terminal, OperationStatus::Succeeded);
+    }
     QString invalidManifest()
     {
         const auto name = area.filePath("invalid.pc2dproj");
@@ -402,6 +449,141 @@ TEST_F(FileGui, PartialOpenAndRecheckAreBoundedAndRespectControllerGuards)
     EXPECT_EQ(controller.pointCacheAvailability()->reads.pointPages, 0);
     EXPECT_LE(controller.pointCacheAvailability()->reads.readBytes, 73728);
     EXPECT_EQ(controller.setCell(3).outcome, CommandOutcome::Applied);
+}
+
+TEST_F(FileGui, CatalogOpenWithoutSourceShowsIndependentLimitedAvailability)
+{
+    ASSERT_NO_FATAL_FAILURE(saveCatalog());
+    const auto selected = controller.activeDensityMapId();
+    ASSERT_TRUE(QFile::remove(area.filePath("source.xyz")));
+    ASSERT_NO_FATAL_FAILURE(completeFileCommand(OperationKind::Open, [&] { action("openAction"); choose(path()); }));
+    EXPECT_EQ(controller.activeDensityMapId(), selected);
+    EXPECT_TRUE(control("applyButton")->property("enabled").toBool());
+    EXPECT_TRUE(control("saveAction")->property("enabled").toBool());
+    EXPECT_TRUE(control("saveAsAction")->property("enabled").toBool());
+    EXPECT_TRUE(control("cacheStatusLabel")->property("text").toString().contains(QStringLiteral("Проверка метаданных"), Qt::CaseInsensitive));
+    ASSERT_TRUE(controller.pointCacheAvailability());
+    EXPECT_EQ(controller.pointCacheAvailability()->reads.pointPages, 0);
+    window->resize(400, 380);
+    QCoreApplication::processEvents();
+    const auto *scroll = qobject_cast<QQuickItem *>(control("projectScrollView"));
+    ASSERT_TRUE(scroll);
+    const auto contentWidth = scroll->property("contentWidth").toDouble();
+    EXPECT_LE(contentWidth, scroll->property("availableWidth").toDouble());
+    const auto rows = model.densityMapRows();
+    ASSERT_EQ(rows.size(), 2);
+    for (qsizetype index = 0; index < rows.size(); ++index) {
+        auto *row = densityRow(index);
+        ASSERT_TRUE(row);
+        for (auto *item = row; item; item = item->parentItem()) item->ensurePolished();
+        const auto *label = row->findChild<QQuickItem *>(QStringLiteral("densityMapAccess"));
+        const auto *title = row->findChild<QQuickItem *>(QStringLiteral("densityMapTitle"));
+        ASSERT_TRUE(label && title);
+        for (const auto *text : {label, title}) {
+            EXPECT_GT(text->width(), 0);
+            EXPECT_LE(text->width(), contentWidth);
+            EXPECT_LE(text->property("contentWidth").toDouble(), text->width());
+        }
+        EXPECT_TRUE(label->property("text").toString().contains(QStringLiteral("Проверены заголовок и индекс")));
+        EXPECT_EQ(title->property("text").toString().startsWith(QStringLiteral("Рабочая карта")), index == 1);
+        const auto *available = controller.densityAvailabilityAt(static_cast<std::size_t>(index));
+        ASSERT_TRUE(available);
+        EXPECT_EQ(available->reads.payloadBytes, 0);
+    }
+}
+
+TEST_F(FileGui, CatalogRecheckRefreshesOnlyObservationAfterMapDelivery)
+{
+    ASSERT_NO_FATAL_FAILURE(saveCatalog());
+    const auto selected = controller.activeDensityMapId();
+    ASSERT_TRUE(selected);
+    const auto mapPath = QString::fromStdWString(controller.activeDensityMap()->path.wstring());
+    const auto held = mapPath + ".held";
+    ASSERT_TRUE(QFile::rename(mapPath, held));
+    ASSERT_NO_FATAL_FAILURE(completeFileCommand(OperationKind::Open, [&] { action("openAction"); choose(path()); }));
+    EXPECT_TRUE(model.cacheAvailable());
+    const auto status = [&] {
+        auto *row = densityRow(1);
+        auto *label = row ? row->findChild<QObject *>(QStringLiteral("densityMapAccess")) : nullptr;
+        EXPECT_TRUE(label);
+        return label ? label->property("text").toString() : QString{};
+    };
+    EXPECT_TRUE(status().contains(QStringLiteral("отсутствует")));
+    ASSERT_NO_FATAL_FAILURE(modified());
+    ASSERT_NO_FATAL_FAILURE(modified());
+    click("undoButton");
+    ASSERT_TRUE(model.dirty() && model.canUndo() && model.canRedo());
+    const auto stamp = controller.project()->operationStamp();
+    const auto verifyRecheck = [&] {
+        EXPECT_EQ(controller.operation().kind, OperationKind::RecheckCache);
+        EXPECT_EQ(controller.operation().status, OperationStatus::Succeeded);
+        EXPECT_EQ(controller.activeDensityMapId(), selected);
+        EXPECT_TRUE(controller.project()->accepts(stamp));
+        EXPECT_TRUE(model.dirty() && model.canUndo() && model.canRedo());
+        EXPECT_DOUBLE_EQ(model.cell(), 3.);
+    };
+    QFile wrong(mapPath);
+    ASSERT_TRUE(wrong.open(QIODevice::WriteOnly));
+    ASSERT_EQ(wrong.write("incomplete"), 10);
+    wrong.close();
+    click("recheckCacheButton"); ASSERT_NO_FATAL_FAILURE(settle());
+    verifyRecheck();
+    EXPECT_TRUE(status().contains(QStringLiteral("повреждён")));
+    ASSERT_TRUE(QFile::remove(mapPath));
+    ASSERT_TRUE(QFile::rename(held, mapPath));
+    click("recheckCacheButton"); ASSERT_NO_FATAL_FAILURE(settle());
+    verifyRecheck();
+    EXPECT_TRUE(status().contains(QStringLiteral("Доступна")));
+    EXPECT_EQ(controller.densityAvailability(*selected)->reads.payloadCalls, 0);
+}
+
+TEST_F(FileGui, CatalogOpenWithMissingCacheAllowsCellHistoryAndSameSlotSave)
+{
+    ASSERT_NO_FATAL_FAILURE(saveCatalog());
+    const auto selected = controller.activeDensityMapId();
+    const auto cachePath = QString::fromStdWString(controller.project()->dataset()->cachePath().wstring());
+    const auto manifestContents = [&] {
+        QFile manifest(path());
+        EXPECT_TRUE(manifest.open(QIODevice::ReadOnly));
+        return persistence::readManifestV2(manifest, {4ULL << 20, 4096, 32});
+    };
+    const auto digests = [&] {
+        std::vector<QByteArray> hashes;
+        for (const auto &map : controller.densityMaps()) {
+            QFile file(QString::fromStdWString(map.description->path.wstring()));
+            EXPECT_TRUE(file.open(QIODevice::ReadOnly));
+            QCryptographicHash hash(QCryptographicHash::Sha256);
+            EXPECT_TRUE(hash.addData(&file));
+            hashes.push_back(hash.result());
+        }
+        return hashes;
+    };
+    const auto before = digests();
+    ASSERT_EQ(before.size(), 2);
+    ASSERT_TRUE(QFile::rename(cachePath, cachePath + ".held"));
+    ASSERT_NO_FATAL_FAILURE(completeFileCommand(OperationKind::Open, [&] { action("openAction"); choose(path()); }));
+    EXPECT_FALSE(model.cacheAvailable());
+    EXPECT_TRUE(control("cacheStatusLabel")->property("text").toString().contains(QStringLiteral("отсутствует")));
+    EXPECT_EQ(controller.activeDensityMapId(), selected);
+    EXPECT_TRUE(control("applyButton")->property("enabled").toBool());
+    ASSERT_NO_FATAL_FAILURE(modified());
+    EXPECT_TRUE(control("undoButton")->property("enabled").toBool());
+    click("undoButton"); EXPECT_DOUBLE_EQ(model.cell(), 2.); EXPECT_FALSE(model.dirty());
+    EXPECT_TRUE(control("redoButton")->property("enabled").toBool());
+    click("redoButton"); EXPECT_DOUBLE_EQ(model.cell(), 3.); EXPECT_TRUE(model.dirty());
+    EXPECT_TRUE(control("saveAction")->property("enabled").toBool());
+    ASSERT_NO_FATAL_FAILURE(completeFileCommand(OperationKind::Save, [&] { action("saveAction"); }));
+    EXPECT_FALSE(model.dirty());
+    EXPECT_FALSE(QFile::exists(cachePath));
+    const auto saved = manifestContents(); ASSERT_TRUE(saved);
+    EXPECT_DOUBLE_EQ(saved.value().project.cell, 3.);
+    EXPECT_EQ(saved.value().activeDensityMapId, selected);
+    EXPECT_EQ(digests(), before);
+    ASSERT_NO_FATAL_FAILURE(completeFileCommand(OperationKind::Open, [&] { action("openAction"); choose(path()); }));
+    EXPECT_DOUBLE_EQ(model.cell(), 3.);
+    EXPECT_FALSE(model.cacheAvailable());
+    EXPECT_EQ(controller.activeDensityMapId(), selected);
+    EXPECT_EQ(digests(), before);
 }
 
 TEST_F(FileGui, StaleAndDuplicateDialogResponsesDoNotRunCommands)
@@ -847,3 +1029,358 @@ TEST_P(FailedSaveContinuation, FailedManifestWriteCannotContinueCloseOpenOrImpor
     EXPECT_EQ(model.sourceName(), "source.xyz"); EXPECT_TRUE(model.fileMessage().contains(QStringLiteral("Проект сохранён.")));
 }
 INSTANTIATE_TEST_SUITE_P(CloseOpenImport, FailedSaveContinuation, testing::Range(0, 3));
+
+namespace {
+class CatalogSaveGui : public FileGui {
+protected:
+    static QByteArray read(const QString &name)
+    {
+        QFile file(name);
+        EXPECT_TRUE(file.open(QIODevice::ReadOnly));
+        return file.readAll();
+    }
+
+    void finishSave(OperationStatus status)
+    {
+        ASSERT_TRUE(controller.operation().active);
+        ASSERT_EQ(controller.operation().kind, OperationKind::Save);
+        const auto id = controller.operation().id;
+        const auto finished = finishWithoutEvents(controller);
+        RecoveryTestAccess::timers(controller);
+        ASSERT_TRUE(finished);
+        ASSERT_FALSE(OperationTestAccess::runner(controller).busy());
+        ASSERT_EQ(controller.operation().id, id);
+        ASSERT_EQ(controller.operation().status, status);
+        QCoreApplication::processEvents();
+    }
+
+    void prepareCatalog(bool omitMap)
+    {
+        ASSERT_EQ(controller.startDensityBuild().outcome, CommandOutcome::Applied);
+        ASSERT_TRUE(finishWithoutEvents(controller));
+        RecoveryTestAccess::timers(controller);
+        ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+        ASSERT_EQ(controller.densityMaps().size(), 1);
+        const auto id = controller.densityMaps().front().description->id;
+        ASSERT_EQ(controller.selectDensityMap(id).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(firstSave());
+        ASSERT_TRUE(controller.savedProjectV2());
+        if (omitMap) {
+            const auto original = QString::fromStdWString(controller.project()->densityMap(id)->path.wstring());
+            ASSERT_TRUE(QFile::rename(original, original + ".held"));
+            action("openAction"); choose(path()); settle();
+            ASSERT_TRUE(controller.densityAvailability(id));
+            ASSERT_EQ(controller.densityAvailability(id)->access, persistence::CacheAccess::Missing);
+        }
+    }
+
+    QObject *partialControl(const char *name)
+    {
+        auto *dialog = control("partialSaveAsDialog");
+        if (!dialog) return nullptr;
+        if (auto *object = dialog->findChild<QObject *>(QString::fromLatin1(name))) return object;
+        const auto visual = [&](auto &&self, QQuickItem *item) -> QObject * {
+            if (!item) return nullptr;
+            if (item->objectName() == QString::fromLatin1(name)) return item;
+            for (auto *child : item->childItems()) if (auto *found = self(self, child)) return found;
+            return nullptr;
+        };
+        auto *object = visual(visual, qvariant_cast<QQuickItem *>(dialog->property("contentItem")));
+        EXPECT_TRUE(object) << name;
+        return object;
+    }
+
+    void requestPartial(const QString &target)
+    {
+        action("saveAsAction");
+        ASSERT_EQ(model.workflowPrompt(), "save");
+        choose(target);
+        ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::ConfirmationRequired));
+        ASSERT_EQ(model.workflowPrompt(), "partialSaveAs");
+        ASSERT_TRUE(spinUntil([&] { return control("partialSaveAsDialog")->property("opened").toBool(); }));
+    }
+
+    void key(int code)
+    {
+        QKeyEvent press(QEvent::KeyPress, code, Qt::NoModifier);
+        QKeyEvent release(QEvent::KeyRelease, code, Qt::NoModifier);
+        QCoreApplication::sendEvent(window, &press);
+        QCoreApplication::sendEvent(window, &release);
+    }
+};
+}
+
+class PartialSaveCancellation : public CatalogSaveGui, public testing::WithParamInterface<int> {};
+TEST_P(PartialSaveCancellation, FocusAndAllCancelRoutesKeepOriginalSession)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(true));
+    ASSERT_NO_FATAL_FAILURE(modified());
+    window->resize(400, 380);
+    const auto target = path("long-destination-without-spaces-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    const auto original = read(path());
+    const auto identity = model.runtimeIdentity();
+    const auto map = controller.activeDensityMapId();
+    ASSERT_TRUE(map);
+    ASSERT_NO_FATAL_FAILURE(requestPartial(target));
+    const auto token = model.workflowToken();
+    auto *cancel = qobject_cast<QQuickItem *>(partialControl("cancelPartialSaveAsButton"));
+    ASSERT_TRUE(cancel);
+    ASSERT_TRUE(cancel->hasActiveFocus());
+    EXPECT_EQ(cancel->property("text").toString(), QStringLiteral("Отмена"));
+    auto *label = qobject_cast<QQuickItem *>(partialControl("partialSaveAsTarget"));
+    ASSERT_TRUE(label);
+    EXPECT_TRUE(QDir::fromNativeSeparators(label->property("text").toString()).contains(target, Qt::CaseInsensitive));
+    EXPECT_GT(label->property("lineCount").toInt(), 2);
+    auto *confirm = qobject_cast<QQuickItem *>(partialControl("confirmPartialSaveAsButton"));
+    ASSERT_TRUE(confirm);
+    for (auto *button : {cancel, confirm}) {
+        const auto bounds = button->mapRectToScene(button->boundingRect());
+        EXPECT_GE(bounds.left(), 0);
+        EXPECT_GE(bounds.top(), 0);
+        EXPECT_LE(bounds.right(), window->width());
+        EXPECT_LE(bounds.bottom(), window->height());
+        EXPECT_GE(button->width(), button->implicitWidth());
+    }
+    auto *omission = partialControl("partialSaveAsOmission0");
+    ASSERT_TRUE(omission);
+    const auto text = omission->property("text").toString();
+    EXPECT_TRUE(text.contains(QStringLiteral("Карта плотности")));
+    EXPECT_TRUE(text.contains(QUuid::fromRfc4122(QByteArrayView(
+        reinterpret_cast<const char *>(map->bytes.data()), map->bytes.size())).toString(QUuid::WithoutBraces)));
+    EXPECT_TRUE(text.contains(QStringLiteral("отсутствует"), Qt::CaseInsensitive));
+    switch (GetParam()) {
+    case 0: ASSERT_TRUE(QMetaObject::invokeMethod(cancel, "clicked", Qt::DirectConnection)); break;
+    case 1: key(Qt::Key_Escape); break;
+    case 2: invoke("partialSaveAsDialog", "close"); break;
+    case 3: key(Qt::Key_Return); break;
+    }
+    ASSERT_TRUE(spinUntil([&] { return !model.workflowPending(); }));
+    model.answerWorkflow(token, "accept");
+    ASSERT_NO_FATAL_FAILURE(settle());
+    EXPECT_FALSE(QFile::exists(target));
+    EXPECT_EQ(read(path()), original);
+    EXPECT_EQ(model.runtimeIdentity(), identity);
+    EXPECT_EQ(controller.activeDensityMapId(), map);
+    EXPECT_TRUE(model.dirty());
+    EXPECT_TRUE(model.canSave());
+    EXPECT_TRUE(model.canUndo());
+}
+INSTANTIATE_TEST_SUITE_P(ButtonEscapeCloseInitialEnter, PartialSaveCancellation, testing::Range(0, 4));
+
+TEST_F(CatalogSaveGui, PartialSavePublishesExpectedSlotAndAcceptsOnlyMatchingToken)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(true));
+    const auto id = *controller.activeDensityMapId();
+    const auto original = read(path());
+    const auto target = path("partial");
+    ASSERT_NO_FATAL_FAILURE(requestPartial(target));
+    const auto token = model.workflowToken();
+    QObject observer;
+    QObject::connect(&model, &ProjectViewModel::workflowChanged, &observer,
+        [&] { model.answerWorkflow(token, "accept"); });
+    auto *confirm = partialControl("confirmPartialSaveAsButton");
+    ASSERT_TRUE(confirm);
+    ASSERT_TRUE(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection));
+    ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Succeeded));
+    EXPECT_FALSE(model.workflowPending());
+    EXPECT_FALSE(model.dirty());
+    EXPECT_EQ(model.projectPath(), target);
+    EXPECT_EQ(read(path()), original);
+    const auto result = persistence::decodeManifestV2(read(target), {4ULL << 20, 4096, 32});
+    ASSERT_TRUE(result);
+    EXPECT_EQ(result.value().activeDensityMapId, id);
+    ASSERT_EQ(result.value().densityMaps.size(), 1);
+    ASSERT_EQ(result.value().densityDatasets.size(), 1);
+    EXPECT_EQ(result.value().densityDatasets.front().omission, persistence::DatasetOmission::Missing);
+    const auto destination = QString::fromStdWString(controller.project()->densityMap(id)->path.wstring());
+    EXPECT_FALSE(QFile::exists(destination));
+    EXPECT_TRUE(QFile::exists(QString::fromStdWString(controller.project()->dataset()->cachePath().wstring())));
+    action("openAction"); choose(target); settle();
+    EXPECT_EQ(controller.activeDensityMapId(), id);
+    ASSERT_TRUE(controller.densityAvailability(id));
+    EXPECT_EQ(controller.densityAvailability(id)->access, persistence::CacheAccess::Missing);
+}
+
+TEST_F(CatalogSaveGui, SourceArrivalRequiresAnotherExplicitDecisionEvenWithoutOmissions)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(true));
+    const auto id = *controller.activeDensityMapId();
+    const auto mapPath = QString::fromStdWString(controller.project()->densityMap(id)->path.wstring());
+    const auto target = path("updated-offer");
+    ASSERT_NO_FATAL_FAILURE(requestPartial(target));
+    const auto oldToken = model.workflowToken();
+    QPointer<QObject> oldConfirm(partialControl("confirmPartialSaveAsButton"));
+    ASSERT_TRUE(oldConfirm);
+    ASSERT_TRUE(QFile::rename(mapPath + ".held", mapPath));
+    ASSERT_TRUE(QMetaObject::invokeMethod(oldConfirm.data(), "clicked", Qt::DirectConnection));
+    ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::ConfirmationRequired));
+    ASSERT_EQ(model.workflowPrompt(), "partialSaveAs");
+    const auto token = model.workflowToken();
+    EXPECT_NE(oldToken, token);
+    model.answerWorkflow(oldToken, "accept");
+    if (oldConfirm) ASSERT_TRUE(QMetaObject::invokeMethod(oldConfirm.data(), "clicked", Qt::DirectConnection));
+    EXPECT_EQ(model.workflowToken(), token);
+    EXPECT_FALSE(QFile::exists(target));
+    ASSERT_TRUE(spinUntil([&] { return control("partialSaveAsDialog")->property("opened").toBool(); }));
+    auto *confirm = partialControl("confirmPartialSaveAsButton");
+    ASSERT_TRUE(confirm);
+    EXPECT_NE(confirm, oldConfirm.data());
+    EXPECT_EQ(confirm->property("text").toString(), QStringLiteral("Сохранить"));
+    EXPECT_TRUE(partialControl("partialSaveAsExplanation")->property("text").toString()
+        .contains(QStringLiteral("доступны все наборы")));
+    ASSERT_TRUE(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection));
+    ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Succeeded));
+    EXPECT_EQ(model.projectPath(), target);
+    ASSERT_TRUE(controller.densityAvailability(id));
+    EXPECT_EQ(controller.densityAvailability(id)->access, persistence::CacheAccess::AvailableLimited);
+}
+
+TEST_F(CatalogSaveGui, NewProjectRevisionCannotReuseOldPartialConsent)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(true));
+    const auto target = path("stale-offer");
+    const auto original = read(path());
+    ASSERT_NO_FATAL_FAILURE(requestPartial(target));
+    const auto oldToken = model.workflowToken();
+    ASSERT_EQ(controller.setCell(4).outcome, CommandOutcome::Applied);
+    model.answerWorkflow(oldToken, "accept");
+    ASSERT_NO_FATAL_FAILURE(settle());
+    EXPECT_FALSE(model.workflowPending());
+    EXPECT_FALSE(QFile::exists(target));
+    EXPECT_EQ(read(path()), original);
+    EXPECT_DOUBLE_EQ(model.cell(), 4);
+    EXPECT_TRUE(model.dirty());
+}
+
+class CatalogSaveContinuation : public CatalogSaveGui, public testing::WithParamInterface<bool> {};
+TEST_P(CatalogSaveContinuation, LateApplyRetainsDirtyAfterPersistedReceipt)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(false));
+    ASSERT_NO_FATAL_FAILURE(modified());
+    const auto capturedCell = model.cell();
+    const auto target = GetParam() ? path("late-save-as") : path();
+    ControlledWork barrier;
+    const auto pauseAt = GetParam() ? persistence::SavePhase::CopyVerify : persistence::SavePhase::ManifestPrepare;
+    SaveTestAccess::configureV2(controller, {.phase = [&](persistence::SavePhase phase) {
+        if (phase == pauseAt) {
+            barrier.entered.set();
+            barrier.complete.wait();
+        }
+    }});
+    if (GetParam()) { action("saveAsAction"); choose(target); }
+    else { window->close(); ASSERT_EQ(model.workflowPrompt(), "dirty"); click("decisionAcceptButton"); }
+    ASSERT_TRUE(spinUntil([&] { return barrier.entered.isSet(); }));
+    if (GetParam()) {
+        OperationTestAccess::poll(controller);
+        EXPECT_GT(controller.operation().progress.completed, 0u);
+        EXPECT_FALSE(model.progressKnown());
+    }
+    const auto lateCell = capturedCell + 1;
+    draft(QString::number(lateCell)); click("applyButton");
+    ASSERT_DOUBLE_EQ(model.cell(), lateCell);
+    barrier.complete.set();
+    ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Succeeded));
+    // The receipt belongs to the joined Save; the UI processes continuation through queued signals.
+    ASSERT_TRUE(spinUntil([&] {
+        return GetParam() ? !model.workflowPending() : model.workflowPrompt() == "dirty";
+    }));
+    const auto loaded = persistence::decodeManifestV2(read(target), {4ULL << 20, 4096, 32});
+    ASSERT_TRUE(loaded);
+    EXPECT_DOUBLE_EQ(loaded.value().project.cell, capturedCell);
+    EXPECT_DOUBLE_EQ(model.cell(), lateCell);
+    EXPECT_TRUE(model.dirty());
+    EXPECT_TRUE(window->isVisible());
+    if (!GetParam()) click("decisionCancelButton");
+}
+INSTANTIATE_TEST_SUITE_P(SystemCloseAndSaveAs, CatalogSaveContinuation, testing::Bool());
+
+class CatalogSaveFailure : public CatalogSaveGui, public testing::WithParamInterface<bool> {};
+TEST_P(CatalogSaveFailure, FailedOrUncertainReceiptDoesNotContinueSystemClose)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(false));
+    ASSERT_NO_FATAL_FAILURE(modified());
+    const auto original = read(path());
+    const auto identity = model.runtimeIdentity();
+    persistence::SaveTransactionV2TestAccess::Hooks hooks;
+    if (GetParam()) hooks.commit = [](QSaveFile &) { return false; };
+    else hooks.write = [](QIODevice &, const char *, qint64) -> qint64 { return -1; };
+    SaveTestAccess::configureV2(controller, std::move(hooks));
+    window->close();
+    ASSERT_EQ(model.workflowPrompt(), "dirty");
+    click("decisionAcceptButton");
+    ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Failed));
+    EXPECT_EQ(bool(controller.unconfirmedSaveV2()), GetParam());
+    EXPECT_EQ(model.canSave(), !GetParam());
+    EXPECT_EQ(model.runtimeIdentity(), identity);
+    EXPECT_EQ(read(path()), original);
+    EXPECT_TRUE(model.dirty());
+    EXPECT_TRUE(window->isVisible());
+    EXPECT_FALSE(model.workflowPending());
+    if (GetParam()) EXPECT_TRUE(model.fileMessage().contains(QStringLiteral("откройте"), Qt::CaseInsensitive));
+}
+INSTANTIATE_TEST_SUITE_P(WriteFailureAndUncertainCommit, CatalogSaveFailure, testing::Bool());
+
+class DeferredPartialSaveAs : public CatalogSaveGui, public testing::WithParamInterface<bool> {};
+TEST_P(DeferredPartialSaveAs, ConsentWaitsForAutosaveAndRechecksProjectRevision)
+{
+    ASSERT_NO_FATAL_FAILURE(prepareCatalog(true));
+    ASSERT_NO_FATAL_FAILURE(modified());
+    const auto target = path("deferred-partial");
+    ASSERT_NO_FATAL_FAILURE(requestPartial(target));
+    const auto offered = controller.pendingPartialSaveAs();
+    ASSERT_TRUE(offered);
+    const auto original = read(path());
+
+    ControlledWork autosaveCommit;
+    auto recoveryHooks = std::make_shared<persistence::RecoveryTransactionTestAccess::Hooks>();
+    recoveryHooks->commit = [&](QSaveFile &file) {
+        autosaveCommit.entered.set();
+        autosaveCommit.complete.wait();
+        return file.commit();
+    };
+    RecoveryTestAccess::configure(controller, recoveryHooks);
+    ASSERT_EQ(controller.autosave().outcome, CommandOutcome::Applied);
+    const auto autosaveId = controller.operation().id;
+    ASSERT_TRUE(spinUntil([&] { OperationTestAccess::poll(controller); return autosaveCommit.entered.isSet(); }));
+    ASSERT_EQ(controller.operation().decision, PublicationDecision::Accept);
+
+    auto *confirm = partialControl("confirmPartialSaveAsButton");
+    ASSERT_TRUE(confirm);
+    ASSERT_TRUE(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection));
+    EXPECT_TRUE(model.workflowPending());
+    EXPECT_TRUE(model.workflowToken().isEmpty());
+    EXPECT_EQ(controller.operation().id, autosaveId);
+    EXPECT_EQ(controller.pendingPartialSaveAs(), offered);
+    EXPECT_FALSE(QFile::exists(target));
+    if (GetParam()) ASSERT_EQ(controller.setCell(model.cell() + 1).outcome, CommandOutcome::Applied);
+
+    ControlledWork savePrepare;
+    SaveTestAccess::configureV2(controller, {.phase = [&](persistence::SavePhase phase) {
+        if (phase == persistence::SavePhase::ManifestPrepare) {
+            savePrepare.entered.set();
+            savePrepare.complete.wait();
+        }
+    }});
+    autosaveCommit.complete.set();
+    const auto joined = finishWithoutEvents(controller);
+    RecoveryTestAccess::timers(controller);
+    ASSERT_TRUE(joined);
+    ASSERT_EQ(controller.operation().id, autosaveId);
+    ASSERT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    if (GetParam()) {
+        ASSERT_TRUE(spinUntil([&] { return !model.workflowPending(); }));
+        EXPECT_EQ(controller.operation().id, autosaveId);
+        EXPECT_FALSE(QFile::exists(target));
+        EXPECT_TRUE(model.dirty());
+    } else {
+        ASSERT_TRUE(spinUntil([&] { return savePrepare.entered.isSet(); }));
+        EXPECT_GT(controller.operation().id, autosaveId);
+        savePrepare.complete.set();
+        ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Succeeded));
+        EXPECT_TRUE(QFile::exists(target));
+        EXPECT_FALSE(model.dirty());
+    }
+    EXPECT_EQ(read(path()), original);
+}
+INSTANTIATE_TEST_SUITE_P(StableOrEditedDuringAutosave, DeferredPartialSaveAs, testing::Bool());

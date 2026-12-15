@@ -21,6 +21,7 @@ class ProjectViewModel : public QObject {
     Q_PROPERTY(QString runtimeIdentity READ runtimeIdentity NOTIFY stateChanged)
     Q_PROPERTY(QString inputRevision READ inputRevision NOTIFY stateChanged)
     Q_PROPERTY(QString densityMapStatusText READ densityMapStatusText NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList densityMapRows READ densityMapRows NOTIFY stateChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY stateChanged)
     Q_PROPERTY(bool canRedo READ canRedo NOTIFY stateChanged)
     Q_PROPERTY(QString errorMessage READ errorMessage NOTIFY errorMessageChanged)
@@ -62,6 +63,8 @@ class ProjectViewModel : public QObject {
     Q_PROPERTY(bool hasDraft READ hasDraft NOTIFY draftChanged)
     Q_PROPERTY(QString workflowPrompt READ workflowPrompt NOTIFY workflowChanged)
     Q_PROPERTY(QString workflowToken READ workflowToken NOTIFY workflowChanged)
+    Q_PROPERTY(QString partialSaveAsTarget READ partialSaveAsTarget NOTIFY workflowChanged)
+    Q_PROPERTY(QVariantList partialSaveAsOmissions READ partialSaveAsOmissions NOTIFY workflowChanged)
     Q_PROPERTY(bool workflowPending READ workflowPending NOTIFY workflowChanged)
     Q_PROPERTY(QString fileMessage READ fileMessage NOTIFY workflowChanged)
     Q_PROPERTY(QVariantList recoveryCandidates READ recoveryCandidates NOTIFY recoveryCandidatesChanged)
@@ -78,6 +81,7 @@ public:
     QString runtimeIdentity() const;
     QString inputRevision() const;
     QString densityMapStatusText() const;
+    QVariantList densityMapRows() const;
     bool canUndo() const noexcept { return controller_.canUndo(); }
     bool canRedo() const noexcept { return controller_.canRedo(); }
     QString errorMessage() const { return errorMessage_; }
@@ -119,6 +123,8 @@ public:
     bool hasDraft() const { return hasProject() && cellDraft_ != cellText(); }
     QString workflowPrompt() const { return workflowPrompt_; }
     QString workflowToken() const { return workflowToken_; }
+    QString partialSaveAsTarget() const;
+    QVariantList partialSaveAsOmissions() const;
     bool workflowPending() const noexcept { return intent_ != Intent::None; }
     QString fileMessage() const { return fileMessage_; }
     QVariantList recoveryCandidates() const;
@@ -172,6 +178,7 @@ private:
     void advanceWorkflow();
     void endWorkflow();
     void promptWorkflow(const QString &prompt);
+    void submitWorkflowSave();
     std::optional<OperationStamp> currentStamp() const;
     void observeFileOperation();
     void continueStartup();
@@ -202,7 +209,9 @@ private:
     bool workflowRetry_ = false;
     bool waitingSave_ = false;
     OperationId workflowSaveId_ = 0;
-    std::optional<bool> workflowSaveSucceeded_;
+    std::optional<OperationStatus> workflowSaveStatus_;
+    std::shared_ptr<const PartialSaveAsRequest> partialSaveAs_;
+    std::optional<bool> partialSaveAsAnswer_;
     OperationId observedFileOperation_ = 0;
     QString workflowInstance_;
     std::vector<persistence::RecoveryCandidate> recoveryCandidates_;

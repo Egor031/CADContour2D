@@ -959,4 +959,121 @@ TEST_F(RecoveryGui, ImportSaveCloseOpenAndSaveAsRoundTripWithoutSource)
     EXPECT_EQ(controller.project()->dataset()->cachePath(), owned);
 }
 
+TEST_F(RecoveryGui, StickyCatalogConflictSurvivesPartialSaveCancellationAndResolvesOnPersistedConsent)
+{
+    const auto explicitPath = area.filePath("explicit/project.pc2dproj");
+    QUuid recoveryId;
+    DensityMapId availableId, id;
+    QString originalMap;
+    {
+        ProjectController producer(storage);
+        ASSERT_NO_FATAL_FAILURE(import(producer, source()));
+        for (const double cell : {1., 2.}) {
+            ASSERT_NE(producer.setCell(cell).outcome, CommandOutcome::Rejected);
+            ASSERT_EQ(producer.startDensityBuild().outcome, CommandOutcome::Applied);
+            ASSERT_NO_FATAL_FAILURE(settle(producer));
+            ASSERT_EQ(producer.operation().status, OperationStatus::Succeeded);
+        }
+        ASSERT_EQ(producer.densityMaps().size(), 2);
+        availableId = producer.densityMaps().front().description->id;
+        id = producer.densityMaps().back().description->id;
+        ASSERT_EQ(producer.selectDensityMap(id).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(producer.saveProject({explicitPath}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(producer));
+        ASSERT_TRUE(producer.savedProjectV2());
+        originalMap = QString::fromStdWString(producer.project()->densityMap(id)->path.wstring());
+        ASSERT_EQ(producer.setCell(.5).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(producer.autosave().outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(producer));
+        ASSERT_EQ(producer.operation().status, OperationStatus::Succeeded);
+        ASSERT_TRUE(producer.recoveryRecord() && producer.recoveryRecord()->catalogState);
+        recoveryId = producer.recoveryRecord()->sessionId;
+    }
+    {
+        ProjectController other(area.filePath("other"));
+        ASSERT_EQ(other.openProject({explicitPath}).outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(other));
+        ASSERT_EQ(other.setCell(.25).outcome, CommandOutcome::Applied);
+        ASSERT_EQ(other.saveProject().outcome, CommandOutcome::Applied);
+        ASSERT_NO_FATAL_FAILURE(settle(other));
+        ASSERT_EQ(other.operation().status, OperationStatus::Succeeded);
+    }
+    const auto explicitBytes = bytes(explicitPath);
+    ASSERT_FALSE(explicitBytes.isEmpty());
+    ASSERT_TRUE(QFile::rename(originalMap, originalMap + ".held"));
+    ASSERT_NO_FATAL_FAILURE(load());
+    const auto found = discoverProjectRecovery(RecoveryTestAccess::root(controller));
+    ASSERT_TRUE(found);
+    const auto candidate = std::ranges::find(found.value(), recoveryId, &RecoveryCandidate::sessionId);
+    ASSERT_NE(candidate, found.value().end());
+    ASSERT_EQ(candidate->relation, RecoveryRelation::Conflict);
+    ASSERT_EQ(model.workflowPrompt(), "recovery");
+    select(*candidate);
+    ASSERT_NO_FATAL_FAILURE(idle());
+    ASSERT_TRUE(model.recoveryRequiresSaveAs());
+    ASSERT_TRUE(control("recoveryConflictLabel")->property("visible").toBool());
+    ASSERT_TRUE(controller.densityAvailability(id) && controller.densityAvailability(availableId));
+    EXPECT_EQ(controller.densityAvailability(availableId)->access, CacheAccess::AvailableLimited);
+    EXPECT_EQ(controller.densityAvailability(id)->access, CacheAccess::Missing);
+    EXPECT_EQ(controller.activeDensityMapId(), id);
+    EXPECT_TRUE(control("cacheStatusLabel")->property("text").toString().contains(QStringLiteral("Point Cache доступен")));
+    const auto rows = model.densityMapRows();
+    ASSERT_EQ(rows.size(), 2);
+    for (qsizetype index = 0; index < rows.size(); ++index) {
+        const auto name = QStringLiteral("densityMap_") + rows.at(index).toMap()["mapId"].toString();
+        auto *mapRow = control(name.toLatin1().constData());
+        ASSERT_TRUE(mapRow);
+        const auto *label = mapRow->findChild<QObject *>(QStringLiteral("densityMapAccess"));
+        const auto *title = mapRow->findChild<QObject *>(QStringLiteral("densityMapTitle"));
+        ASSERT_TRUE(label && title);
+        EXPECT_TRUE(label->property("text").toString().contains(index == 0 ? QStringLiteral("Доступна")
+                                                                            : QStringLiteral("отсутствует")));
+        EXPECT_EQ(title->property("text").toString().startsWith(QStringLiteral("Рабочая карта")), index == 1);
+    }
+    EXPECT_DOUBLE_EQ(model.cell(), .5);
+
+    const auto stickyPath = recordPath(*candidate);
+    const auto sticky = bytes(stickyPath);
+    ASSERT_FALSE(sticky.isEmpty());
+    const auto target = area.filePath("partial/project.pc2dproj");
+    model.saveAs(); choose(target);
+    ASSERT_EQ(model.workflowPrompt(), "partialSaveAs");
+    click("cancelPartialSaveAsButton");
+    ASSERT_NO_FATAL_FAILURE(idle());
+    EXPECT_TRUE(model.recoveryRequiresSaveAs());
+    EXPECT_EQ(bytes(stickyPath), sticky);
+    EXPECT_EQ(bytes(explicitPath), explicitBytes);
+    EXPECT_FALSE(QFile::exists(target));
+
+    model.saveAs(); choose(target);
+    ASSERT_EQ(model.workflowPrompt(), "partialSaveAs");
+    auto *dialog = control("partialSaveAsDialog");
+    ASSERT_TRUE(dialog);
+    auto *confirm = dialog->findChild<QObject *>(QStringLiteral("confirmPartialSaveAsButton"));
+    ASSERT_TRUE(confirm);
+    ASSERT_TRUE(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection));
+    ASSERT_TRUE(controller.operation().active);
+    EXPECT_EQ(controller.operation().kind, OperationKind::Save);
+    const auto saveId = controller.operation().id;
+    const auto finished = finishWithoutEvents(controller);
+    RecoveryTestAccess::timers(controller);
+    ASSERT_TRUE(finished);
+    ASSERT_FALSE(OperationTestAccess::runner(controller).busy());
+    EXPECT_EQ(controller.operation().id, saveId);
+    EXPECT_EQ(controller.operation().status, OperationStatus::Succeeded);
+    EXPECT_FALSE(model.recoveryRequiresSaveAs());
+    EXPECT_FALSE(model.dirty());
+    EXPECT_EQ(model.projectPath(), target);
+    EXPECT_EQ(controller.activeDensityMapId(), id);
+    EXPECT_EQ(bytes(explicitPath), explicitBytes);
+    const auto accepted = decodeManifestV2(bytes(target), {4ULL << 20, 4096, 32});
+    ASSERT_TRUE(accepted);
+    EXPECT_DOUBLE_EQ(accepted.value().project.cell, .5);
+    ASSERT_EQ(accepted.value().densityDatasets.size(), 2);
+    EXPECT_EQ(accepted.value().densityDatasets.front().id, availableId);
+    EXPECT_FALSE(accepted.value().densityDatasets.front().omission);
+    EXPECT_EQ(accepted.value().densityDatasets.back().id, id);
+    EXPECT_EQ(accepted.value().densityDatasets.back().omission, DatasetOmission::Missing);
+}
+
 } // namespace

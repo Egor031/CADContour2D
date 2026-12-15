@@ -85,6 +85,7 @@ public:
     CommandResult recheckDatasets(persistence::OpenV2Limits limits);
     const persistence::CacheAvailability *pointCacheAvailability() const noexcept;
     const persistence::DensityAvailability *densityAvailability(DensityMapId id) const noexcept;
+    const persistence::DensityAvailability *densityAvailabilityAt(std::size_t index) const noexcept;
     // Explicit dataset I/O. Call on the owner thread to capture the binding, or use
     // retained immutable descriptions with the headless reader on a worker.
     persistence::Result<persistence::DensityReaderOpen> openDensityMapReader(DensityMapId id,

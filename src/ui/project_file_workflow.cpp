@@ -7,6 +7,7 @@
 #include <QTimer>
 
 #include <algorithm>
+#include <type_traits>
 
 namespace cadcontour {
 
@@ -122,7 +123,7 @@ QString ProjectViewModel::cacheStatusText() const
     QString reason;
     switch (availability->access) {
     case persistence::CacheAccess::AvailableLimited:
-        return QStringLiteral("Point Cache доступен · Ограниченная проверка, без полной validation · Единицы: мм");
+        return QStringLiteral("Point Cache доступен · Ограниченная проверка метаданных · Единицы: мм");
     case persistence::CacheAccess::Missing: reason = QStringLiteral("Файл Point Cache отсутствует"); break;
     case persistence::CacheAccess::Corrupt: reason = QStringLiteral("Point Cache повреждён"); break;
     case persistence::CacheAccess::Unsupported: reason = QStringLiteral("Формат Point Cache не поддерживается"); break;
@@ -132,7 +133,7 @@ QString ProjectViewModel::cacheStatusText() const
     if (availability->pathError) reason += QStringLiteral("\n") + availability->pathError->detail;
     if (availability->cacheError) reason += QStringLiteral("\n") + availability->cacheError->detail;
     if (controller_.canEditCell())
-        return reason + QStringLiteral("\nДоступны каталог карт и ограниченная повторная проверка.");
+        return reason + QStringLiteral("\nДоступны сведения о картах, изменение размера ячейки и ограниченная повторная проверка.");
     return reason + QStringLiteral("\nДоступны просмотр сведений, закрытие, замена и ограниченная повторная проверка. "
                                   "Изменение cell, Undo/Redo и сохранение запрещены до восстановления доступности.");
 }
@@ -160,6 +161,36 @@ bool ProjectViewModel::canEditCell() const noexcept
                                  && operation.kind != OperationKind::RestoreRecovery));
 }
 
+QString ProjectViewModel::partialSaveAsTarget() const
+{
+    return partialSaveAs_ ? partialSaveAs_->consent.canonicalTarget : QString{};
+}
+
+QVariantList ProjectViewModel::partialSaveAsOmissions() const
+{
+    QVariantList rows;
+    if (!partialSaveAs_) return rows;
+    for (const auto &omission : partialSaveAs_->consent.omissions) {
+        const auto label = std::visit([](const auto &id) {
+            const auto uuid = QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(id.bytes.data()),
+                                                               id.bytes.size()));
+            const auto kind = std::is_same_v<std::decay_t<decltype(id)>, cache::CacheId>
+                ? QStringLiteral("Point Cache (C1)") : QStringLiteral("Карта плотности (D)");
+            return kind + QStringLiteral(" · ") + uuid.toString(QUuid::WithoutBraces);
+        }, omission.dataset);
+        QString reason;
+        using enum persistence::DatasetOmission;
+        switch (omission.reason) {
+        case Missing: reason = QStringLiteral("Файл отсутствует"); break;
+        case Corrupt: reason = QStringLiteral("Данные повреждены"); break;
+        case UnsupportedVersion: reason = QStringLiteral("Версия формата не поддерживается"); break;
+        case Inaccessible: reason = QStringLiteral("Нет доступа к файлу"); break;
+        }
+        rows.push_back(QVariantMap{{"label", label}, {"reason", reason}});
+    }
+    return rows;
+}
+
 std::optional<OperationStamp> ProjectViewModel::currentStamp() const
 {
     return hasProject() ? std::optional(controller_.project()->operationStamp()) : std::nullopt;
@@ -183,10 +214,18 @@ void ProjectViewModel::beginWorkflow(Intent intent)
     if (!actionsEnabled()) return;
     if (intent == Intent::Exit || intent == Intent::Close) startupPending_ = false;
     if (workflowPending()) {
-        if (workflowSaveId_ && (intent == Intent::Exit || intent == Intent::Close)) intent_ = intent;
-        else if (((intent_ == Intent::Import && pendingImport_) || intent_ == Intent::Recovery
-                  || intent_ == Intent::RestoreRecovery || intent_ == Intent::RejectRecovery)
-                 && (intent == Intent::Exit || intent == Intent::Close)) {
+        const bool closing = intent == Intent::Exit || intent == Intent::Close;
+        if (closing && partialSaveAs_ && !waitingSave_) {
+            workflowPrompt_.clear();
+            workflowToken_.clear();
+            partialSaveAsAnswer_ = false;
+            advanceWorkflow();
+        } else if (closing && (workflowSaveId_ || waitingSave_)) {
+            const bool import = intent_ == Intent::Import;
+            intent_ = intent;
+            if (import) clearSelection();
+        } else if (closing && ((intent_ == Intent::Import && pendingImport_) || intent_ == Intent::Recovery
+                   || intent_ == Intent::RestoreRecovery || intent_ == Intent::RejectRecovery)) {
             const QPointer<ProjectViewModel> lifetime(this);
             endWorkflow();
             if (lifetime) beginWorkflow(intent);
@@ -226,7 +265,9 @@ void ProjectViewModel::endWorkflow()
     savePath_.clear();
     workflowSaveId_ = 0;
     waitingSave_ = false;
-    workflowSaveSucceeded_.reset();
+    workflowSaveStatus_.reset();
+    partialSaveAs_.reset();
+    partialSaveAsAnswer_.reset();
     recoveryOperationId_ = 0;
     recoveryOperationSucceeded_.reset();
     selectedRecovery_.reset();
@@ -249,6 +290,14 @@ void ProjectViewModel::answerWorkflow(const QString &token, const QString &answe
 {
     if (token.isEmpty() || token != workflowToken_) return;
     const auto prompt = workflowPrompt_;
+    if (prompt == QStringLiteral("partialSaveAs")) {
+        if (answer != QStringLiteral("accept") && answer != QStringLiteral("cancel")) return;
+        workflowToken_.clear();
+        workflowPrompt_.clear();
+        partialSaveAsAnswer_ = answer == QStringLiteral("accept");
+        advanceWorkflow();
+        return;
+    }
     if (prompt == QStringLiteral("recovery")) {
         if (answer == QStringLiteral("refresh")) {
             if (currentStamp() != workflowStamp_ || controller_.fileCommandContext() != workflowContext_) { endWorkflow(); return; }
@@ -321,7 +370,8 @@ void ProjectViewModel::selectProjectFile(const QString &token, const QUrl &url)
 {
     if (token.isEmpty() || token != workflowToken_
         || (workflowPrompt_ != QStringLiteral("open") && workflowPrompt_ != QStringLiteral("save"))) return;
-    if (currentStamp() != workflowStamp_ || approvedDraft_ != cellDraft_) { endWorkflow(); return; }
+    if (currentStamp() != workflowStamp_ || controller_.fileCommandContext() != workflowContext_
+        || approvedDraft_ != cellDraft_) { endWorkflow(); return; }
     const auto path = url.toLocalFile();
     if (!url.isValid() || !url.isLocalFile() || url.hasQuery() || url.hasFragment()
         || !url.userInfo().isEmpty() || url.port() != -1 || path.contains(QChar(u'\0'))
@@ -336,6 +386,50 @@ void ProjectViewModel::selectProjectFile(const QString &token, const QUrl &url)
     workflowToken_.clear();
     workflowPrompt_.clear();
     advanceWorkflow();
+}
+
+void ProjectViewModel::submitWorkflowSave()
+{
+    const bool answering = partialSaveAsAnswer_.has_value();
+    const bool confirm = partialSaveAsAnswer_.value_or(true);
+    if (answering && (!partialSaveAs_ || controller_.pendingPartialSaveAs() != partialSaveAs_
+                      || (confirm && approvedDraft_ != cellDraft_))) {
+        fileMessage_ = QStringLiteral("Предложение сохранения устарело. Повторите команду.");
+        endWorkflow();
+        return;
+    }
+    const QPointer<ProjectViewModel> lifetime(this);
+    const auto instance = workflowInstance_;
+    waitingSave_ = confirm;
+    CommandResult result = CommandResult::noChange();
+    if (answering) {
+        result = controller_.answerPartialSaveAs(partialSaveAs_->token, confirm);
+    } else {
+        SaveRequest request;
+        // For Open, workflowPath_ holds the incoming document.
+        request.manifestPath = savePath_;
+        const bool saveAs = intent_ == Intent::SaveAs || controller_.recoveryRequiresSaveAs();
+        result = saveAs ? controller_.saveProjectAs(request) : controller_.saveProject(request);
+    }
+    if (!lifetime || instance != workflowInstance_) return;
+    if (result.outcome == CommandOutcome::Rejected) {
+        waitingSave_ = false;
+        if (result.failure->category == CommandError::Busy || result.failure->detail == ErrorDetail::ReentrantCommand) return;
+        handleResult(result);
+        if (lifetime && instance == workflowInstance_) endWorkflow();
+        return;
+    }
+    if (!confirm) {
+        fileMessage_ = QStringLiteral("Сохранение отменено. Текущий проект сохранён в сеансе.");
+        endWorkflow();
+        return;
+    }
+    saveRequested_ = false;
+    partialSaveAs_.reset();
+    partialSaveAsAnswer_.reset();
+    workflowSaveId_ = controller_.operation().id;
+    workflowContext_->lastOperation = workflowSaveId_;
+    observeFileOperation();
 }
 
 void ProjectViewModel::advanceWorkflow()
@@ -365,16 +459,31 @@ void ProjectViewModel::advanceWorkflow()
             }
         }
         if (workflowSaveId_) {
-            if (!workflowSaveSucceeded_) return;
-            const bool succeeded = *workflowSaveSucceeded_;
-            workflowSaveId_ = 0;
-            workflowSaveSucceeded_.reset();
-            if (waitingSave_ && (!succeeded || intent_ == Intent::Save || intent_ == Intent::SaveAs)) {
+            if (!workflowSaveStatus_) return;
+            const auto status = *std::exchange(workflowSaveStatus_, std::nullopt);
+            const auto saveId = std::exchange(workflowSaveId_, 0);
+            const bool initiatedHere = std::exchange(waitingSave_, false);
+            const auto context = controller_.fileCommandContext();
+            if (!context || !workflowContext_ || context->epoch != workflowContext_->epoch
+                || !context->project || !workflowStamp_
+                || context->project->projectIdentity != workflowStamp_->projectIdentity
+                || context->lastOperation != saveId) {
                 endWorkflow(); return;
             }
-            waitingSave_ = false;
-            workflowStamp_ = currentStamp();
-            workflowContext_ = controller_.fileCommandContext();
+            if (status == OperationStatus::ConfirmationRequired && initiatedHere && context == workflowContext_) {
+                partialSaveAs_ = controller_.pendingPartialSaveAs();
+                if (!partialSaveAs_) { endWorkflow(); return; }
+                workflowPrompt_ = QStringLiteral("partialSaveAs");
+                workflowToken_ = partialSaveAs_->token.toString(QUuid::WithoutBraces);
+                approvedDraft_ = cellDraft_;
+                return;
+            }
+            if (status != OperationStatus::Succeeded || controller_.unconfirmedSave()
+                || intent_ == Intent::Save || intent_ == Intent::SaveAs) { endWorkflow(); return; }
+            // The same project's persisted receipt may leave newer applied edits or a draft.
+            workflowStamp_ = context->project;
+            workflowContext_ = context;
+            savePath_.clear();
             discardApproved_ = false;
             if (intent_ == Intent::Import) selectionContext_ = workflowContext_;
         }
@@ -388,6 +497,7 @@ void ProjectViewModel::advanceWorkflow()
             endWorkflow(); return;
         }
         if (!workflowPrompt_.isEmpty()) return;
+        if (partialSaveAsAnswer_.has_value()) { submitWorkflowSave(); return; }
         if (intent_ == Intent::RestoreRecovery && hasProject() && !recoveryReplacementApproved_) {
             promptWorkflow(QStringLiteral("replaceRecovery")); return;
         }
@@ -419,23 +529,7 @@ void ProjectViewModel::advanceWorkflow()
                 return; // only commandTransitionFinished retries; no timer polling
             }
         }
-        if (saveRequested_) {
-            SaveRequest request;
-            // For Open, workflowPath_ is the incoming document, never a Save destination.
-            request.manifestPath = savePath_;
-            const bool saveAs = intent_ == Intent::SaveAs || controller_.recoveryRequiresSaveAs();
-            const auto result = saveAs ? controller_.saveProjectAs(request) : controller_.saveProject(request);
-            if (!lifetime) return;
-            if (result.outcome == CommandOutcome::Rejected) {
-                if (result.failure->category == CommandError::Busy || result.failure->detail == ErrorDetail::ReentrantCommand) return;
-                handleResult(result); if (lifetime) endWorkflow(); return;
-            }
-            saveRequested_ = false;
-            waitingSave_ = true;
-            workflowSaveId_ = controller_.operation().id;
-            observeFileOperation();
-            return;
-        }
+        if (saveRequested_) { submitWorkflowSave(); return; }
         CommandResult result = CommandResult::noChange();
         if (intent_ == Intent::Recovery || intent_ == Intent::RestoreRecovery || intent_ == Intent::RejectRecovery) {
             const auto instance = workflowInstance_;
@@ -490,8 +584,8 @@ void ProjectViewModel::observeFileOperation()
             if (!lifetime) return;
         }
     }
-    if (workflowSaveId_ == operation.id && !operation.active)
-        workflowSaveSucceeded_ = operation.status == OperationStatus::Succeeded && !controller_.unconfirmedSave();
+    if (workflowSaveId_ == operation.id && operation.kind == OperationKind::Save && !operation.active)
+        workflowSaveStatus_ = operation.status;
     if (!operation.active && operation.id && observedFileOperation_ != operation.id
         && (operation.kind == OperationKind::Save || operation.kind == OperationKind::Open
             || operation.kind == OperationKind::RecheckCache || operation.kind == OperationKind::DiscoverRecovery
@@ -505,7 +599,7 @@ void ProjectViewModel::observeFileOperation()
                 : operation.kind == OperationKind::RestoreRecovery ? QStringLiteral("Проект восстановлен. История Undo/Redo пуста.")
                 : operation.kind == OperationKind::RejectRecovery ? QStringLiteral("Запись восстановления явно отклонена.")
                 : operation.kind == OperationKind::DiscoverRecovery ? QStringLiteral("Поиск записей восстановления завершён.")
-                : QStringLiteral("Ограниченная проверка Point Cache завершена.");
+                : QStringLiteral("Ограниченная проверка кэша и сохранённых карт завершена.");
         else if (operation.status == OperationStatus::Cancelled || operation.status == OperationStatus::Discarded)
             fileMessage_ = QStringLiteral("Операция отменена или результат отклонён. Текущий проект сохранён в сеансе.");
         else if (operation.status == OperationStatus::ConfirmationRequired)

@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QPointer>
 #include <QRegularExpression>
+#include <QUuid>
 
 #include <algorithm>
 #include <utility>
@@ -168,8 +169,48 @@ QString ProjectViewModel::inputRevision() const
 
 QString ProjectViewModel::densityMapStatusText() const
 {
+    const auto count = controller_.densityMaps().size();
+    if (count != 0) return QStringLiteral("Карты плотности (%1)").arg(count);
     return hasProject() ? QStringLiteral("Карта плотности отсутствует")
                         : QStringLiteral("Нет открытого проекта");
+}
+
+QVariantList ProjectViewModel::densityMapRows() const
+{
+    QVariantList rows;
+    const auto activeId = controller_.activeDensityMapId();
+    const auto &maps = controller_.densityMaps();
+    rows.reserve(static_cast<qsizetype>(maps.size()));
+    for (std::size_t index = 0; index < maps.size(); ++index) {
+        const auto &map = *maps[index].description;
+        const auto id = QUuid::fromRfc4122(QByteArrayView(reinterpret_cast<const char *>(map.id.bytes.data()),
+            map.id.bytes.size())).toString(QUuid::WithoutBraces);
+        const bool active = activeId == map.id;
+        const auto description = QStringLiteral("%1 × %2 · Ячейка %3 мм")
+            .arg(map.grid.width()).arg(map.grid.height())
+            .arg(QLocale().toString(map.grid.cell(), 'g', QLocale::FloatingPointShortest));
+        QString status;
+        if (const auto *availability = controller_.densityAvailabilityAt(index)) {
+            using enum persistence::DatasetAccess;
+            switch (availability->access) {
+            case AvailableLimited:
+                status = QStringLiteral("Доступна · Проверены заголовок и индекс. Содержимое блоков не проверено.");
+                break;
+            case Missing: status = QStringLiteral("Файл карты отсутствует"); break;
+            case Corrupt: status = QStringLiteral("Файл карты повреждён"); break;
+            case Unsupported: status = QStringLiteral("Формат файла карты не поддерживается"); break;
+            case FileIO: status = QStringLiteral("Ошибка доступа к файлу карты"); break;
+            case UnsafePath: status = QStringLiteral("Небезопасный путь к файлу карты"); break;
+            }
+            if (availability->pathError) status += u'\n' + availability->pathError->detail;
+            if (availability->readError) status += u'\n' + availability->readError->detail;
+        } else {
+            status = QStringLiteral("Доступность карты не определена");
+        }
+        rows.push_back(QVariantMap{{QStringLiteral("description"), description}, {QStringLiteral("mapId"), id},
+            {QStringLiteral("active"), active}, {QStringLiteral("status"), status}});
+    }
+    return rows;
 }
 
 void ProjectViewModel::applyCell(const QString &text)
@@ -548,7 +589,7 @@ QString ProjectViewModel::operationText() const
         case OperationKind::Import: return QStringLiteral("Импорт ASC/XYZ");
         case OperationKind::Save: return QStringLiteral("Сохранение проекта");
         case OperationKind::Open: return QStringLiteral("Открытие проекта");
-        case OperationKind::RecheckCache: return QStringLiteral("Ограниченная проверка Point Cache");
+        case OperationKind::RecheckCache: return QStringLiteral("Ограниченная проверка кэша и сохранённых карт");
         case OperationKind::Autosave: return QStringLiteral("Автосохранение");
         case OperationKind::DiscoverRecovery: return QStringLiteral("Поиск записей восстановления");
         case OperationKind::RestoreRecovery: return QStringLiteral("Восстановление проекта");
@@ -575,7 +616,7 @@ QString ProjectViewModel::operationText() const
         ? QStringLiteral("Импорт завершён. Point Cache готов.") : QStringLiteral("Операция завершена.");
     case OperationStatus::Cancelled: return QStringLiteral("Операция отменена. Результат не применён.");
     case OperationStatus::Discarded: return QStringLiteral("Входные данные изменились. Результат не применён.");
-    case OperationStatus::ConfirmationRequired: return QStringLiteral("Требуется подтверждение частичного сохранения.");
+    case OperationStatus::ConfirmationRequired: return {}; // The file workflow owns the prompt and its outcome.
     case OperationStatus::Failed: {
         if (operation.failure && operation.failure->importError)
             return importFailureText(*operation.failure->importError);

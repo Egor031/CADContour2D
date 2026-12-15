@@ -22,6 +22,7 @@ ApplicationWindow {
     property bool diagnosticsVisible: false
     property NativeDialogs.FileDialog projectFileDialog: null
     property string projectDialogToken: ""
+    property PartialSaveAsDialog partialSaveAsDialog: null
 
     function releaseProjectFileDialog(): void {
         const previous = window.projectFileDialog
@@ -30,6 +31,15 @@ ApplicationWindow {
         if (previous) {
             previous.objectName = ""
             previous.close()
+            previous.destroy()
+        }
+    }
+
+    function releasePartialSaveAsDialog(): void {
+        const previous = window.partialSaveAsDialog
+        window.partialSaveAsDialog = null
+        if (previous) {
+            previous.retire()
             previous.destroy()
         }
     }
@@ -57,8 +67,8 @@ ApplicationWindow {
         }
         Menu {
             title: "Правка"
-            MenuItem { text: "Отменить"; enabled: window.project.canUndo && window.project.cacheAvailable && window.project.actionsEnabled; onTriggered: window.project.undo() }
-            MenuItem { text: "Повторить"; enabled: window.project.canRedo && window.project.cacheAvailable && window.project.actionsEnabled; onTriggered: window.project.redo() }
+            MenuItem { text: "Отменить"; enabled: window.project.canUndo && window.project.canEditCell && window.project.actionsEnabled; onTriggered: window.project.undo() }
+            MenuItem { text: "Повторить"; enabled: window.project.canRedo && window.project.canEditCell && window.project.actionsEnabled; onTriggered: window.project.redo() }
         }
         Menu {
             title: "Вид"
@@ -175,6 +185,19 @@ ApplicationWindow {
             } else {
                 window.releaseProjectFileDialog()
             }
+            if (prompt === "partialSaveAs") {
+                if (!window.partialSaveAsDialog || window.partialSaveAsDialog.requestToken !== token) {
+                    window.releasePartialSaveAsDialog()
+                    window.partialSaveAsDialog = partialSaveAsComponent.createObject(window, {
+                        "requestToken": token,
+                        "targetPath": window.project.partialSaveAsTarget,
+                        "omissions": window.project.partialSaveAsOmissions
+                    })
+                    window.partialSaveAsDialog.open()
+                }
+            } else {
+                window.releasePartialSaveAsDialog()
+            }
         }
     }
 
@@ -188,6 +211,104 @@ ApplicationWindow {
             rejectLabel: "Отмена"
             onAccepted: window.project.selectProjectFile(requestToken, selectedFile)
             onRejected: window.project.answerWorkflow(requestToken, "cancel")
+        }
+    }
+
+    Component {
+        id: partialSaveAsComponent
+        PartialSaveAsDialog {}
+    }
+
+    component PartialSaveAsDialog: Dialog {
+        id: partialDialog
+        objectName: "partialSaveAsDialog"
+        required property string requestToken
+        required property string targetPath
+        required property var omissions
+        property bool answered: false
+        parent: Overlay.overlay
+        anchors.centerIn: parent
+        width: Math.min(640, window.width - 24)
+        height: Math.min(440, window.height - 24)
+        modal: true
+        focus: true
+        title: omissions.length > 0 ? "Сохранить копию с пропусками?" : "Подтвердите сохранение копии"
+        closePolicy: Popup.CloseOnEscape
+
+        function answer(value: string): void {
+            if (answered) return
+            answered = true
+            window.project.answerWorkflow(requestToken, value)
+        }
+
+        function retire(): void {
+            answered = true
+            objectName = ""
+            close()
+        }
+
+            onOpened: cancelPartialSaveAs.forceActiveFocus(Qt.TabFocusReason)
+        onClosed: answer("cancel")
+
+        contentItem: ScrollView {
+            id: partialScroll
+            objectName: "partialSaveAsScroll"
+            contentWidth: Math.max(0, availableWidth - Math.max(0, effectiveScrollBarWidth - rightPadding))
+            ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+            clip: true
+
+            ColumnLayout {
+                width: partialScroll.contentWidth
+                spacing: 10
+
+                Label {
+                    objectName: "partialSaveAsTarget"
+                    Layout.fillWidth: true
+                    text: "Новый файл проекта\n" + partialDialog.targetPath
+                    textFormat: Text.PlainText
+                    wrapMode: Text.WrapAnywhere
+                }
+
+                Label {
+                    objectName: "partialSaveAsExplanation"
+                    Layout.fillWidth: true
+                    text: partialDialog.omissions.length > 0
+                        ? "Доступные данные будут скопированы. Для пропущенных наборов новый проект сохранит ссылки, чтобы их можно было добавить позже. Исходный проект останется в прежнем месте."
+                        : "Условия сохранения изменились. Сейчас доступны все наборы данных. Подтвердите сохранение по указанному пути."
+                    wrapMode: Text.Wrap
+                }
+
+                Repeater {
+                    model: partialDialog.omissions
+                    delegate: Label {
+                        required property var modelData
+                        required property int index
+                        objectName: "partialSaveAsOmission" + index
+                        Layout.fillWidth: true
+                        text: modelData.label + "\n" + modelData.reason
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WrapAnywhere
+                    }
+                }
+            }
+        }
+
+        footer: DialogButtonBox {
+            Button {
+                objectName: "confirmPartialSaveAsButton"
+                text: "Сохранить"
+                onClicked: partialDialog.answer("accept")
+                Keys.onReturnPressed: partialDialog.answer("accept")
+                Keys.onEnterPressed: partialDialog.answer("accept")
+            }
+            Button {
+                id: cancelPartialSaveAs
+                objectName: "cancelPartialSaveAsButton"
+                text: "Отмена"
+                onClicked: partialDialog.answer("cancel")
+                Keys.onReturnPressed: partialDialog.answer("cancel")
+                Keys.onEnterPressed: partialDialog.answer("cancel")
+            }
         }
     }
 
@@ -486,6 +607,7 @@ ApplicationWindow {
             Label {
                 text: window.project.workflowPending && window.project.workflowPrompt.length === 0
                     ? "Ожидание завершения операции…" : window.project.operationText
+                visible: text.length > 0
                 Layout.fillWidth: true
                 wrapMode: Text.Wrap
             }
@@ -573,13 +695,48 @@ ApplicationWindow {
                     }
                     Label {
                         objectName: "cacheStatusLabel"
+                        textFormat: Text.PlainText
                         text: window.project.cacheStatusText
+                        wrapMode: Text.WrapAnywhere
+                        Layout.fillWidth: true
+                    }
+                    Label {
+                        objectName: "densityStatus"
+                        text: window.project.densityMapStatusText
+                        font.bold: true
                         wrapMode: Text.Wrap
                         Layout.fillWidth: true
                     }
+                    Repeater {
+                        model: window.project.densityMapRows
+                        delegate: ColumnLayout {
+                            id: densityMapRow
+                            required property var modelData
+                            objectName: "densityMap_" + modelData.mapId
+                            Layout.fillWidth: true
+                            spacing: 2
+                            Label {
+                                objectName: "densityMapTitle"
+                                text: densityMapRow.modelData.active
+                                    ? "Рабочая карта · " + densityMapRow.modelData.mapId
+                                    : densityMapRow.modelData.mapId
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WrapAnywhere
+                                font.bold: densityMapRow.modelData.active
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                objectName: "densityMapAccess"
+                                text: densityMapRow.modelData.description + "\n" + densityMapRow.modelData.status
+                                textFormat: Text.PlainText
+                                wrapMode: Text.WrapAnywhere
+                                Layout.fillWidth: true
+                            }
+                        }
+                    }
                     Button {
                         objectName: "recheckCacheButton"
-                        text: "Повторить ограниченную проверку кэша"
+                        text: "Повторить проверку данных"
                         enabled: window.project.canRecheck
                         onClicked: window.project.recheckPointCache()
                     }
@@ -641,13 +798,6 @@ ApplicationWindow {
             }
 
             Label {
-                objectName: "densityStatus"
-                text: window.project.densityMapStatusText
-                Layout.fillWidth: true
-                wrapMode: Text.Wrap
-            }
-
-            Label {
                 objectName: "errorLabel"
                 text: window.project.errorMessage
                 visible: text.length > 0
@@ -663,6 +813,7 @@ ApplicationWindow {
                 Label {
                     objectName: "operationLabel"
                     text: window.project.operationText
+                    visible: text.length > 0
                     wrapMode: Text.Wrap
                     Layout.fillWidth: true
                 }
@@ -701,13 +852,13 @@ ApplicationWindow {
                 Button {
                     objectName: "undoButton"
                     text: "Отменить"
-                    enabled: window.project.canUndo && window.project.cacheAvailable && window.project.actionsEnabled
+                    enabled: window.project.canUndo && window.project.canEditCell && window.project.actionsEnabled
                     onClicked: window.project.undo()
                 }
                 Button {
                     objectName: "redoButton"
                     text: "Повторить"
-                    enabled: window.project.canRedo && window.project.cacheAvailable && window.project.actionsEnabled
+                    enabled: window.project.canRedo && window.project.canEditCell && window.project.actionsEnabled
                     onClicked: window.project.redo()
                 }
             }
