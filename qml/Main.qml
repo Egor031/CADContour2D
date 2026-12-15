@@ -247,7 +247,7 @@ ApplicationWindow {
             close()
         }
 
-            onOpened: cancelPartialSaveAs.forceActiveFocus(Qt.TabFocusReason)
+        onOpened: cancelPartialSaveAs.forceActiveFocus(Qt.TabFocusReason)
         onClosed: answer("cancel")
 
         contentItem: ScrollView {
@@ -295,11 +295,24 @@ ApplicationWindow {
 
         footer: DialogButtonBox {
             Button {
+                id: confirmPartialSaveAs
                 objectName: "confirmPartialSaveAsButton"
                 text: "Сохранить"
                 onClicked: partialDialog.answer("accept")
                 Keys.onReturnPressed: partialDialog.answer("accept")
                 Keys.onEnterPressed: partialDialog.answer("accept")
+
+                Rectangle {
+                    objectName: "partialSaveAsAcceptFocusIndicator"
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    z: 1
+                    visible: confirmPartialSaveAs.activeFocus
+                    color: "transparent"
+                    border.color: confirmPartialSaveAs.palette.buttonText
+                    border.width: 2
+                    radius: 4
+                }
             }
             Button {
                 id: cancelPartialSaveAs
@@ -308,6 +321,18 @@ ApplicationWindow {
                 onClicked: partialDialog.answer("cancel")
                 Keys.onReturnPressed: partialDialog.answer("cancel")
                 Keys.onEnterPressed: partialDialog.answer("cancel")
+
+                Rectangle {
+                    objectName: "partialSaveAsCancelFocusIndicator"
+                    anchors.fill: parent
+                    anchors.margins: 2
+                    z: 1
+                    visible: cancelPartialSaveAs.activeFocus
+                    color: "transparent"
+                    border.color: cancelPartialSaveAs.palette.buttonText
+                    border.width: 2
+                    radius: 4
+                }
             }
         }
     }

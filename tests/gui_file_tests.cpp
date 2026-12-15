@@ -1100,10 +1100,26 @@ protected:
         ASSERT_TRUE(spinUntil([&] { return control("partialSaveAsDialog")->property("opened").toBool(); }));
     }
 
-    void key(int code)
+    void expectPartialFocus(bool cancelFocused)
     {
-        QKeyEvent press(QEvent::KeyPress, code, Qt::NoModifier);
-        QKeyEvent release(QEvent::KeyRelease, code, Qt::NoModifier);
+        auto *cancel = qobject_cast<QQuickItem *>(partialControl("cancelPartialSaveAsButton"));
+        auto *confirm = qobject_cast<QQuickItem *>(partialControl("confirmPartialSaveAsButton"));
+        auto *cancelIndicator = qobject_cast<QQuickItem *>(partialControl("partialSaveAsCancelFocusIndicator"));
+        auto *confirmIndicator = qobject_cast<QQuickItem *>(partialControl("partialSaveAsAcceptFocusIndicator"));
+        ASSERT_TRUE(cancel);
+        ASSERT_TRUE(confirm);
+        ASSERT_TRUE(cancelIndicator);
+        ASSERT_TRUE(confirmIndicator);
+        EXPECT_EQ(cancel->hasActiveFocus(), cancelFocused);
+        EXPECT_EQ(confirm->hasActiveFocus(), !cancelFocused);
+        EXPECT_EQ(cancelIndicator->isVisible(), cancel->hasActiveFocus());
+        EXPECT_EQ(confirmIndicator->isVisible(), confirm->hasActiveFocus());
+    }
+
+    void key(int code, Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+    {
+        QKeyEvent press(QEvent::KeyPress, code, modifiers);
+        QKeyEvent release(QEvent::KeyRelease, code, modifiers);
         QCoreApplication::sendEvent(window, &press);
         QCoreApplication::sendEvent(window, &release);
     }
@@ -1176,12 +1192,19 @@ TEST_F(CatalogSaveGui, PartialSavePublishesExpectedSlotAndAcceptsOnlyMatchingTok
     const auto target = path("partial");
     ASSERT_NO_FATAL_FAILURE(requestPartial(target));
     const auto token = model.workflowToken();
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(true));
+    key(Qt::Key_Tab);
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(false));
+    key(Qt::Key_Backtab, Qt::ShiftModifier);
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(true));
+    key(Qt::Key_Tab);
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(false));
+    EXPECT_EQ(model.workflowToken(), token);
+    EXPECT_FALSE(QFile::exists(target));
     QObject observer;
     QObject::connect(&model, &ProjectViewModel::workflowChanged, &observer,
         [&] { model.answerWorkflow(token, "accept"); });
-    auto *confirm = partialControl("confirmPartialSaveAsButton");
-    ASSERT_TRUE(confirm);
-    ASSERT_TRUE(QMetaObject::invokeMethod(confirm, "clicked", Qt::DirectConnection));
+    key(Qt::Key_Return);
     ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::Succeeded));
     EXPECT_FALSE(model.workflowPending());
     EXPECT_FALSE(model.dirty());
@@ -1213,7 +1236,11 @@ TEST_F(CatalogSaveGui, SourceArrivalRequiresAnotherExplicitDecisionEvenWithoutOm
     QPointer<QObject> oldConfirm(partialControl("confirmPartialSaveAsButton"));
     ASSERT_TRUE(oldConfirm);
     ASSERT_TRUE(QFile::rename(mapPath + ".held", mapPath));
-    ASSERT_TRUE(QMetaObject::invokeMethod(oldConfirm.data(), "clicked", Qt::DirectConnection));
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(true));
+    key(Qt::Key_Tab);
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(false));
+    EXPECT_FALSE(QFile::exists(target));
+    key(Qt::Key_Return);
     ASSERT_NO_FATAL_FAILURE(finishSave(OperationStatus::ConfirmationRequired));
     ASSERT_EQ(model.workflowPrompt(), "partialSaveAs");
     const auto token = model.workflowToken();
@@ -1223,6 +1250,7 @@ TEST_F(CatalogSaveGui, SourceArrivalRequiresAnotherExplicitDecisionEvenWithoutOm
     EXPECT_EQ(model.workflowToken(), token);
     EXPECT_FALSE(QFile::exists(target));
     ASSERT_TRUE(spinUntil([&] { return control("partialSaveAsDialog")->property("opened").toBool(); }));
+    ASSERT_NO_FATAL_FAILURE(expectPartialFocus(true));
     auto *confirm = partialControl("confirmPartialSaveAsButton");
     ASSERT_TRUE(confirm);
     EXPECT_NE(confirm, oldConfirm.data());
